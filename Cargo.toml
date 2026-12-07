@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["user/hello", "userlib"]
+# `user/gpui` is a standalone workspace root, exactly like `user/net` and
+# `user/desktop`: it builds on its own `Cargo.lock` for the ring-3 target.
+# `user/tabshell` is the same shape (D-47 F3).
+exclude = ["user/gpui", "user/tabshell"]
+# Bare `cargo build` at the repo root must not try to build kernel targets
+# without the explicit x86_64-unknown-none target.
+default-members = ["user/hello", "userlib"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+# `x86_64-unknown-none` defaults to abort already; make it explicit for the
+# userland ELF (no unwinding tables, no personality, no heap).
+[profile.release]
+panic = "abort"
