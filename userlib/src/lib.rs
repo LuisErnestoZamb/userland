@@ -466,7 +466,13 @@ pub fn sock_close(handle: i64) -> i64 {
 /// Returns `-11` `EAGAIN` if the socket is in use.
 #[inline]
 pub fn sock_bind(handle: i64, ip: &[u8], port: u16) -> i64 {
-    arch::syscall4(NR_SOCK_BIND, handle, ip.as_ptr() as u64, ip.len() as u64, port as u64)
+    arch::syscall4(
+        NR_SOCK_BIND,
+        handle as u64,
+        ip.as_ptr() as u64,
+        ip.len() as u64,
+        port as u64,
+    )
 }
 
 /// Mark a bound socket as listening for connections. `0` on success, negative errno.
@@ -487,14 +493,24 @@ pub fn sock_accept(handle: i64) -> i64 {
 /// less than requested), or negative errno (`-11` `EAGAIN` if no progress possible).
 #[inline]
 pub fn sock_send2(handle: i64, bytes: &[u8]) -> i64 {
-    arch::syscall3(NR_SOCK_SEND2, handle as u64, bytes.as_ptr() as u64, bytes.len() as u64)
+    arch::syscall3(
+        NR_SOCK_SEND2,
+        handle as u64,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+    )
 }
 
 /// Receive bytes into `buf`. Returns bytes copied, `0` on orderly close, or negative
 /// errno (`-11` `EAGAIN` if no data available).
 #[inline]
 pub fn sock_recv2(handle: i64, buf: &mut [u8]) -> i64 {
-    arch::syscall3(NR_SOCK_RECV2, handle as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+    arch::syscall3(
+        NR_SOCK_RECV2,
+        handle as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
 }
 
 /// Close a server-mode socket handle. `0` on success, `-1` `EINVAL` if handle invalid.
