@@ -462,6 +462,47 @@ pub fn sock_close(handle: i64) -> i64 {
     arch::syscall1(NR_SOCK_CLOSE, handle as u64)
 }
 
+/// Bind a server-mode socket to an IP and port. `0` on success, negative errno.
+/// Returns `-11` `EAGAIN` if the socket is in use.
+#[inline]
+pub fn sock_bind(handle: i64, ip: &[u8], port: u16) -> i64 {
+    arch::syscall4(NR_SOCK_BIND, handle, ip.as_ptr() as u64, ip.len() as u64, port as u64)
+}
+
+/// Mark a bound socket as listening for connections. `0` on success, negative errno.
+#[inline]
+pub fn sock_listen(handle: i64, backlog: u64) -> i64 {
+    arch::syscall2(NR_SOCK_LISTEN, handle as u64, backlog)
+}
+
+/// Accept ONE pending connection on a listening socket. Returns a new socket handle on
+/// success, or negative errno (`-11` `EAGAIN` if no connection pending, `-13` `EPERM` if
+/// handle is invalid or not listening).
+#[inline]
+pub fn sock_accept(handle: i64) -> i64 {
+    arch::syscall1(NR_SOCK_ACCEPT, handle as u64)
+}
+
+/// Send up to `bytes.len()` bytes on a connected socket. Returns bytes sent (may be
+/// less than requested), or negative errno (`-11` `EAGAIN` if no progress possible).
+#[inline]
+pub fn sock_send2(handle: i64, bytes: &[u8]) -> i64 {
+    arch::syscall3(NR_SOCK_SEND2, handle as u64, bytes.as_ptr() as u64, bytes.len() as u64)
+}
+
+/// Receive bytes into `buf`. Returns bytes copied, `0` on orderly close, or negative
+/// errno (`-11` `EAGAIN` if no data available).
+#[inline]
+pub fn sock_recv2(handle: i64, buf: &mut [u8]) -> i64 {
+    arch::syscall3(NR_SOCK_RECV2, handle as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// Close a server-mode socket handle. `0` on success, `-1` `EINVAL` if handle invalid.
+#[inline]
+pub fn sock_close2(handle: i64) -> i64 {
+    arch::syscall1(NR_SOCK_CLOSE2, handle as u64)
+}
+
 /// Upgrade a connected plain handle to TLS for `host`. The kernel checks
 /// `host` against the pinned-root whitelist before doing any handshake and
 /// returns a **new** opaque handle (negative = errno).
