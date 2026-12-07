@@ -171,6 +171,78 @@ pub const fn tab_chip_index(tab: usize) -> usize {
     tab + 1
 }
 
+/// Screen offset of a frame's client origin (left border).
+pub const FRAME_CLIENT_LEFT: i32 = 2;
+/// Screen offset of a frame's client origin (top border + title bar).
+pub const FRAME_CLIENT_TOP: i32 = 24;
+
+/// Screen rectangle `(x, y, w, h)` of chip `index`, in framebuffer space.
+pub const fn chip_screen_rect(index: usize) -> (i32, i32, i32, i32) {
+    let (cx, cy, cw, ch) = chip_client_rect(index);
+    (
+        BAR_X + FRAME_CLIENT_LEFT + cx,
+        BAR_Y + FRAME_CLIENT_TOP + cy,
+        cw,
+        ch,
+    )
+}
+
+/// Screen rectangle `(x, y, w, h)` of launcher row `index`.
+pub const fn list_row_screen_rect(index: usize) -> (i32, i32, i32, i32) {
+    let (cx, cy, cw, ch) = list_row_rect(index);
+    (
+        CONTENT_X + FRAME_CLIENT_LEFT + cx,
+        CONTENT_Y + FRAME_CLIENT_TOP + cy,
+        cw,
+        ch,
+    )
+}
+
+/// What a pointer press on the bar means.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BarHit {
+    /// The Home chip.
+    Home,
+    /// An existing app-tab slot.
+    Tab(usize),
+}
+
+/// Hit-test a screen point against the bar chips. Only live tab slots
+/// (`tab_count` slots, in order) are hittable; an empty slot is not.
+pub fn hit_bar(x: i32, y: i32, tab_count: usize) -> Option<BarHit> {
+    let (hx, hy, hw, hh) = chip_screen_rect(HOME_CHIP_INDEX);
+    if contains(hx, hy, hw, hh, x, y) {
+        return Some(BarHit::Home);
+    }
+    let mut index = 0usize;
+    while index < tab_count && index < MAX_APP_TABS {
+        let (tx, ty, tw, th) = chip_screen_rect(tab_chip_index(index));
+        if contains(tx, ty, tw, th, x, y) {
+            return Some(BarHit::Tab(index));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Hit-test a screen point against the Home launcher rows. Returns the row
+/// index into [`Role::ALL`].
+pub fn hit_home_row(x: i32, y: i32) -> Option<usize> {
+    let mut index = 0usize;
+    while index < Role::ALL.len() {
+        let (rx, ry, rw, rh) = list_row_screen_rect(index);
+        if contains(rx, ry, rw, rh, x, y) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+const fn contains(x: i32, y: i32, w: i32, h: i32, px: i32, py: i32) -> bool {
+    px >= x && px < x + w && py >= y && py < y + h
+}
+
 // --- The app list (D-48: the roles compiled into the staged image) --------
 
 /// One launchable app. The v1 list is compiled in; F2's manifest replaces it.
@@ -472,6 +544,13 @@ impl Launcher {
         let len = Role::ALL.len();
         let step = if delta > 0 { 1 } else { len - 1 };
         self.selection = (self.selection + step) % len;
+    }
+
+    /// Select a row directly (mouse click). Out of range is ignored.
+    pub fn select(&mut self, index: usize) {
+        if index < Role::ALL.len() {
+            self.selection = index;
+        }
     }
 
     /// Esc from an app returns Home with the selector on the first row.

@@ -527,3 +527,73 @@ fn line_builder_is_bounded_and_decimal_is_exact() {
     assert_eq!(finished.len(), LINE_CAP);
     assert_eq!(finished.as_bytes().last(), Some(&b'\n'));
 }
+
+#[test]
+fn chip_screen_rects_match_probes_and_are_disjoint() {
+    // The screen rect is the probe's source of truth: the probe must land
+    // inside its chip's screen rect.
+    for index in 0..=2 {
+        let (x, y, w, h) = chip_screen_rect(index);
+        let (px, py) = chip_probe(index);
+        assert!(
+            px >= x && px < x + w && py >= y && py < y + h,
+            "chip {index} probe ({px},{py}) outside screen rect ({x},{y},{w},{h})"
+        );
+    }
+    let (hx, _, hw, _) = chip_screen_rect(HOME_CHIP_INDEX);
+    let (tx, _, _, _) = chip_screen_rect(tab_chip_index(0));
+    assert!(hx + hw <= tx, "home and first tab chips must not overlap");
+}
+
+#[test]
+fn hit_bar_maps_clicks_to_home_and_live_tabs_only() {
+    let (hx, hy, hw, hh) = chip_screen_rect(HOME_CHIP_INDEX);
+    let home_click = (hx + hw / 2, hy + hh / 2);
+    assert_eq!(hit_bar(home_click.0, home_click.1, 0), Some(BarHit::Home));
+    assert_eq!(hit_bar(home_click.0, home_click.1, 2), Some(BarHit::Home));
+
+    // Demo tab slot 0 exists only when tab_count >= 1.
+    let (dx, dy, dw, dh) = chip_screen_rect(tab_chip_index(0));
+    let demo_click = (dx + dw / 2, dy + dh / 2);
+    assert_eq!(hit_bar(demo_click.0, demo_click.1, 0), None);
+    assert_eq!(hit_bar(demo_click.0, demo_click.1, 1), Some(BarHit::Tab(0)));
+
+    // Crash tab slot 1 exists only when tab_count == 2.
+    let (cx, cy, cw, ch) = chip_screen_rect(tab_chip_index(1));
+    let crash_click = (cx + cw / 2, cy + ch / 2);
+    assert_eq!(hit_bar(crash_click.0, crash_click.1, 1), None);
+    assert_eq!(
+        hit_bar(crash_click.0, crash_click.1, 2),
+        Some(BarHit::Tab(1))
+    );
+
+    // A point outside every chip hits nothing.
+    assert_eq!(hit_bar(PROBE_BAR_BG.0, PROBE_BAR_BG.1, 2), None);
+}
+
+#[test]
+fn hit_home_row_maps_launcher_rows_and_ignores_empty_space() {
+    for (index, _role) in Role::ALL.iter().enumerate() {
+        let (x, y, w, h) = list_row_screen_rect(index);
+        assert_eq!(hit_home_row(x + w / 2, y + h / 2), Some(index));
+        // The lane's probe point sits inside the row too.
+        let (px, py) = list_row_probe(index);
+        assert_eq!(hit_home_row(px, py), Some(index));
+    }
+    // The content probe is below the rows: not a launcher click.
+    assert_eq!(hit_home_row(PROBE_CONTENT.0, PROBE_CONTENT.1), None);
+    // Just above the first row.
+    let (x, y, w, _) = list_row_screen_rect(0);
+    assert_eq!(hit_home_row(x + w / 2, y - 1), None);
+}
+
+#[test]
+fn launcher_select_is_bounded() {
+    let mut launcher = Launcher::new();
+    launcher.select(1);
+    assert_eq!(launcher.selection(), 1);
+    assert_eq!(launcher.selected(), Role::Crash);
+    // Out of range is ignored (no panic, no wrap).
+    launcher.select(99);
+    assert_eq!(launcher.selection(), 1);
+}

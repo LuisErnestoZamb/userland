@@ -44,6 +44,72 @@ enum HideOutcome {
     Wedged(u32),
 }
 
+/// Shadow cursor position. The kernel owns the real cursor and moves it on
+/// every mouse record; we mirror the same math (saturating add + the same
+/// clamp) so hit-testing sees where the pointer actually is. The initial
+/// position is probed from the framebuffer width: QEMU 1024x768 band 200 =>
+/// (512, 384), MacBook 1280x800 band 400 => (640, 400).
+struct Cursor {
+    x: i32,
+    y: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    buttons: u32,
+}
+
+impl Cursor {
+    fn new() -> Self {
+        // Probe: a 32x34 client window at x=1024 fits only on a >= 1280-wide
+        // framebuffer (MacBook 1280x800). On QEMU (1024x768) the frame
+        // overflows and create fails with EINVAL. No present, so nothing is
+        // ever drawn; the probe window is destroyed before returning.
+        let surface = sys::gfx_surface_create(32, 34);
+        let wide = if surface <= 0 {
+            false
+        } else {
+            let mapped = sys::gfx_surface_map(surface);
+            if mapped <= 0 {
+                let _ = sys::gfx_surface_unmap(surface);
+                false
+            } else {
+                let probe = sys::gfx_window_create(surface, 1024, 400, b"p");
+                let wide = probe > 0;
+                if probe > 0 {
+                    let _ = sys::gfx_window_destroy(probe);
+                }
+                let _ = sys::gfx_surface_unmap(surface);
+                wide
+            }
+        };
+        // Kernel initial: (width/2, clamp_cursor_y(height/2, band_rows, height)).
+        let (x, y, max_x, min_y, max_y) = if wide {
+            (640, 400, 1279, 400, 799)
+        } else {
+            (512, 384, 1023, 200, 767)
+        };
+        Self {
+            x,
+            y,
+            max_x,
+            min_y,
+            max_y,
+            buttons: 0,
+        }
+    }
+
+    /// Apply one relative motion record and return whether the left button
+    /// transitioned from released to pressed (a click edge).
+    fn apply(&mut self, dx: i32, dy: i32, buttons: u32) -> bool {
+        self.x = self.x.saturating_add(dx).clamp(0, self.max_x);
+        self.y = self.y.saturating_add(dy).clamp(self.min_y, self.max_y);
+        let was_down = (self.buttons & 1) != 0;
+        let down = (buttons & 1) != 0;
+        self.buttons = buttons;
+        !was_down && down
+    }
+}
+
 /// Write one marker line with a single `write` syscall (a line can never be
 /// split by a kernel emission between two calls).
 pub(crate) fn marker(text: &str) {
@@ -617,6 +683,33 @@ impl Shell {
         Ok(())
     }
 
+    /// A left-button press edge at screen position `(x, y)`. Bar chips switch
+    /// focus (Home or an existing app tab); Home launcher rows select+open the
+    /// role — the same paths the keyboard bindings use.
+    fn on_click(&mut self, x: i32, y: i32) -> Result<(), i64> {
+        if let Some(hit) = model::hit_bar(x, y, self.tabs.len()) {
+            return match hit {
+                model::BarHit::Home => self.focus_home(),
+                model::BarHit::Tab(index) => {
+                    if !self.tabs.activate(index) {
+                        return Ok(());
+                    }
+                    let target = self.current_content();
+                    self.set_content(target)?;
+                    self.announce_focus();
+                    Ok(())
+                }
+            };
+        }
+        if self.current_content() == Content::Home
+            && let Some(row) = model::hit_home_row(x, y)
+        {
+            self.launcher.select(row);
+            return self.open_selected();
+        }
+        Ok(())
+    }
+
     fn on_key(&mut self, key: i64) -> Result<(), i64> {
         match model::shell_key(self.tabs.focus(), key) {
             model::KeyAction::MoveSelection(delta) => {
@@ -688,6 +781,7 @@ pub fn run() -> ! {
     // serial input still reaches the shell.
     let mut record = [0u8; sys::EVENT_RECORD_LEN];
     let mut mouse_seen: u32 = 0;
+    let mut cursor = Cursor::new();
     loop {
         if let Err(errno) = shell.poll_tabs() {
             die("tab reaping failed", errno);
@@ -715,12 +809,14 @@ pub fn run() -> ! {
                         let mut line = model::mouse_ok(1);
                         emit(&mut line);
                     }
-                    // D-53: a mouse record no longer re-presents the scene.
-                    // The kernel applies the motion **and** flushes only the
-                    // pointer's rectangles (`compositor::present_cursor`), so
-                    // the old per-record `present_bar()` re-rendered and
-                    // full-flushed ~8 MiB at the trackpad's ~200 Hz — the fan.
-                    // The bar's own content is unchanged by a mouse record.
+                    // D-53: the kernel applies the motion and flushes only the
+                    // pointer's rectangles, so a motion record needs no scene
+                    // re-present. The shadow cursor tracks the same deltas for
+                    // hit-testing; only a left-button press edge acts.
+                    let click = cursor.apply(event.a, event.b, event.c);
+                    if click && let Err(errno) = shell.on_click(cursor.x, cursor.y) {
+                        die("click handling failed", errno);
+                    }
                 }
                 _ => {}
             }
