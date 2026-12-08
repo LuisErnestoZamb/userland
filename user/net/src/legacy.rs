@@ -218,7 +218,7 @@ fn fs_proof() {
     expect(dir > 0, b"open /DOC");
     let dn = sys::fs_readdir(dir, dir_buf());
     expect(
-        dn > 0 && (dn as usize) % sys::DIRENT_LEN == 0,
+        dn > 0 && (dn as usize).is_multiple_of(sys::DIRENT_LEN),
         b"readdir /DOC",
     );
     let mut name = [0u8; sys::DIRENT_NAME];

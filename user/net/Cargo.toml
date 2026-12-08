@@ -11,3 +11,4 @@ publish = false
 
 [dependencies]
 userlib = { path = "../../userlib" }
+user-gpui = { path = "../gpui" }
