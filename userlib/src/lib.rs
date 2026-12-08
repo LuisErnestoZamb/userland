@@ -83,10 +83,20 @@ pub const NR_CLOCK_SLEEP: u64 = 44;
 pub const NR_RANDOM_BYTES: u64 = 45;
 pub const NR_SEEK: u64 = 46;
 pub const NR_TRUNCATE: u64 = 47;
+pub const NR_FS_UNLINK: u64 = 48;
+pub const NR_FS_RENAME: u64 = 49;
 pub const NR_PROC_ARGS: u64 = 50;
 pub const NR_MEM_MAP_ALIGNED: u64 = 51;
-// D7 — reap any exited child and report its pid.
+// D6 — committed TCB skeleton reservations; dispatch handlers are not live yet.
+pub const NR_THREAD_CREATE: u64 = 52;
+pub const NR_THREAD_JOIN: u64 = 53;
+pub const NR_THREAD_EXIT: u64 = 54;
+pub const NR_TLS_SET: u64 = 55;
+pub const NR_FUTEX_WAIT: u64 = 56;
+pub const NR_FUTEX_WAKE: u64 = 57;
+// D7 — reap any exited child and create an anonymous pipe.
 pub const NR_WAIT_ANY: u64 = 59;
+pub const NR_PIPE_CREATE: u64 = 60;
 /// Fixed size of one ring-3 keyboard/mouse event record.
 pub const EVENT_RECORD_LEN: usize = 16;
 // Socket syscalls for server mode (ABI 67–72, renumbered to avoid spawn_path 61) — one handle per process.
@@ -143,6 +153,8 @@ pub const SEEK_END: u64 = 2;
 pub const MEM_MAP_DEFAULT: u64 = 0;
 /// Maximum serialized size of one `proc_args` record.
 pub const PROC_ARGS_RECORD_CAP: usize = 256;
+/// Serialized size of `pipe_create`'s read-fd/write-fd pair.
+pub const PIPE_FDS_LEN: usize = 16;
 
 /// `Stat` record size: `size: u64 LE`, `kind: u8` (0 file / 1 dir),
 /// `flags: u8`, six reserved bytes.
@@ -446,6 +458,28 @@ pub fn fs_seek(fd: i64, offset: i64, whence: u64) -> i64 {
 #[inline]
 pub fn fs_truncate(fd: i64, len: u64) -> i64 {
     arch::syscall2(NR_TRUNCATE, fd as u64, len)
+}
+
+/// Remove a regular file. The kernel refuses directories and files that still
+/// have any open descriptor with `EPERM`, rather than recycling their slot.
+#[inline]
+pub fn fs_unlink(path: &[u8]) -> i64 {
+    arch::syscall2(NR_FS_UNLINK, path.as_ptr() as u64, path.len() as u64)
+}
+
+/// Rename a regular file, preserving its storage slot and any source fds.
+/// Renaming onto an unopened regular file replaces it; directories and open
+/// destinations are refused with `EPERM`. Identical source/destination paths
+/// succeed when they name an existing regular file.
+#[inline]
+pub fn fs_rename(old: &[u8], new: &[u8]) -> i64 {
+    arch::syscall4(
+        NR_FS_RENAME,
+        old.as_ptr() as u64,
+        old.len() as u64,
+        new.as_ptr() as u64,
+        new.len() as u64,
+    )
 }
 
 /// Decode the little-endian `size` field of a `Stat` record. `None` when
@@ -911,6 +945,15 @@ pub fn wait_any(out_pid: &mut [u8], opts: u64) -> i64 {
         out_pid.len() as u64,
         opts,
     )
+}
+
+/// Create an anonymous pipe. `out` must be exactly [`PIPE_FDS_LEN`] bytes;
+/// the kernel writes the read fd then the write fd as little-endian `u64`s.
+/// Returns `0`, `EINVAL` for the wrong length, `EFAULT` for a bad buffer, or
+/// `EPERM` when the bounded pipe table is full.
+#[inline]
+pub fn pipe_create(out: &mut [u8]) -> i64 {
+    arch::syscall2(NR_PIPE_CREATE, out.as_mut_ptr() as u64, out.len() as u64)
 }
 
 /// Terminate a live child (`pid`), or the caller itself (`pid == 0`, or any
