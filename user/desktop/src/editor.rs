@@ -28,13 +28,11 @@ const DEFAULT_PATH_BUF: [u8; PATH_CAP] = {
 };
 const DOC_DIR: &[u8] = b"/DOC";
 const LIST_CAP: usize = 8;
-#[allow(dead_code)] // Keyed in with the editor dialogs (I4).
 const CTRL_A: i64 = 0x01; // Save As.
 const CTRL_O: i64 = 0x0f; // Open.
 const CTRL_S: i64 = 0x13; // Save.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Open/SaveAs wire in with the editor dialogs (I4).
 enum Mode {
     Edit,
     Open,
@@ -42,13 +40,11 @@ enum Mode {
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // Filled by the Open dialog's readdir listing (I4).
 struct DirEntry {
     name: [u8; sys::DIRENT_NAME],
     len: usize,
 }
 
-#[allow(dead_code)] // DirEntry helpers fill with the Open dialog (I4).
 impl DirEntry {
     const fn empty() -> Self {
         Self {
@@ -148,9 +144,6 @@ impl Gap {
     }
 }
 
-// The dialog-mode fields are transient dead code until the Open/Save-As
-// handlers land in the next increment (I4).
-#[allow(dead_code)]
 pub struct Editor {
     gap: Gap,
     cursor: usize,
@@ -198,7 +191,6 @@ impl Editor {
         &self.path[..self.path_len]
     }
 
-    #[allow(dead_code)] // Called by the Save-As dialog (I4).
     fn set_path(&mut self, path: &[u8]) -> bool {
         if !valid_path(path) || path.len() > PATH_CAP {
             return false;
@@ -424,43 +416,105 @@ impl Editor {
         }
     }
 
-    fn readback_matches(&self, expected: &[u8]) -> bool {
-        let fd = sys::fs_open(self.path(), sys::O_RDONLY);
+    fn readback_matches(path: &[u8], expected: &[u8]) -> Result<(), i64> {
+        let fd = sys::fs_open(path, sys::O_RDONLY);
         if fd <= 0 {
-            return false;
+            return Err(fd);
         }
         let mut offset = 0usize;
         let mut chunk = [0u8; 512];
-        let mut ok = true;
+        let mut result = Ok(());
         while offset < expected.len() {
             let take = chunk.len().min(expected.len() - offset);
             match sys::fs_read(fd, &mut chunk[..take]) {
                 n if n > 0 && n as usize <= take => {
                     let count = n as usize;
                     if chunk[..count] != expected[offset..offset + count] {
-                        ok = false;
+                        result = Err(sys::EINVAL);
                         break;
                     }
                     offset += count;
                 }
-                _ => {
-                    ok = false;
+                errno => {
+                    result = Err(if errno < 0 { errno } else { sys::EINVAL });
                     break;
                 }
             }
         }
-        if ok {
+        if result.is_ok() {
             let mut extra = [0u8; 1];
-            ok = sys::fs_read(fd, &mut extra) == 0;
+            let extra_result = sys::fs_read(fd, &mut extra);
+            if extra_result != 0 {
+                result = Err(if extra_result < 0 {
+                    extra_result
+                } else {
+                    sys::EINVAL
+                });
+            }
         }
-        if sys::fs_close(fd) != 0 {
-            ok = false;
+        let closed = sys::fs_close(fd);
+        if closed != 0 && result.is_ok() {
+            result = Err(closed);
         }
-        ok && offset == expected.len()
+        result?;
+        if offset == expected.len() {
+            Ok(())
+        } else {
+            Err(sys::EINVAL)
+        }
+    }
+
+    /// Write and freshly read back one explicit path. Save-As uses this before
+    /// changing the editor's current path, so a failure cannot strand the UI
+    /// on a destination whose bytes were not verified.
+    fn write_document(path: &[u8], out: &[u8]) -> Result<(), i64> {
+        if !valid_path(path) {
+            return Err(sys::EINVAL);
+        }
+        let fd = sys::fs_open(path, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC);
+        if fd <= 0 {
+            return Err(fd);
+        }
+        let mut written = 0usize;
+        let mut write_error = 0i64;
+        while written < out.len() {
+            match sys::fs_write(fd, &out[written..]) {
+                n if n > 0 && n as usize <= out.len() - written => written += n as usize,
+                errno => {
+                    write_error = if errno < 0 { errno } else { sys::EINVAL };
+                    break;
+                }
+            }
+        }
+        let closed = sys::fs_close(fd);
+        if write_error != 0 {
+            return Err(write_error);
+        }
+        if closed != 0 {
+            return Err(closed);
+        }
+        Self::readback_matches(path, out)
+    }
+
+    fn log_saved(&self) {
+        // Emitted only after a fresh open and byte-exact readback. Keep the
+        // default document's historic line byte-exact for desktoptest.
+        let mut line = [b' '; 320];
+        let mut line_len = 0usize;
+        if append(&mut line, &mut line_len, b"desktop: saved ")
+            && append(&mut line, &mut line_len, self.path())
+            && append(&mut line, &mut line_len, b" readback=ok\n")
+        {
+            let _ = sys::write(1, &line[..line_len]);
+        }
     }
 
     fn save(&mut self) {
-        if !self.loaded || self.read_only || !self.dirty {
+        if !self.loaded || !self.dirty {
+            return;
+        }
+        if self.read_only {
+            self.note = b"solo lectura";
             return;
         }
         let out = scratch();
@@ -468,54 +522,98 @@ impl Editor {
             self.note = b"error interno al guardar";
             return;
         };
-        let fd = sys::fs_open(self.path(), sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC);
-        if fd <= 0 {
-            self.note = b"error abriendo archivo para guardar";
+        match Self::write_document(self.path(), &out[..len]) {
+            Ok(()) => {
+                self.dirty = false;
+                self.note = b"guardado y releido";
+                self.log_saved();
+            }
+            Err(errno) => self.note = errno_note(errno),
+        }
+    }
+
+    fn begin_save_as(&mut self) {
+        if self.read_only {
+            self.note = b"solo lectura: Save As rechazado";
             return;
         }
-        let mut written = 0usize;
-        let mut ok = true;
-        while written < len {
-            match sys::fs_write(fd, &out[written..len]) {
-                n if n > 0 && n as usize <= len - written => written += n as usize,
-                _ => {
-                    ok = false;
-                    break;
+        let mut path = [0u8; PATH_CAP];
+        let len = self.path_len;
+        path[..len].copy_from_slice(self.path());
+        if !self.input.set(&path[..len]) {
+            self.note = errno_note(sys::EINVAL);
+            return;
+        }
+        self.mode = Mode::SaveAs;
+        self.dialog_note = b"Enter guarda y relee | Ctrl+U limpia | Esc cancela";
+    }
+
+    fn save_as(&mut self) {
+        let mut path = [b' '; PATH_CAP];
+        let Some(len) = self.input.copy_value(&mut path) else {
+            self.dialog_note = errno_note(sys::EINVAL);
+            return;
+        };
+        if !valid_path(&path[..len]) {
+            self.dialog_note = errno_note(sys::EINVAL);
+            return;
+        }
+        if self.read_only {
+            // In particular, never Save-As the loaded prefix of an over-cap
+            // document: that would silently turn partial data into a new file.
+            self.dialog_note = b"EPERM: documento de solo lectura";
+            return;
+        }
+        let out = scratch();
+        let Some(document_len) = self.gap.copy_out(out) else {
+            self.dialog_note = errno_note(sys::EINVAL);
+            return;
+        };
+        match Self::write_document(&path[..len], &out[..document_len]) {
+            Ok(()) => {
+                if !self.set_path(&path[..len]) {
+                    self.dialog_note = errno_note(sys::EINVAL);
+                    return;
                 }
+                self.dirty = false;
+                self.read_only = false;
+                self.mode = Mode::Edit;
+                self.note = b"guardado como y releido";
+                self.log_saved();
             }
+            Err(errno) => self.dialog_note = errno_note(errno),
         }
-        if sys::fs_close(fd) != 0 {
-            ok = false;
-        }
-        if ok {
-            ok = self.readback_matches(&out[..len]);
-        }
-        if ok {
-            self.dirty = false;
-            self.note = b"guardado y releido";
-            // Emitted only after a fresh open and byte-exact readback. Keep
-            // the default document's historic line byte-exact for desktoptest.
-            let mut line = [b' '; 320];
-            let mut line_len = 0usize;
-            if append(&mut line, &mut line_len, b"desktop: saved ")
-                && append(&mut line, &mut line_len, self.path())
-                && append(&mut line, &mut line_len, b" readback=ok\n")
-            {
-                let _ = sys::write(1, &line[..line_len]);
+    }
+
+    fn save_as_dialog_key(&mut self, key: i64) {
+        match key {
+            sys::KEY_ESC => self.cancel_dialog(),
+            sys::KEY_ENTER => self.save_as(),
+            _ => {
+                let _ = self.input.key(key);
             }
-        } else {
-            self.note = b"error al guardar o releer";
         }
     }
 
     fn handle_key(&mut self, key: i64) {
         self.load();
-        if self.mode == Mode::Open {
-            self.open_dialog_key(key);
-            return;
+        match self.mode {
+            Mode::Open => {
+                self.open_dialog_key(key);
+                return;
+            }
+            Mode::SaveAs => {
+                self.save_as_dialog_key(key);
+                return;
+            }
+            Mode::Edit => {}
         }
         if key == CTRL_O {
             self.begin_open();
+            return;
+        }
+        if key == CTRL_A {
+            self.begin_save_as();
             return;
         }
         if key == CTRL_S || key == sys::KEY_ESC {
@@ -638,6 +736,24 @@ impl Editor {
         );
     }
 
+    fn render_save_as_dialog(&self, screen: &Screen) {
+        for y in 3..=10 {
+            for x in 2..78 {
+                screen.cell(x, y, b' ', if y == 3 { ATTR_TITLE } else { ATTR_TEXT });
+            }
+        }
+        screen.text(4, 3, b" GUARDAR COMO ", ATTR_TITLE);
+        screen.text(4, 5, b"Destino absoluto (O_CREAT | O_TRUNC):", ATTR_TEXT);
+        self.input.render(screen, 7);
+        screen.text(4, 8, self.dialog_note, ATTR_INVERSE);
+        screen.text(
+            4,
+            9,
+            b"La ruta actual cambia solo tras releer OK",
+            ATTR_TEXT,
+        );
+    }
+
     fn render(&mut self, screen: &Screen) {
         self.load();
         let doc = scratch();
@@ -716,8 +832,10 @@ impl Editor {
         x = screen.text(x, status_y, b" | ", ATTR_INVERSE);
         x = screen.text(x, status_y, self.path(), ATTR_INVERSE);
         let _ = screen.text(x, status_y, b" | Ctrl+O abre", ATTR_INVERSE);
-        if self.mode == Mode::Open {
-            self.render_open_dialog(screen);
+        match self.mode {
+            Mode::Open => self.render_open_dialog(screen),
+            Mode::SaveAs => self.render_save_as_dialog(screen),
+            Mode::Edit => {}
         }
     }
 }
@@ -856,7 +974,8 @@ pub fn paint_gpui(
     bounds: user_gpui::Bounds<user_gpui::Pixels>,
 ) {
     use user_gpui::{Point, Rect, Rgba, Size, px};
-    editor().load();
+    let ed = editor();
+    ed.load();
     const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
     const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
     const HDR_BG: Rgba = Rgba::rgb(0x2E, 0x6D, 0xA4);
@@ -875,15 +994,15 @@ pub fn paint_gpui(
         },
         HDR_BG,
     );
-    let _ = canvas.draw_text(
-        Point { x: px(2), y: px(1) },
-        "EDITOR /NOTES.TXT",
-        FG,
-        HDR_BG,
-        1,
-    );
+    let mut title = [b' '; 7 + PATH_CAP];
+    let mut title_len = 0usize;
+    if append(&mut title, &mut title_len, b"EDITOR ")
+        && append(&mut title, &mut title_len, ed.path())
+        && let Ok(title) = core::str::from_utf8(&title[..title_len])
+    {
+        let _ = canvas.draw_text(Point { x: px(2), y: px(1) }, title, FG, HDR_BG, 1);
+    }
 
-    let ed = editor();
     let doc = scratch();
     let Some(len) = ed.gap.copy_out(doc) else {
         return;
@@ -957,12 +1076,17 @@ pub fn paint_gpui(
         },
         HDR_BG,
     );
+    let status = match ed.mode {
+        Mode::Edit => "Esc guarda",
+        Mode::Open => "OPEN /DOC: Enter abre",
+        Mode::SaveAs => "SAVE AS: Enter guarda",
+    };
     let _ = canvas.draw_text(
         Point {
             x: px(2),
             y: status_y,
         },
-        "Esc guarda",
+        status,
         FG,
         HDR_BG,
         1,

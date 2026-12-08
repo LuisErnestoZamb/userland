@@ -1,8 +1,5 @@
 //! Bounded controls for in-tab modal dialogs. No allocation, floating window
 //! or toolkit dependency: the app owns the overlay and every path byte.
-// Transient: the editor dialogs consume this module in the next increment.
-#![allow(dead_code)]
-
 use userlib as sys;
 
 use crate::util::{ATTR_INVERSE, ATTR_TITLE, Screen};
