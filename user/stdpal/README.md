@@ -67,7 +67,10 @@ git history of this file and is carried forward by
 `docs/std-port-plan.md` + the D-stage packets (`35-…`, `41-…` in
 `docs/agent-briefs/`). Short form:
 
-1. **D5a + UAL-7** — clocks (42–44); `Instant`/`SystemTime`/sleep.
+1. **D5a + UAL-7** — clocks (42–44): the `sys/time` / `sys/thread` backends
+   and the shared syscall seam landed as patch `0006`
+   (`Instant`/`SystemTime`/chunked `sleep`); what remains is the ring-3
+   pacing proof (the operator's `desktoptest` lane).
 2. **D6 + UAL-8** — threads, TLS base publication, futex (52–57); remove the
    temporary `singlethread` probe flag; D-33: the model is **preemptive**.
 3. **D5b** — random/entropy (45), fs seek/truncate/unlink/rename (46–49),

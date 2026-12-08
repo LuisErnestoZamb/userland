@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -8,9 +9,14 @@ from pathlib import Path
 
 
 SCANNER = Path(__file__).resolve().parents[1] / "scan_isa.py"
-RUST_SOURCE_OF_TRUTH = (
-    Path(__file__).resolve().parents[3] / "xtask" / "src" / "stdhello_test.rs"
+# D-56 moved this repository's ring-3 tenants out of the kernel repository,
+# where `xtask/` still lives. Repoint at the sibling kernel checkout (the
+# override matches alloc-harness/run.py and clock-harness/run.py).
+_USERLAND = Path(__file__).resolve().parents[3]
+_KERNEL_REPO = Path(
+    os.environ.get("REEMPLAZO_KERNEL_REPO") or (_USERLAND.parent / "reemplazo")
 )
+RUST_SOURCE_OF_TRUTH = _KERNEL_REPO / "xtask" / "src" / "stdhello_test.rs"
 SPEC = importlib.util.spec_from_file_location("scan_isa", SCANNER)
 scan_isa = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(scan_isa)

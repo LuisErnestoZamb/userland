@@ -20,11 +20,13 @@ cargo -Zjson-target-spec build --release \
 | D3 (TLS key backend) | 1 → **2** | the TLS error cleared; two random errors revealed | `998249c` |
 | D3b (random backend) | 2 → **0** | `sys/random/reemplazo`; **the first `std` link** | `7a5628d` + `f117668` |
 | D4 (mapping allocator) | 0 → **0** | `sys/alloc/reemplazo` over mapped pages | `ab6869b` + `b30ae5b` |
+| D5a (clocks, std half) | 0 → **0** | `sys/time/reemplazo` + `sys/thread/reemplazo` over clock syscalls 42–44, shared seam `sys/reemplazo.rs` (patch `0006`) | `c4b0e9e` |
 
-**Current count: 0** (a `std`-linked binary compiles and links). Remaining
-gates before it *runs* in ring 3: clocks (**D5a + UAL-7**), threads/TLS/rt
-(**D6 + UAL-8**), entropy (**D5b**) — see `docs/std-port-plan.md` and the
-stage table in `docs/agent-briefs/README.md`.
+**Current count: 0** (a `std`-linked binary compiles and links). The clock
+backends (**D5a**, patch `0006`) are in. Remaining gates before a `std`-linked
+binary *runs* in ring 3: threads/TLS/rt (**D6 + UAL-8**), entropy (**D5b**) —
+see `docs/std-port-plan.md` and the stage table in
+`docs/agent-briefs/README.md`.
 
 **Hash methods:** every digest quoted in the historical log is re-derivable
 from the vendored `rust-src` under `user/stdpal/target/stdpal/` (regenerable by

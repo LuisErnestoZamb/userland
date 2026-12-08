@@ -166,6 +166,14 @@ Run its complete test and mutation gate from this directory with:
 python3 alloc-harness/run.py
 ```
 
+The D5a clock harness has the same shape and the same one-command gate (9
+tests plus packet 35 §9.3's five mutations, each killed for its named
+witness):
+
+```sh
+python3 clock-harness/run.py
+```
+
 The runner prepares the source, writes current cap constants under `target/`,
 compiles the exact generated `sys/alloc/reemplazo.rs` with
 `--cfg reemplazo_harness`, `--check-cfg=cfg(reemplazo_harness)`, and
