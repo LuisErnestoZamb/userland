@@ -293,7 +293,7 @@ fn handle_key(
         switch(active, closed, next);
         return;
     }
-    if key == sys::KEY_TAB {
+    if key == sys::KEY_TAB && (*active != Tab::Editor || !editor::is_modal()) {
         let next = next_open(*active, closed);
         switch(active, closed, next);
         return;
@@ -301,6 +301,7 @@ fn handle_key(
     if key == sys::KEY_ESC {
         match *active {
             Tab::Chat => summary(b"esc", started),
+            Tab::Editor if editor::is_modal() => editor::handle_key(key),
             Tab::Editor => {
                 editor::save();
                 switch(active, closed, Tab::Chat);

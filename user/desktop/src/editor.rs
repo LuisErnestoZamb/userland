@@ -30,9 +30,7 @@ const DOC_DIR: &[u8] = b"/DOC";
 const LIST_CAP: usize = 8;
 #[allow(dead_code)] // Keyed in with the editor dialogs (I4).
 const CTRL_A: i64 = 0x01; // Save As.
-#[allow(dead_code)]
 const CTRL_O: i64 = 0x0f; // Open.
-#[allow(dead_code)]
 const CTRL_S: i64 = 0x13; // Save.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,59 +208,219 @@ impl Editor {
         true
     }
 
-    fn load(&mut self) {
-        if self.loaded {
-            return;
+    /// Load `path` transactionally: the current document and its path change
+    /// only after open, stat, bounded read, close and the gap copy all succeed.
+    /// The initial default document may be created; Open never creates a file.
+    fn load_path(&mut self, path: &[u8], create: bool) -> Result<(), i64> {
+        if !valid_path(path) {
+            return Err(sys::EINVAL);
         }
-        self.loaded = true;
-        let path = self.path();
         let mut fd = sys::fs_open(path, sys::O_RDWR);
-        if fd <= 0 {
+        let mut writable = fd > 0;
+        if fd == sys::EINVAL && create {
             fd = sys::fs_open(path, sys::O_RDWR | sys::O_CREAT);
+            writable = fd > 0;
         }
         if fd <= 0 {
-            self.note = b"no se pudo abrir /NOTES.TXT";
-            self.read_only = true;
-            return;
+            // A file that cannot be opened writable may still be inspected.
+            // If the read-only open fails too, its errno is the one surfaced.
+            fd = sys::fs_open(path, sys::O_RDONLY);
+            writable = false;
+        }
+        if fd <= 0 {
+            return Err(fd);
         }
 
-        let mut stat = [b' '; sys::STAT_LEN];
-        if sys::fs_stat(fd, &mut stat) == sys::STAT_LEN as i64
-            && sys::stat_size(&stat).is_some_and(|size| size > DOC_CAP as u64)
-        {
-            self.note = b"archivo > 8 KiB: solo lectura";
-            self.read_only = true;
+        let mut stat = [0u8; sys::STAT_LEN];
+        let stat_result = sys::fs_stat(fd, &mut stat);
+        if stat_result != sys::STAT_LEN as i64 {
+            let _ = sys::fs_close(fd);
+            return Err(if stat_result < 0 {
+                stat_result
+            } else {
+                sys::EINVAL
+            });
         }
-
+        let Some(size) = sys::stat_size(&stat) else {
+            let _ = sys::fs_close(fd);
+            return Err(sys::EINVAL);
+        };
+        if stat[8] != 0 {
+            // Directories are listed through readdir, never loaded as files.
+            let _ = sys::fs_close(fd);
+            return Err(sys::EINVAL);
+        }
+        let over_cap = size > DOC_CAP as u64;
         let scratch = scratch();
         let mut total = 0usize;
-        let mut failed = false;
+        let mut read_error = 0i64;
         while total < DOC_CAP {
             match sys::fs_read(fd, &mut scratch[total..]) {
                 n if n > 0 && n as usize <= DOC_CAP - total => total += n as usize,
                 0 => break,
-                _ => {
-                    failed = true;
+                errno => {
+                    read_error = if errno < 0 { errno } else { sys::EINVAL };
                     break;
                 }
             }
         }
-        let _ = sys::fs_close(fd);
-        if failed {
-            self.note = b"error leyendo /NOTES.TXT";
-            self.read_only = true;
-            return;
+        let close_result = sys::fs_close(fd);
+        if read_error != 0 {
+            return Err(read_error);
+        }
+        if close_result != 0 {
+            return Err(close_result);
+        }
+        if !self.set_path(path) {
+            return Err(sys::EINVAL);
         }
         if !self.gap.load(&scratch[..total]) {
-            self.note = b"documento no cabe";
-            self.read_only = true;
-            return;
+            return Err(sys::ENOMEM);
         }
+        self.loaded = true;
+        self.read_only = !writable || over_cap;
+        self.dirty = false;
         self.cursor = 0;
         self.top = 0;
         self.left = 0;
-        if !self.read_only {
-            self.note = b"-- INSERT --";
+        self.note = if over_cap {
+            b"archivo > 8 KiB: solo lectura"
+        } else if !writable {
+            b"solo lectura"
+        } else {
+            b"-- INSERT --"
+        };
+        Ok(())
+    }
+
+    fn load(&mut self) {
+        if self.loaded {
+            return;
+        }
+        let mut path = [0u8; PATH_CAP];
+        let len = self.path_len;
+        path[..len].copy_from_slice(self.path());
+        let result = self.load_path(&path[..len], true);
+        // A failed initial open becomes a stable read-only empty editor; an
+        // explicit Ctrl+O can still choose another path.
+        self.loaded = true;
+        if let Err(errno) = result {
+            self.read_only = true;
+            self.note = errno_note(errno);
+        }
+    }
+
+    fn select_entry(&mut self, index: usize) {
+        if index >= self.entry_count {
+            return;
+        }
+        self.selected = index;
+        let mut path = [b' '; PATH_CAP];
+        if let Some(len) = doc_entry_path(self.entries[index].name(), &mut path) {
+            let _ = self.input.set(&path[..len]);
+            self.dialog_note = b"Enter abre | edite la ruta | Esc cancela";
+        } else {
+            self.dialog_note = b"EINVAL: nombre de entrada invalido";
+        }
+    }
+
+    fn refresh_entries(&mut self) {
+        self.entry_count = 0;
+        self.selected = 0;
+        self.input.clear();
+        let fd = sys::fs_open(DOC_DIR, sys::O_RDONLY);
+        if fd <= 0 {
+            self.dialog_note = errno_note(fd);
+            return;
+        }
+        let mut records = [0u8; LIST_CAP * sys::DIRENT_LEN];
+        let listed = sys::fs_readdir(fd, &mut records);
+        let closed = sys::fs_close(fd);
+        if listed < 0 {
+            self.dialog_note = errno_note(listed);
+            return;
+        }
+        if closed != 0 {
+            self.dialog_note = errno_note(closed);
+            return;
+        }
+        let bytes = listed as usize;
+        if bytes > records.len() || !bytes.is_multiple_of(sys::DIRENT_LEN) {
+            self.dialog_note = errno_note(sys::EINVAL);
+            return;
+        }
+        let mut offset = 0usize;
+        while offset < bytes {
+            let record = &records[offset..offset + sys::DIRENT_LEN];
+            offset += sys::DIRENT_LEN;
+            if record[0] != 0 || self.entry_count >= LIST_CAP {
+                continue;
+            }
+            let slot = &mut self.entries[self.entry_count];
+            let Some(name) = sys::dirent_name(record, &mut slot.name) else {
+                self.entry_count = 0;
+                self.dialog_note = errno_note(sys::EINVAL);
+                return;
+            };
+            slot.len = name.len();
+            self.entry_count += 1;
+        }
+        if self.entry_count == 0 {
+            self.dialog_note = b"/DOC vacio: escriba una ruta absoluta";
+        } else {
+            self.select_entry(0);
+        }
+    }
+
+    fn begin_open(&mut self) {
+        // Preserve the existing save-on-transition contract. A failed save
+        // leaves the dirty document in place instead of discarding it.
+        if self.dirty {
+            self.save();
+            if self.dirty {
+                return;
+            }
+        }
+        self.mode = Mode::Open;
+        self.dialog_note = b"leyendo /DOC";
+        self.refresh_entries();
+    }
+
+    fn cancel_dialog(&mut self) {
+        self.mode = Mode::Edit;
+        self.note = if self.read_only {
+            b"solo lectura"
+        } else {
+            b"-- INSERT --"
+        };
+    }
+
+    fn open_dialog_key(&mut self, key: i64) {
+        match key {
+            sys::KEY_ESC => self.cancel_dialog(),
+            sys::KEY_UP => {
+                let next = self.selected.saturating_sub(1);
+                self.select_entry(next);
+            }
+            sys::KEY_DOWN | sys::KEY_TAB => {
+                let next = (self.selected + 1).min(self.entry_count.saturating_sub(1));
+                self.select_entry(next);
+            }
+            CTRL_O => self.refresh_entries(),
+            sys::KEY_ENTER => {
+                let mut path = [b' '; PATH_CAP];
+                let Some(len) = self.input.copy_value(&mut path) else {
+                    self.dialog_note = errno_note(sys::EINVAL);
+                    return;
+                };
+                match self.load_path(&path[..len], false) {
+                    Ok(()) => self.mode = Mode::Edit,
+                    Err(errno) => self.dialog_note = errno_note(errno),
+                }
+            }
+            _ => {
+                let _ = self.input.key(key);
+            }
         }
     }
 
@@ -334,18 +492,33 @@ impl Editor {
         }
         if ok {
             self.dirty = false;
-            self.note = b"guardado y releido /NOTES.TXT";
-            // Emitted only after a fresh open and byte-exact readback. The
-            // next tab render repairs the serial mirror's VGA writes.
-            sys::write_str("desktop: saved /NOTES.TXT readback=ok\n");
+            self.note = b"guardado y releido";
+            // Emitted only after a fresh open and byte-exact readback. Keep
+            // the default document's historic line byte-exact for desktoptest.
+            let mut line = [b' '; 320];
+            let mut line_len = 0usize;
+            if append(&mut line, &mut line_len, b"desktop: saved ")
+                && append(&mut line, &mut line_len, self.path())
+                && append(&mut line, &mut line_len, b" readback=ok\n")
+            {
+                let _ = sys::write(1, &line[..line_len]);
+            }
         } else {
-            self.note = b"error al guardar o releer /NOTES.TXT";
+            self.note = b"error al guardar o releer";
         }
     }
 
     fn handle_key(&mut self, key: i64) {
         self.load();
-        if key == sys::KEY_ESC {
+        if self.mode == Mode::Open {
+            self.open_dialog_key(key);
+            return;
+        }
+        if key == CTRL_O {
+            self.begin_open();
+            return;
+        }
+        if key == CTRL_S || key == sys::KEY_ESC {
             self.save();
             return;
         }
@@ -437,6 +610,34 @@ impl Editor {
         }
     }
 
+    fn render_open_dialog(&self, screen: &Screen) {
+        for y in 3..=16 {
+            for x in 2..78 {
+                screen.cell(x, y, b' ', if y == 3 { ATTR_TITLE } else { ATTR_TEXT });
+            }
+        }
+        screen.text(4, 3, b" ABRIR - /DOC via readdir(15) ", ATTR_TITLE);
+        for index in 0..LIST_CAP {
+            let y = 5 + index as u16;
+            let selected = index == self.selected && index < self.entry_count;
+            let attr = if selected { ATTR_INVERSE } else { ATTR_TEXT };
+            for x in 4..76 {
+                screen.cell(x, y, b' ', attr);
+            }
+            if index < self.entry_count {
+                screen.text(6, y, self.entries[index].name(), attr);
+            }
+        }
+        self.input.render(screen, 14);
+        screen.text(4, 15, self.dialog_note, ATTR_INVERSE);
+        screen.text(
+            4,
+            16,
+            b"Up/Down selecciona | Ctrl+O recarga | Esc cancela",
+            ATTR_TEXT,
+        );
+    }
+
     fn render(&mut self, screen: &Screen) {
         self.load();
         let doc = scratch();
@@ -512,7 +713,12 @@ impl Editor {
         x = screen.number(x, status_y, (col + 1) as u64, ATTR_INVERSE);
         x = screen.text(x, status_y, b" | ", ATTR_INVERSE);
         x = screen.text(x, status_y, self.note, ATTR_INVERSE);
-        let _ = screen.text(x, status_y, b" | Esc guarda", ATTR_INVERSE);
+        x = screen.text(x, status_y, b" | ", ATTR_INVERSE);
+        x = screen.text(x, status_y, self.path(), ATTR_INVERSE);
+        let _ = screen.text(x, status_y, b" | Ctrl+O abre", ATTR_INVERSE);
+        if self.mode == Mode::Open {
+            self.render_open_dialog(screen);
+        }
     }
 }
 
@@ -572,6 +778,34 @@ fn cursor_row(doc: &[u8], count: usize, cursor: usize) -> usize {
     }
     let _ = doc;
     row.min(count - 1)
+}
+
+fn errno_note(errno: i64) -> &'static [u8] {
+    match errno {
+        sys::EINVAL => b"EINVAL: ruta, fd o registro invalido",
+        sys::EFAULT => b"EFAULT: buffer de usuario invalido",
+        sys::ENOMEM => b"ENOMEM: documento o tabla sin capacidad",
+        sys::EPERM => b"EPERM: operacion de archivo denegada",
+        sys::ENOSYS => b"ENOSYS: servicio de archivos ausente",
+        _ => b"error de archivo no identificado",
+    }
+}
+
+/// Join one readdir basename to the default directory without ever creating
+/// an additional component or exceeding the bounded path buffer.
+fn doc_entry_path(name: &[u8], out: &mut [u8; PATH_CAP]) -> Option<usize> {
+    if name.is_empty() || name.contains(&b'/') {
+        return None;
+    }
+    let mut len = 0usize;
+    if !append(out, &mut len, DOC_DIR)
+        || !append(out, &mut len, b"/")
+        || !append(out, &mut len, name)
+        || !valid_path(&out[..len])
+    {
+        return None;
+    }
+    Some(len)
 }
 
 /// Ring-3 mirror of `vfs::validate_path` (kernel `userland/vfs.rs`): one
@@ -755,6 +989,11 @@ pub fn document_len() -> usize {
     editor().gap.len()
 }
 
+pub fn is_modal() -> bool {
+    editor().mode != Mode::Edit
+}
+
 pub fn tab_digits() -> bool {
-    editor().gap.len() == 0
+    let editor = editor();
+    editor.mode == Mode::Edit && editor.gap.len() == 0
 }
