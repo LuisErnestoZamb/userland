@@ -14,6 +14,8 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod chat;
 mod editor;
+#[cfg(not(feature = "fixture"))]
+mod gpui_window;
 mod http;
 mod launcher;
 #[cfg(not(feature = "fixture"))]
@@ -354,6 +356,11 @@ pub extern "C" fn main() -> ! {
     presenter::init();
     #[cfg(feature = "fixture")]
     window::present();
+    // G3 / UAL-10: additive GPUI window below the console band, painting the
+    // packet §10 fixed scene. Kept live on main's stack for the screendump.
+    // Refusal is loud (errno-named) and never silent; the desktop continues.
+    #[cfg(not(feature = "fixture"))]
+    let _gpui_window = gpui_window::present();
 
     let started = sys::time().max(0);
     let mut last_activity = started;
@@ -387,13 +394,7 @@ pub extern "C" fn main() -> ! {
             chrome_dirty = true;
         }
         if dirty {
-            render(
-                &screen,
-                active,
-                &closed,
-                launcher_open,
-                launcher_selection,
-            );
+            render(&screen, active, &closed, launcher_open, launcher_selection);
             dirty = false;
             #[cfg(not(feature = "fixture"))]
             {

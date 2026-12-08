@@ -14,6 +14,9 @@ userlib = { path = "../../userlib" }
 # fontkit becomes a userland-side shared crate, the D-56 mmpolicy pattern —
 # the repo-root `fontkit` symlink points at the kernel repo's crate).
 fontkit = { path = "../../fontkit" }
+# G3 / UAL-10: the GPUI-shaped API (not upstream-compatible) — additive
+# screen-pixel proof window below the console band.
+user-gpui = { path = "../gpui" }
 
 [features]
 # The desktoptest fixture build: the yellow `ring3` window replaces the

@@ -11,6 +11,14 @@ name = "user-desktop"
 version = "0.1.0"
 dependencies = [
  "fontkit",
+ "user-gpui",
+ "userlib",
+]
+
+[[package]]
+name = "user-gpui"
+version = "0.1.0"
+dependencies = [
  "userlib",
 ]
 

@@ -1,0 +1,152 @@
+//! G3 / UAL-10: additive GPUI window proof for the desktop.
+//!
+//! Opens a 200x150 GPUI-shaped window at (660, 420) below the console band,
+//! paints the packet §10 fixed scene, presents it, and keeps it live so the
+//! desktoptest PPM screendump can assert the four screen pixels. The text
+//! tabs and their VGA cell assertions are untouched (additive). On refusal
+//! a loud serial diagnostic names the errno; never a silent skip.
+
+use user_gpui::{
+    Bounds, Canvas, Element, ElementId, PaintContext, Pixels, Point, Rect, Rgba, Size, Window, px,
+};
+use userlib as sys;
+
+const WIDTH: i32 = 200;
+const HEIGHT: i32 = 150;
+const WINDOW_X: i32 = 660;
+const WINDOW_Y: i32 = 420;
+const TITLE: &str = "gpui";
+
+const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
+const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
+const PANEL: Rgba = Rgba::rgb(0x40, 0xC0, 0xFF);
+
+/// The packet §10 scene: whole-client background, a 184x40 accent panel at
+/// (8, 8), and the text run "GPUI" at (12, 56) scale 1 (fg on bg).
+struct GpuiScene;
+
+impl Element for GpuiScene {
+    fn id(&self) -> ElementId {
+        ElementId::Named("gpui-scene")
+    }
+
+    fn paint(&self, cx: &mut PaintContext<'_>, bounds: Bounds<Pixels>) {
+        let canvas: &mut Canvas<'_> = cx.canvas_mut();
+        canvas.fill_rect(bounds, BG);
+        canvas.fill_rect(
+            Rect {
+                origin: Point { x: px(8), y: px(8) },
+                size: Size {
+                    width: px(184),
+                    height: px(40),
+                },
+            },
+            PANEL,
+        );
+        let _advance = canvas.draw_text(
+            Point {
+                x: px(12),
+                y: px(56),
+            },
+            "GPUI",
+            FG,
+            BG,
+            1,
+        );
+    }
+}
+
+fn write_u64_dec(mut value: u64) {
+    let mut buf = [b'0'; 20];
+    let mut index = buf.len();
+    if value == 0 {
+        index -= 1;
+        buf[index] = b'0';
+    } else {
+        while value != 0 {
+            index -= 1;
+            buf[index] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+    }
+    let _ = sys::write(2, &buf[index..]);
+}
+
+fn write_i64(value: i64) {
+    if value < 0 {
+        let _ = sys::write(2, b"-");
+        // i64::MIN magnitude as u64 is 2^63.
+        let magnitude = (value as i128).unsigned_abs() as u64;
+        write_u64_dec(magnitude);
+    } else {
+        write_u64_dec(value as u64);
+    }
+}
+
+fn log_refusal(prefix: &[u8], errno: i64) {
+    sys::write_str("gpui: window refused: ");
+    let _ = sys::write(2, prefix);
+    sys::write_str(" errno=");
+    write_i64(errno);
+    sys::write_str("\n");
+}
+
+/// Open, paint, and present the G3 GPUI scene window. The window is kept
+/// live (not closed) so the pixels remain on screen for the screendump.
+/// Returns the live window on success; on refusal it logs a loud diagnostic
+/// and returns `None` (the desktop continues — the pixel assertions fail
+/// loudly as detection, this line is the diagnosis).
+pub fn present() -> Option<Window> {
+    let mut window = match Window::open(
+        px(WINDOW_X),
+        px(WINDOW_Y),
+        Size {
+            width: px(WIDTH),
+            height: px(HEIGHT),
+        },
+        TITLE,
+    ) {
+        Ok(window) => window,
+        Err(user_gpui::WindowError::Refused(errno)) => {
+            log_refusal(b"open", errno);
+            return None;
+        }
+        Err(user_gpui::WindowError::BadGeometry) => {
+            sys::write_str("gpui: window refused: bad-geometry\n");
+            return None;
+        }
+        Err(user_gpui::WindowError::BadTitle) => {
+            sys::write_str("gpui: window refused: bad-title\n");
+            return None;
+        }
+        Err(_) => {
+            sys::write_str("gpui: window refused: unknown\n");
+            return None;
+        }
+    };
+
+    if let Err(err) = window.draw(&GpuiScene) {
+        match err {
+            user_gpui::WindowError::Refused(errno) => log_refusal(b"draw", errno),
+            _ => {
+                sys::write_str("gpui: window refused: draw\n");
+            }
+        }
+        let _ = window.close();
+        return None;
+    }
+    if let Err(err) = window.present() {
+        match err {
+            user_gpui::WindowError::Refused(errno) => log_refusal(b"present", errno),
+            _ => {
+                sys::write_str("gpui: window refused: present\n");
+            }
+        }
+        let _ = window.close();
+        return None;
+    }
+    // Keep the existing B4 window marker so desktoptest's serial gate stays
+    // satisfiable; the G3 proof itself is the PPM screendump (packet §10).
+    sys::write_str("DESKTOP_WINDOW_OK\n");
+    Some(window)
+}
