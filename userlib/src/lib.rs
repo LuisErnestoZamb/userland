@@ -75,6 +75,10 @@ pub const NR_GFX_WINDOW_DESTROY: u64 = 39;
 // kernel/src/userland/gfx_event.rs).
 pub const NR_GFX_EVENT_READ: u64 = 40;
 pub const NR_GFX_WAIT_EVENT: u64 = 41;
+// D5a + UAL-7 — monotonic/realtime clocks and absolute-deadline sleep.
+pub const NR_CLOCK_MONOTONIC: u64 = 42;
+pub const NR_CLOCK_REALTIME: u64 = 43;
+pub const NR_CLOCK_SLEEP: u64 = 44;
 /// Fixed size of one ring-3 keyboard/mouse event record.
 pub const EVENT_RECORD_LEN: usize = 16;
 // Socket syscalls for server mode (ABI 67–72, renumbered to avoid spawn_path 61) — one handle per process.
@@ -199,6 +203,29 @@ pub fn yield_now() -> i64 {
 #[inline]
 pub fn time() -> i64 {
     arch::syscall0(NR_TIME)
+}
+
+/// Nanoseconds since boot from the same monotonic base used by
+/// [`clock_sleep_until`]. The PIT gives nanosecond units at 10 ms resolution.
+#[inline]
+pub fn clock_monotonic_ns() -> i64 {
+    arch::syscall0(NR_CLOCK_MONOTONIC)
+}
+
+/// Unix epoch nanoseconds from the CMOS RTC, with a zero fractional part.
+/// Returns `EINVAL` when the RTC is unavailable or the epoch overflows `i64`.
+#[inline]
+pub fn clock_realtime_ns() -> i64 {
+    arch::syscall0(NR_CLOCK_REALTIME)
+}
+
+/// Park until an absolute [`clock_monotonic_ns`] deadline. Past deadlines
+/// return immediately; negative deadlines and deadlines over 60 seconds ahead
+/// return `EINVAL`. The bounded wait runs in the kernel without scheduling a
+/// peer and halts between PIT ticks rather than busy-polling.
+#[inline]
+pub fn clock_sleep_until(deadline_ns: i64) -> i64 {
+    arch::syscall1(NR_CLOCK_SLEEP, deadline_ns as u64)
 }
 
 // --- Hito 3: console + VGA service ---------------------------------------
