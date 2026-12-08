@@ -16,6 +16,9 @@
 //! The hito-3 console and hito-4 FS/editor proofs run first (see `legacy`)
 //! because the U1 loader has a single capture slot. UAL-4b's shared-surface
 //! proof then emits `USER_SURFACE_OK` before this process's `USER_NET_OK`.
+//! S3's pipe proof follows: a second ring-3 process spawned from this same
+//! module writes to an inherited pipe end and the parent reads it to EOF
+//! (`USER_PIPE_OK`), before the event/waiting tail.
 
 #![no_std]
 #![no_main]
@@ -27,6 +30,7 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 mod events;
 mod gpui;
 mod legacy;
+mod pipe;
 mod surface;
 mod window;
 
@@ -94,11 +98,15 @@ fn write_u64(mut value: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
+    // A spawned child (S3's pipe writer) replays nothing: it writes its
+    // payload and exits, so no boot marker is emitted twice or out of order.
+    pipe::child_if_spawned();
     legacy::prove();
     surface::prove();
     window::prove();
     gpui::prove();
     net_proof();
+    pipe::prove();
     events::prove();
     sys::exit(0)
 }
