@@ -79,8 +79,14 @@ pub const NR_GFX_WAIT_EVENT: u64 = 41;
 pub const NR_CLOCK_MONOTONIC: u64 = 42;
 pub const NR_CLOCK_REALTIME: u64 = 43;
 pub const NR_CLOCK_SLEEP: u64 = 44;
-// D5b — kernel entropy for std's random backend.
+// D5b — kernel entropy, file positioning/length, argv, and aligned mappings.
 pub const NR_RANDOM_BYTES: u64 = 45;
+pub const NR_SEEK: u64 = 46;
+pub const NR_TRUNCATE: u64 = 47;
+pub const NR_PROC_ARGS: u64 = 50;
+pub const NR_MEM_MAP_ALIGNED: u64 = 51;
+// D7 — reap any exited child and report its pid.
+pub const NR_WAIT_ANY: u64 = 59;
 /// Fixed size of one ring-3 keyboard/mouse event record.
 pub const EVENT_RECORD_LEN: usize = 16;
 // Socket syscalls for server mode (ABI 67–72, renumbered to avoid spawn_path 61) — one handle per process.
@@ -126,6 +132,17 @@ pub const O_CREAT: u64 = 0x40;
 pub const O_TRUNC: u64 = 0x200;
 /// Start every write at end of file.
 pub const O_APPEND: u64 = 0x400;
+
+/// Seek relative to the start of the file.
+pub const SEEK_SET: u64 = 0;
+/// Seek relative to the descriptor's current offset.
+pub const SEEK_CUR: u64 = 1;
+/// Seek relative to the current end of file.
+pub const SEEK_END: u64 = 2;
+/// The only flag value currently accepted by [`mem_map_aligned`].
+pub const MEM_MAP_DEFAULT: u64 = 0;
+/// Maximum serialized size of one `proc_args` record.
+pub const PROC_ARGS_RECORD_CAP: usize = 256;
 
 /// `Stat` record size: `size: u64 LE`, `kind: u8` (0 file / 1 dir),
 /// `flags: u8`, six reserved bytes.
@@ -414,6 +431,23 @@ pub fn fs_readdir(fd: i64, out: &mut [u8]) -> i64 {
     )
 }
 
+/// Move a volume descriptor's offset. `whence` is [`SEEK_SET`], [`SEEK_CUR`],
+/// or [`SEEK_END`]. Returns the new offset, bounded to `0..=4096`, or `EINVAL`
+/// for an invalid descriptor, overflow, negative result, or invalid whence.
+#[inline]
+pub fn fs_seek(fd: i64, offset: i64, whence: u64) -> i64 {
+    arch::syscall3(NR_SEEK, fd as u64, offset as u64, whence)
+}
+
+/// Set a writable regular file's length, up to the 4096-byte volume-slot cap.
+/// Growth reads as zeros and shrinking discards the tail. The descriptor's
+/// offset is unchanged. Returns `0`, `EINVAL`, or `EPERM` (read-only fd or a
+/// non-regular file).
+#[inline]
+pub fn fs_truncate(fd: i64, len: u64) -> i64 {
+    arch::syscall2(NR_TRUNCATE, fd as u64, len)
+}
+
 /// Decode the little-endian `size` field of a `Stat` record. `None` when
 /// the record is short. No allocation, no panic.
 #[inline]
@@ -597,6 +631,33 @@ pub fn mmap(len: usize) -> Result<core::ptr::NonNull<u8>, i64> {
 #[inline]
 pub fn munmap(ptr: core::ptr::NonNull<u8>, len: usize) -> i64 {
     arch::syscall2(NR_MUNMAP, ptr.as_ptr() as u64, len as u64)
+}
+
+/// Map zero-filled anonymous user-RW memory at a power-of-two alignment.
+/// `flags` must be [`MEM_MAP_DEFAULT`]. Alignments above 4096 use a private
+/// padded backing mapping; calling [`munmap`] with the returned pointer and
+/// the original `len` releases the whole backing extent. Errors match `mmap`.
+#[inline]
+pub fn mem_map_aligned(
+    len: usize,
+    align: u64,
+    flags: u64,
+) -> Result<core::ptr::NonNull<u8>, i64> {
+    let ret = arch::syscall3(NR_MEM_MAP_ALIGNED, len as u64, align, flags);
+    if ret < 0 {
+        return Err(ret);
+    }
+    core::ptr::NonNull::new(ret as *mut u8).ok_or(EFAULT)
+}
+
+/// Serialize the calling process's argv/environment record into `out`.
+/// Returns the whole record length or a negative errno; short buffers are
+/// refused without a partial write. Wire format: `ARGV`, version 1, `argc`,
+/// `envc`, reserved byte, little-endian `u16` payload offsets, then the
+/// NUL-terminated strings. `envc` is currently zero.
+#[inline]
+pub fn proc_args(out: &mut [u8]) -> i64 {
+    arch::syscall2(NR_PROC_ARGS, out.as_mut_ptr() as u64, out.len() as u64)
 }
 
 // --- UAL-4b: shared pixel surfaces ----------------------------------------
@@ -836,6 +897,20 @@ pub fn spawn(path: &[u8], argv: &[u8]) -> i64 {
 #[inline]
 pub fn waitpid(pid: u32, opts: u64) -> i64 {
     arch::syscall2(NR_WAITPID, u64::from(pid), opts)
+}
+
+/// Reap the lowest-pid exited child of this process. On success, writes its
+/// pid as little-endian `u32` into `out_pid[..4]` and returns its exit code.
+/// With no reapable child, returns `0` for [`WNOHANG`] or [`EBUSY`] otherwise.
+/// `out_pid` must contain at least four bytes; only those four are written.
+#[inline]
+pub fn wait_any(out_pid: &mut [u8], opts: u64) -> i64 {
+    arch::syscall3(
+        NR_WAIT_ANY,
+        out_pid.as_mut_ptr() as u64,
+        out_pid.len() as u64,
+        opts,
+    )
 }
 
 /// Terminate a live child (`pid`), or the caller itself (`pid == 0`, or any
