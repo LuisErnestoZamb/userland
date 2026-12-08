@@ -20,12 +20,17 @@ import sys
 
 STDPAL = Path(__file__).resolve().parent.parent
 REPO = STDPAL.parent.parent
+# D-56 split the ring-3 tenants into this repository while `kernel/` and its
+# `mmpolicy` stayed in the sibling kernel repository. The caps this harness
+# transcribes are the *kernel's* compiled policy, so they are read there.
+# `REEMPLAZO_KERNEL_REPO` overrides the sibling default.
+KERNEL_REPO = Path(os.environ.get("REEMPLAZO_KERNEL_REPO") or (REPO.parent / "reemplazo"))
 OUT = STDPAL / "target" / "alloc-harness"
 LOGS = OUT / "logs"
 PAL = STDPAL / "target/stdpal/rust-src/library/std/src/sys/alloc/reemplazo.rs"
-MM_POLICY = REPO / "mmpolicy/src/lib.rs"
-KERNEL_MEMORY = REPO / "kernel/src/memory.rs"
-KERNEL_SYSCALL = REPO / "kernel/src/userland/syscall.rs"
+MM_POLICY = KERNEL_REPO / "mmpolicy/src/lib.rs"
+KERNEL_MEMORY = KERNEL_REPO / "kernel/src/memory.rs"
+KERNEL_SYSCALL = KERNEL_REPO / "kernel/src/userland/syscall.rs"
 TABLE_FRAME_CAP = "MAX_TABLE_FRAMES_PER_PROCESS"
 TABLE_FRAME_REQUIRED = "MAX_TABLE_FRAMES_REQUIRED"
 
@@ -36,19 +41,22 @@ def run(command: list[str], log: Path, expected: int | None = 0) -> subprocess.C
         command,
         cwd=STDPAL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
         env={key: value for key, value in os.environ.items() if key != "REEMPLAZO_HARNESS_ABORT"},
         check=False,
     )
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text(
-        f"$ {printable}\n{result.stdout}\n[exit {result.returncode}]\n",
+        f"$ {printable}\n[stdout]\n{result.stdout}\n[stderr]\n{result.stderr}\n[exit {result.returncode}]\n",
         encoding="utf-8",
     )
     if expected is not None and result.returncode != expected:
         print(result.stdout, end="", file=sys.stderr)
-        raise RuntimeError(f"{printable}: exit {result.returncode}, expected {expected}; see {log}")
+        print(result.stderr, end="", file=sys.stderr)
+        raise RuntimeError(
+            f"{printable}: exit {result.returncode}, expected {expected}; see {log}"
+        )
     return result
 
 
@@ -74,24 +82,48 @@ def scaled_page_constant(source: str, name: str) -> tuple[int, int]:
     return int(match.group(1)), source.count("\n", 0, match.start()) + 1
 
 
-def table_frame_caps(host: str) -> tuple[int, int]:
-    """Read the compiled policy value and its independently calculated need."""
-    result = run(
+def table_frame_caps() -> tuple[int, int]:
+    """Read the compiled policy value and its independently calculated need.
+
+    D4 review F3-N2: this no longer goes through `cargo`. Cargo resolves the
+    *whole* workspace graph even for `-p mmpolicy` (kernel git dependencies,
+    a build-directory lock), and `stdpal-caps` is `required-features =
+    ["host-caps"]` since `08bf79c`. `mmpolicy` is deliberately
+    zero-dependency, so the library and its host printer are compiled
+    directly with `rustc` — no dependency resolution, no lock, and the
+    `host-caps` gate is moot for a direct compile. The cargo form
+    (`cargo run --manifest-path <kernel-repo>/Cargo.toml -p mmpolicy
+    --features host-caps --bin stdpal-caps --target <host>`) is the
+    fallback if this ever breaks.
+    """
+    lib = OUT / "libmmpolicy.rlib"
+    printer = OUT / "stdpal-caps"
+    run(
         [
-            "cargo",
-            "run",
-            "--quiet",
-            "--manifest-path",
-            str(REPO / "Cargo.toml"),
-            "-p",
+            "rustc",
+            "--edition=2024",
+            "--crate-name",
             "mmpolicy",
-            "--bin",
-            "stdpal-caps",
-            "--target",
-            host,
+            "--crate-type=lib",
+            "-o",
+            str(lib),
+            str(KERNEL_REPO / "mmpolicy/src/lib.rs"),
         ],
-        LOGS / "mmpolicy-caps.log",
+        LOGS / "mmpolicy-lib.log",
     )
+    run(
+        [
+            "rustc",
+            "--edition=2024",
+            "--extern",
+            f"mmpolicy={lib}",
+            "-o",
+            str(printer),
+            str(KERNEL_REPO / "mmpolicy/src/bin/stdpal-caps.rs"),
+        ],
+        LOGS / "mmpolicy-caps-compile.log",
+    )
+    result = run([str(printer)], LOGS / "mmpolicy-caps.log")
     values: dict[str, int] = {}
     for line in result.stdout.splitlines():
         name, separator, value = line.partition("=")
@@ -111,6 +143,28 @@ def table_frame_caps(host: str) -> tuple[int, int]:
     return cap, required
 
 
+def user_window(memory: str) -> tuple[int, int, int]:
+    """`USER_BASE`/`USER_END`/`USER_STACK_SIZE` from `kernel/src/memory.rs`.
+
+    D4 review F3-N8: the fake's window equals the kernel's
+    `min(brk_end + MAX_WINDOW_SPAN, stack_base, user_end)` limit only while
+    `brk_end + MAX_WINDOW_SPAN` stays below the stack base and the window
+    end, so the harness needs the real constants. Fail closed on drift:
+    `USER_END` and `USER_STACK_SIZE` are derived expressions, so their exact
+    text is pinned here rather than re-evaluated generically.
+    """
+    match = re.search(r"pub const USER_BASE: u64 = (0x[0-9a-fA-F_]+);", memory)
+    if match is None:
+        raise RuntimeError("cannot re-read USER_BASE from kernel/src/memory.rs")
+    base = int(match.group(1).replace("_", ""), 16)
+    base_line = memory.count("\n", 0, match.start()) + 1
+    if "USER_END: u64 = USER_BASE + (1 << 30);" not in memory:
+        raise RuntimeError("USER_END derivation drifted from USER_BASE + (1 << 30)")
+    if "USER_STACK_SIZE: u64 = 16 * 1024;" not in memory:
+        raise RuntimeError("USER_STACK_SIZE derivation drifted from 16 * 1024")
+    return base, base + (1 << 30), 16 * 1024
+
+
 def generate_caps(host: str) -> dict[str, int]:
     policy = MM_POLICY.read_text(encoding="utf-8")
     memory = KERNEL_MEMORY.read_text(encoding="utf-8")
@@ -122,9 +176,10 @@ def generate_caps(host: str) -> dict[str, int]:
     window_pages, window_line = scaled_page_constant(policy, "MAX_WINDOW_SPAN")
     user_pages, user_pages_line = source_constant(memory, "MAX_USER_PAGES")
     user_tables, user_tables_line = source_constant(memory, "MAX_USER_TABLES")
+    user_base, user_end, user_stack = user_window(memory)
     nr_mmap, nr_mmap_line = source_constant(syscall, "NR_MMAP")
     nr_munmap, nr_munmap_line = source_constant(syscall, "NR_MUNMAP")
-    table_frames, table_frames_required = table_frame_caps(host)
+    table_frames, table_frames_required = table_frame_caps()
 
     caps = {
         "PAGE_SIZE": page_size,
@@ -137,6 +192,9 @@ def generate_caps(host: str) -> dict[str, int]:
         "MAX_TABLE_FRAMES_REQUIRED": table_frames_required,
         "MAX_USER_PAGES": user_pages,
         "MAX_USER_TABLES": user_tables,
+        "USER_BASE": user_base,
+        "USER_END": user_end,
+        "USER_STACK_SIZE": user_stack,
         "NR_MMAP": nr_mmap,
         "NR_MUNMAP": nr_munmap,
     }
@@ -152,6 +210,9 @@ def generate_caps(host: str) -> dict[str, int]:
         f"const MAX_TABLE_FRAMES_REQUIRED: usize = {table_frames_required}; // mmpolicy::max_table_frames_for_adjacent_spans",
         f"const MAX_USER_PAGES: usize = {user_pages}; // kernel/src/memory.rs:{user_pages_line}",
         f"const MAX_USER_TABLES: usize = {user_tables}; // kernel/src/memory.rs:{user_tables_line}",
+        f"const USER_BASE: u64 = {user_base:#x}; // kernel/src/memory.rs (USER_BASE)",
+        f"const USER_END: u64 = {user_end:#x}; // kernel/src/memory.rs (USER_BASE + (1 << 30))",
+        f"const USER_STACK_SIZE: u64 = {user_stack}; // kernel/src/memory.rs (16 * 1024)",
         f"const NR_MMAP: u64 = {nr_mmap}; // kernel/src/userland/syscall.rs:{nr_mmap_line}",
         f"const NR_MUNMAP: u64 = {nr_munmap}; // kernel/src/userland/syscall.rs:{nr_munmap_line}",
         "",
@@ -259,6 +320,14 @@ def mutations(original: str) -> list[tuple[str, str | None, str]]:
         "    }\n"
         "    if ptr.is_null() {\n        return ptr::null_mut();\n    }",
     )
+    drop_mapping_len_refusal = replace_once(
+        original,
+        "    let Some(mapped_len) = mapping_len(layout) else {\n        fatal();\n    };",
+        "    let Some(mapped_len) = mapping_len(layout) else {\n"
+        "        // Mutation: deliberately swallow an invalid release layout.\n"
+        "        return;\n"
+        "    };",
+    )
     return [
         ("non_harness_arm", None, "length_classes_use_rounded_mmap_and_munmap"),
         ("round_down", round_down, "length_classes_use_rounded_mmap_and_munmap"),
@@ -268,6 +337,7 @@ def mutations(original: str) -> list[tuple[str, str | None, str]]:
         ("drop_null_release_check", no_null_release_check, "fatal_refusals_abort_without_unwind"),
         ("nonnull_zero_size", nonnull_zero, "zero_size_and_zeroed_allocation"),
         ("fresh_pointer_realloc_zero", fresh_realloc_zero, "realloc_zero_is_defensive_and_preserves_old"),
+        ("drop_mapping_len_refusal", drop_mapping_len_refusal, "fatal_refusals_abort_without_unwind"),
     ]
 
 
