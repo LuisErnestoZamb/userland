@@ -79,12 +79,19 @@ pub extern "C" fn main() -> ! {
             sys::write_str("FATAL: ushell: Read failed\n");
             sys::exit(1);
         } else {
-            // Non-blocking Read with no complete line: yield and retry.
+            // Non-blocking Read with no complete line: sleep two PIT ticks
+            // and retry. The absolute deadline uses clock_monotonic's epoch;
+            // keyboard input remains queued by the kernel while we halt.
             polls = polls.saturating_add(1);
             if polls > MAX_POLLS {
                 sys::exit(0);
             }
-            let _ = sys::yield_now();
+            let now = sys::clock_monotonic_ns();
+            if now < 0 {
+                sys::write_str("FATAL: ushell: monotonic clock failed\n");
+                sys::exit(1);
+            }
+            let _ = sys::clock_sleep_until(now.saturating_add(20_000_000));
         }
     }
 }
