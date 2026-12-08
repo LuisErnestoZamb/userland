@@ -627,3 +627,177 @@ pub fn render(screen: &Screen) {
         screen.cell(cursor_x, y, glyph, ATTR_TITLE);
     }
 }
+
+/// G5: render the chat tab into a GPUI canvas (no VGA cells).
+pub fn paint_gpui(
+    canvas: &mut user_gpui::Canvas<'_>,
+    bounds: user_gpui::Bounds<user_gpui::Pixels>,
+) {
+    use user_gpui::{Point, Rect, Rgba, Size, px};
+    chat().initialize();
+    const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
+    const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
+    const HDR_BG: Rgba = Rgba::rgb(0x2E, 0x6D, 0xA4);
+    const INPUT_BG: Rgba = Rgba::rgb(0x40, 0xC0, 0xFF);
+    const INPUT_FG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
+
+    canvas.fill_rect(bounds, BG);
+    canvas.fill_rect(
+        Rect {
+            origin: Point { x: px(0), y: px(0) },
+            size: Size {
+                width: bounds.size.width,
+                height: px(10),
+            },
+        },
+        HDR_BG,
+    );
+    let _ = canvas.draw_text(Point { x: px(2), y: px(1) }, "chat  model=", FG, HDR_BG, 1);
+    let this = chat();
+    // model name (ascii)
+    let mlen = this.config.model_len.min(32);
+    if mlen > 0 {
+        if let Ok(s) = core::str::from_utf8(&this.config.model[..mlen]) {
+            let _ = canvas.draw_text(
+                Point {
+                    x: px(98),
+                    y: px(1),
+                },
+                s,
+                FG,
+                HDR_BG,
+                1,
+            );
+        }
+    }
+    let state = if this.busy { " [waiting]" } else { " [ready]" };
+    let _ = canvas.draw_text(
+        Point {
+            x: px(98 + (mlen as i32) * 8),
+            y: px(1),
+        },
+        state,
+        FG,
+        HDR_BG,
+        1,
+    );
+
+    // Scrollback (wrapped, tail).
+    let max_cols = ((bounds.size.width.0.max(1) - 4) / 8).max(1) as usize;
+    let line_h = 10i32;
+    let top_y = 12i32;
+    let bottom_reserve = 12i32;
+    let avail_h = (bounds.size.height.0 - top_y - bottom_reserve).max(line_h);
+    let max_lines = (avail_h / line_h).max(1) as usize;
+    let mut ring: [[u8; 96]; 24] = [[b' '; 96]; 24];
+    let mut ring_len_arr: [usize; 24] = [0; 24];
+    let mut ring_n: usize = 0;
+    let mut rcol: usize = 0;
+    let mut rrow: [u8; 96] = [b' '; 96];
+    let mut rlen: usize = 0;
+    fn push_row(
+        ring: &mut [[u8; 96]; 24],
+        ring_len: &mut [usize; 24],
+        ring_n: &mut usize,
+        rrow: &[u8; 96],
+        rlen: usize,
+    ) {
+        let slot = *ring_n % 24;
+        ring[slot] = *rrow;
+        ring_len[slot] = rlen;
+        *ring_n += 1;
+    }
+    for &b in &this.scrollback[..this.scroll_len] {
+        if b == b'\n' {
+            push_row(&mut ring, &mut ring_len_arr, &mut ring_n, &rrow, rlen);
+            rrow = [b' '; 96];
+            rlen = 0;
+            rcol = 0;
+            continue;
+        }
+        if rcol >= max_cols {
+            push_row(&mut ring, &mut ring_len_arr, &mut ring_n, &rrow, rlen);
+            rrow = [b' '; 96];
+            rlen = 0;
+            rcol = 0;
+        }
+        let ch = if b.is_ascii_graphic() || b == b' ' {
+            b
+        } else {
+            b'?'
+        };
+        if rlen < 96 {
+            rrow[rlen] = ch;
+            rlen += 1;
+        }
+        rcol += 1;
+    }
+    if rlen > 0 || this.scroll_len == 0 {
+        push_row(&mut ring, &mut ring_len_arr, &mut ring_n, &rrow, rlen);
+    }
+    let total = ring_n;
+    let show = max_lines.min(24).min(total);
+    let start_row = total.saturating_sub(show);
+    for i in 0..show {
+        let idx = (start_row + i) % 24;
+        let len = ring_len_arr[idx].min(max_cols).min(96);
+        if len == 0 {
+            continue;
+        }
+        if let Ok(s) = core::str::from_utf8(&ring[idx][..len]) {
+            let _ = canvas.draw_text(
+                Point {
+                    x: px(2),
+                    y: px(top_y + (i as i32) * line_h),
+                },
+                s,
+                FG,
+                BG,
+                1,
+            );
+        }
+    }
+
+    // Input line.
+    let input_y = bounds.size.height.0 - 10;
+    canvas.fill_rect(
+        Rect {
+            origin: Point {
+                x: px(0),
+                y: px(input_y),
+            },
+            size: Size {
+                width: bounds.size.width,
+                height: px(10),
+            },
+        },
+        INPUT_BG,
+    );
+    let _ = canvas.draw_text(
+        Point {
+            x: px(2),
+            y: px(input_y + 1),
+        },
+        "> ",
+        INPUT_FG,
+        INPUT_BG,
+        1,
+    );
+    let avail = max_cols.saturating_sub(2);
+    let start = this.input_len.saturating_sub(avail);
+    let ilen = (this.input_len - start).min(avail);
+    if ilen > 0 {
+        if let Ok(s) = core::str::from_utf8(&this.input[start..start + ilen]) {
+            let _ = canvas.draw_text(
+                Point {
+                    x: px(18),
+                    y: px(input_y + 1),
+                },
+                s,
+                INPUT_FG,
+                INPUT_BG,
+                1,
+            );
+        }
+    }
+}

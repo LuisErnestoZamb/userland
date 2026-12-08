@@ -304,3 +304,160 @@ pub fn render(screen: &Screen) {
         screen.cell(x, y, b' ', ATTR_TITLE);
     }
 }
+
+/// G5: render the terminal into a GPUI canvas (no VGA cells). Pure pixel
+/// painting over the terminal's own output/input state.
+pub fn paint_gpui(
+    canvas: &mut user_gpui::Canvas<'_>,
+    bounds: user_gpui::Bounds<user_gpui::Pixels>,
+) {
+    use user_gpui::{Point, Rect, Rgba, Size, px};
+    init();
+    const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
+    const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
+    const HDR_BG: Rgba = Rgba::rgb(0x2E, 0x6D, 0xA4);
+    const INPUT_BG: Rgba = Rgba::rgb(0x40, 0xC0, 0xFF);
+    const INPUT_FG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
+
+    canvas.fill_rect(bounds, BG);
+    canvas.fill_rect(
+        Rect {
+            origin: Point { x: px(0), y: px(0) },
+            size: Size {
+                width: bounds.size.width,
+                height: px(10),
+            },
+        },
+        HDR_BG,
+    );
+    let _ = canvas.draw_text(
+        Point { x: px(2), y: px(1) },
+        "terminal  help echo uptime ping resolve",
+        FG,
+        HDR_BG,
+        1,
+    );
+
+    let this = terminal();
+    // Render output lines (simple wrapping by bytes, fixed 8px glyph advance).
+    let max_cols = ((bounds.size.width.0.max(1) - 4) / 8).max(1) as usize;
+    let line_h = 10i32;
+    let top_y = 12i32;
+    let bottom_reserve = 12i32;
+    let avail_h = (bounds.size.height.0 - top_y - bottom_reserve).max(line_h);
+    let max_lines = (avail_h / line_h).max(1) as usize;
+
+    // Collect last max_lines wrapped rows from output into a small ring.
+    let mut ring: [[u8; 96]; 24] = [[b' '; 96]; 24];
+    let mut ring_len: [usize; 24] = [0; 24];
+    let mut ring_n: usize = 0;
+    let mut rcol: usize = 0;
+    let mut rrow: [u8; 96] = [b' '; 96];
+    let mut rlen: usize = 0;
+    fn push_row(
+        ring: &mut [[u8; 96]; 24],
+        ring_len: &mut [usize; 24],
+        ring_n: &mut usize,
+        rrow: &[u8; 96],
+        rlen: usize,
+    ) {
+        let slot = *ring_n % 24;
+        ring[slot] = *rrow;
+        ring_len[slot] = rlen;
+        *ring_n += 1;
+    }
+    for &b in &this.output[..this.output_len] {
+        if b == b'\n' {
+            push_row(&mut ring, &mut ring_len, &mut ring_n, &rrow, rlen);
+            rrow = [b' '; 96];
+            rlen = 0;
+            rcol = 0;
+            continue;
+        }
+        if rcol >= max_cols {
+            push_row(&mut ring, &mut ring_len, &mut ring_n, &rrow, rlen);
+            rrow = [b' '; 96];
+            rlen = 0;
+            rcol = 0;
+        }
+        let ch = if b.is_ascii_graphic() || b == b' ' {
+            b
+        } else {
+            b'?'
+        };
+        if rlen < 96 {
+            rrow[rlen] = ch;
+            rlen += 1;
+        }
+        rcol += 1;
+    }
+    if rlen > 0 || this.output_len == 0 {
+        push_row(&mut ring, &mut ring_len, &mut ring_n, &rrow, rlen);
+    }
+    let total = ring_n;
+    let show = max_lines.min(24).min(total);
+    let start = total.saturating_sub(show);
+    for i in 0..show {
+        let idx = (start + i) % 24;
+        let len = ring_len[idx].min(max_cols).min(96);
+        if len == 0 {
+            continue;
+        }
+        // draw_text takes &str; our bytes are ascii
+        if let Ok(s) = core::str::from_utf8(&ring[idx][..len]) {
+            let _ = canvas.draw_text(
+                Point {
+                    x: px(2),
+                    y: px(top_y + (i as i32) * line_h),
+                },
+                s,
+                FG,
+                BG,
+                1,
+            );
+        }
+    }
+
+    // Input line at bottom.
+    let input_y = bounds.size.height.0 - 10;
+    canvas.fill_rect(
+        Rect {
+            origin: Point {
+                x: px(0),
+                y: px(input_y),
+            },
+            size: Size {
+                width: bounds.size.width,
+                height: px(10),
+            },
+        },
+        INPUT_BG,
+    );
+    let _ = canvas.draw_text(
+        Point {
+            x: px(2),
+            y: px(input_y + 1),
+        },
+        "$ ",
+        INPUT_FG,
+        INPUT_BG,
+        1,
+    );
+    let avail = max_cols.saturating_sub(2);
+    let start = this.input_len.saturating_sub(avail);
+    let ilen = (this.input_len - start).min(avail);
+    if ilen > 0 {
+        if let Ok(s) = core::str::from_utf8(&this.input[start..start + ilen]) {
+            let _ = canvas.draw_text(
+                Point {
+                    x: px(18),
+                    y: px(input_y + 1),
+                },
+                s,
+                INPUT_FG,
+                INPUT_BG,
+                1,
+            );
+        }
+    }
+}

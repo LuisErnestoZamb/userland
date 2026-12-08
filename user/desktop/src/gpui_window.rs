@@ -1,5 +1,6 @@
 //! G3 / UAL-10: additive GPUI window proof for the desktop.
 //! G4: editor tab renders through the GPUI API in this same client area.
+//! G5: chat and terminal tabs render through the GPUI API too.
 //!
 //! Opens a 200x150 GPUI-shaped window at (660, 420) below the console band,
 //! paints the packet §10 fixed scene, presents it, and keeps it live so the
@@ -67,6 +68,28 @@ impl Element for EditorScene {
 
     fn paint(&self, cx: &mut PaintContext<'_>, bounds: Bounds<Pixels>) {
         crate::editor::paint_gpui(cx.canvas_mut(), bounds);
+    }
+}
+
+/// G5: chat content rendered through the GPUI API.
+struct ChatScene;
+impl Element for ChatScene {
+    fn id(&self) -> ElementId {
+        ElementId::Named("gpui-chat")
+    }
+    fn paint(&self, cx: &mut PaintContext<'_>, bounds: Bounds<Pixels>) {
+        crate::chat::paint_gpui(cx.canvas_mut(), bounds);
+    }
+}
+
+/// G5: terminal content rendered through the GPUI API.
+struct TerminalScene;
+impl Element for TerminalScene {
+    fn id(&self) -> ElementId {
+        ElementId::Named("gpui-terminal")
+    }
+    fn paint(&self, cx: &mut PaintContext<'_>, bounds: Bounds<Pixels>) {
+        crate::terminal::paint_gpui(cx.canvas_mut(), bounds);
     }
 }
 
@@ -176,7 +199,18 @@ pub fn paint_editor(window: &mut Window) {
     let _ = draw_and_present(window, &EditorScene, b"editor");
 }
 
+/// G5: repaint the live window with chat content.
+pub fn paint_chat(window: &mut Window) {
+    let _ = draw_and_present(window, &ChatScene, b"chat");
+}
+
+/// G5: repaint the live window with terminal content.
+pub fn paint_terminal(window: &mut Window) {
+    let _ = draw_and_present(window, &TerminalScene, b"terminal");
+}
+
 /// G4: repaint the live window with the fixed G3 §10 scene.
+#[allow(dead_code)]
 pub fn paint_fixed(window: &mut Window) {
     let _ = draw_and_present(window, &GpuiScene, b"fixed");
 }

@@ -399,7 +399,8 @@ pub extern "C" fn main() -> ! {
             if let Some(ref mut win) = gpui_win {
                 match active {
                     Tab::Editor => crate::gpui_window::paint_editor(win),
-                    _ => crate::gpui_window::paint_fixed(win),
+                    Tab::Chat => crate::gpui_window::paint_chat(win),
+                    Tab::Terminal => crate::gpui_window::paint_terminal(win),
                 }
             }
             render(&screen, active, &closed, launcher_open, launcher_selection);
