@@ -25,6 +25,14 @@ const PANEL: u32 = 0x1B_2430;
 const SUNKEN: u32 = 0x08_0D12;
 const CHIP_ACTIVE: u32 = 0x2E_6DA4;
 
+/// Pointer state for the shell-owned row. The VGA attributes keep their
+/// established meaning; these states affect only the presented pixels.
+#[derive(Clone, Copy, Default)]
+pub struct ChromeState {
+    pub hovered_tab: Option<usize>,
+    pub pressed_tab: Option<usize>,
+}
+
 /// `GlyphCache::new()` is deliberately all-zero. The desktop ELF gate refuses
 /// NOBITS/.bss, so its storage lives beside a nonzero, runtime-checked byte in
 /// the one presenter static. That keeps the whole allocation file-backed.
@@ -39,6 +47,7 @@ struct Presenter {
     mapping: i64,
     width: usize,
     height: usize,
+    state: ChromeState,
     cache: CacheStorage,
 }
 
@@ -50,6 +59,10 @@ impl Presenter {
             mapping: 0,
             width: 1,
             height: 1,
+            state: ChromeState {
+                hovered_tab: None,
+                pressed_tab: None,
+            },
             cache: CacheStorage {
                 elf_data_sentinel: 0xA5,
                 cache: GlyphCache::new(),
@@ -221,6 +234,38 @@ fn colors(attr: u8) -> (u32, u32) {
     }
 }
 
+fn mix(color: u32, target: u32, percent: u32) -> u32 {
+    fn channel(color: u32, target: u32, shift: u32, percent: u32) -> u32 {
+        let from = (color >> shift) & 0xFF;
+        let to = (target >> shift) & 0xFF;
+        (from * (100 - percent) + to * percent + 50) / 100
+    }
+    (channel(color, target, 16, percent) << 16)
+        | (channel(color, target, 8, percent) << 8)
+        | channel(color, target, 0, percent)
+}
+
+fn tab_at_column(col: usize) -> Option<usize> {
+    match col {
+        0..=8 => Some(0),
+        9..=19 => Some(1),
+        20..=32 => Some(2),
+        _ => None,
+    }
+}
+
+fn chrome_background(col: usize, attr: u8, state: ChromeState) -> Option<u32> {
+    let tab = tab_at_column(col)?;
+    let (base, _) = colors(attr);
+    if state.pressed_tab == Some(tab) {
+        Some(mix(base, 0, 18))
+    } else if state.hovered_tab == Some(tab) {
+        Some(mix(base, 0xFF_FFFF, 12))
+    } else {
+        None
+    }
+}
+
 fn draw_cell(
     canvas: &mut Canvas<'_>,
     cache: &mut GlyphCache,
@@ -229,9 +274,10 @@ fn draw_cell(
     row: usize,
     glyph: u8,
     attr: u8,
+    background_override: Option<u32>,
 ) {
     let (background, foreground) = colors(attr);
-    canvas.fill(rect, background);
+    canvas.fill(rect, background_override.unwrap_or(background));
     if glyph == b' ' || rect.w == 0 || rect.h == 0 {
         return;
     }
@@ -266,7 +312,7 @@ fn draw_cell(
 /// Present the already-flushed cell stream. A peek reads the kernel's RAM text
 /// buffer in whole-panel mode, not the disabled pixel mirror, so this is the
 /// same byte source as every established desktoptest cell assertion.
-pub fn present() {
+fn present_rows(state: ChromeState, chrome_only: bool) {
     let (mapping, width, height, window) = {
         let this = presenter();
         (this.mapping, this.width, this.height, this.window)
@@ -287,10 +333,16 @@ pub fn present() {
         width,
         height,
     };
-    for row in 0..ROWS {
+    let rows = if chrome_only { 1 } else { ROWS };
+    for row in 0..rows {
         for col in 0..COLS {
             let (glyph, attr) = sys::vga_peek(col as u16, row as u16).unwrap_or((b'?', 0x07));
             let rect = cell_rect(width, height, col, row);
+            let background = if row == 0 {
+                chrome_background(col, attr, state)
+            } else {
+                None
+            };
             draw_cell(
                 &mut canvas,
                 &mut presenter().cache.cache,
@@ -299,14 +351,47 @@ pub fn present() {
                 row,
                 glyph,
                 attr,
+                background,
             );
         }
     }
     expect(sys::gfx_window_present(window) == 0, b"workspace present");
 }
 
+pub fn set_chrome_state(state: ChromeState) {
+    presenter().state = state;
+}
+
+pub fn present() {
+    let state = presenter().state;
+    present_rows(state, false);
+}
+
+/// Hover/press transitions redraw only the bar's source cells. The compositor
+/// still validates the scene, but every pixel outside the bar remains identical
+/// (and no application cell is re-rasterized on a pointer-motion record).
+pub fn present_chrome() {
+    let state = presenter().state;
+    present_rows(state, true);
+}
+
 /// Screen offset of the surface's client origin. Kept public for the pointer
 /// hit-test, which consumes framebuffer-relative mouse coordinates.
 pub const fn client_origin() -> (i32, i32) {
     (FRAME_CLIENT_LEFT, FRAME_CLIENT_TOP)
+}
+
+pub const fn bar_height() -> i32 {
+    BAR_HEIGHT as i32
+}
+
+/// `(surface width, surface height, framebuffer width, framebuffer height)`.
+pub fn geometry() -> (i32, i32, i32, i32) {
+    let this = presenter();
+    (
+        this.width as i32,
+        this.height as i32,
+        (this.width + FRAME_EXTRA_WIDTH) as i32,
+        (this.height + FRAME_EXTRA_HEIGHT) as i32,
+    )
 }
