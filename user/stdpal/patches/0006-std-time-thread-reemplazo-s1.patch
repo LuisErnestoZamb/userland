@@ -1,0 +1,312 @@
+diff --git a/library/std/src/sys/alloc/reemplazo.rs b/library/std/src/sys/alloc/reemplazo.rs
+index 1933834..88fb31f 100644
+--- a/library/std/src/sys/alloc/reemplazo.rs
++++ b/library/std/src/sys/alloc/reemplazo.rs
+@@ -16,6 +16,8 @@
+ use core::alloc::Layout;
+ use core::ptr;
+ 
++use super::super::reemplazo::reemplazo_syscall;
++
+ const PAGE_SIZE: usize = 4096;
+ const NR_MMAP: u64 = 31;
+ const NR_MUNMAP: u64 = 32;
+@@ -35,42 +37,6 @@ fn mapping_len(layout: Layout) -> Option<usize> {
+         .checked_mul(PAGE_SIZE)
+ }
+ 
+-/// The one syscall seam: `nr` = the number, `a1`/`a2` = the arguments, the
+-/// result is the kernel's raw `i64` (negative = errno).
+-#[cfg(not(reemplazo_harness))]
+-#[inline(always)]
+-unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
+-    let ret: i64;
+-    // SAFETY: `int 0x80` is the ABI's entry gate; the kernel validates every
+-    // argument and never trusts a user buffer. `nostack`: the instruction
+-    // itself does not touch our stack.
+-    unsafe {
+-        core::arch::asm!(
+-            "int 0x80",
+-            inlateout("rax") nr as i64 => ret,
+-            in("rdi") a1,
+-            in("rsi") a2,
+-            options(nostack),
+-        );
+-    }
+-    ret
+-}
+-
+-/// The harness arm: the fake kernel is bound by the harness at link time.
+-#[cfg(reemplazo_harness)]
+-#[inline(always)]
+-unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
+-    // SAFETY: the harness defines `reemplazo_harness_syscall` and links it
+-    // into this binary; it is the fake kernel's entry point.
+-    unsafe { reemplazo_harness_syscall(nr, a1, a2) }
+-}
+-
+-#[cfg(reemplazo_harness)]
+-unsafe extern "C" {
+-    /// The host harness's fake kernel. Never present in the `std` build.
+-    fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64) -> i64;
+-}
+-
+ /// Terminate without unwinding or allocating through the allocator again.
+ #[cold]
+ #[inline(never)]
+diff --git a/library/std/src/sys/mod.rs b/library/std/src/sys/mod.rs
+index 58c8dc4..5659df4 100644
+--- a/library/std/src/sys/mod.rs
++++ b/library/std/src/sys/mod.rs
+@@ -4,6 +4,8 @@ mod configure_builtins;
+ mod helpers;
+ mod pal;
+ mod personality;
++#[cfg(target_os = "reemplazo")]
++mod reemplazo;
+ 
+ pub mod alloc;
+ pub mod args;
+diff --git a/library/std/src/sys/reemplazo.rs b/library/std/src/sys/reemplazo.rs
+new file mode 100644
+index 0000000..a53a34e
+--- /dev/null
++++ b/library/std/src/sys/reemplazo.rs
+@@ -0,0 +1,45 @@
++//! The one Reemplazo syscall seam (D-23).
++//!
++//! Exactly one copy of the `int 0x80` trampoline and of the
++//! `reemplazo_harness_syscall` extern declaration exists in the patched tree:
++//! here. Every backend (`sys/alloc`, `sys/time`, `sys/thread`) reaches it
++//! through `super::super::reemplazo::reemplazo_syscall`, and the host harness
++//! binds its fake kernel through the same `reemplazo_harness_syscall`
++//! declaration. The `std` build declares but never sets `reemplazo_harness`;
++//! only a harness sets it (with `--check-cfg=cfg(reemplazo_harness)`).
++
++/// The one syscall seam: `nr` = the number, `a1`/`a2` = the arguments, the
++/// result is the kernel's raw `i64` (negative = errno).
++#[cfg(not(reemplazo_harness))]
++#[inline(always)]
++pub(crate) unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
++    let ret: i64;
++    // SAFETY: `int 0x80` is the ABI's entry gate; the kernel validates every
++    // argument and never trusts a user buffer. `nostack`: the instruction
++    // itself does not touch our stack.
++    unsafe {
++        core::arch::asm!(
++            "int 0x80",
++            inlateout("rax") nr as i64 => ret,
++            in("rdi") a1,
++            in("rsi") a2,
++            options(nostack),
++        );
++    }
++    ret
++}
++
++/// The harness arm: the fake kernel is bound by the harness at link time.
++#[cfg(reemplazo_harness)]
++#[inline(always)]
++pub(crate) unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
++    // SAFETY: the harness defines `reemplazo_harness_syscall` and links it
++    // into this binary; it is the fake kernel's entry point.
++    unsafe { reemplazo_harness_syscall(nr, a1, a2) }
++}
++
++#[cfg(reemplazo_harness)]
++unsafe extern "C" {
++    /// The host harness's fake kernel. Never present in the `std` build.
++    fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64) -> i64;
++}
+diff --git a/library/std/src/sys/thread/mod.rs b/library/std/src/sys/thread/mod.rs
+index dfbfc2b..56fb1d3 100644
+--- a/library/std/src/sys/thread/mod.rs
++++ b/library/std/src/sys/thread/mod.rs
+@@ -126,6 +126,16 @@ cfg_select! {
+         mod unsupported;
+         pub use unsupported::{current_os_id, set_name};
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        pub use reemplazo::sleep;
++        #[expect(dead_code)]
++        mod unsupported;
++        pub use unsupported::{
++            DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, current_os_id, set_name,
++            yield_now,
++        };
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::{
+diff --git a/library/std/src/sys/thread/reemplazo.rs b/library/std/src/sys/thread/reemplazo.rs
+new file mode 100644
+index 0000000..0aee352
+--- /dev/null
++++ b/library/std/src/sys/thread/reemplazo.rs
+@@ -0,0 +1,63 @@
++//! `sleep` for Reemplazo (D5a + UAL-7): chunked absolute-deadline parking.
++//!
++//! The kernel's `clock_sleep` (44) takes an **absolute** monotonic deadline
++//! and refuses a deadline more than `MAX_SLEEP_NS` (60 s) ahead of the
++//! current reading with `EINVAL`, so this backend chunks first: a long
++//! duration becomes a sequence of ≤ 60 s pieces, each with a **fresh**
++//! monotonic base reading, so no chunk is ever refused and no drift
++//! accumulates from oversleep. The loop is duration-consuming (it decrements
++//! a remainder; it does not re-read the clock to decide whether it is
++//! finished), so termination never depends on the clock advancing.
++
++use core::time::Duration;
++
++use super::super::reemplazo::reemplazo_syscall;
++
++const NR_CLOCK_MONOTONIC: u64 = 42;
++const NR_CLOCK_SLEEP: u64 = 44;
++
++/// The kernel's park bound (`kernel/src/userland/syscall.rs` `MAX_SLEEP_NS`).
++/// A deadline further ahead than this is refused with `EINVAL`.
++const MAX_SLEEP_NS: u64 = 60_000_000_000;
++
++/// The current monotonic reading in nanoseconds, or a loud abort.
++fn monotonic_ns() -> u64 {
++    // SAFETY: `clock_monotonic` takes no pointer argument; 0/0 are the
++    // documented dummy arguments, and the return is the raw i64 reading.
++    let result = unsafe { reemplazo_syscall(NR_CLOCK_MONOTONIC, 0, 0) };
++    if result < 0 {
++        // A clock that cannot be read has no upstream error channel here.
++        crate::process::abort();
++    }
++    result as u64
++}
++
++pub fn sleep(dur: Duration) {
++    let mut remaining = dur;
++    // `sleep(ZERO)` issues no syscall at all: upstream promises at least
++    // `dur`, and zero milliseconds need no parking.
++    while remaining != Duration::ZERO {
++        let piece = remaining.min(Duration::from_nanos(MAX_SLEEP_NS));
++        // A fresh base reading per chunk keeps `deadline` within MAX_SLEEP_NS
++        // of the kernel's own later reading even after an oversleep.
++        let base = monotonic_ns();
++        // Checked add: on overflow (base ~292 years) there is no representable
++        // deadline, and an errno channel does not exist upstream — abort.
++        let Some(deadline) = base.checked_add(piece.as_nanos() as u64) else {
++            crate::process::abort();
++        };
++        if deadline > i64::MAX as u64 {
++            crate::process::abort();
++        }
++        // SAFETY: the deadline fits i64 and is at most MAX_SLEEP_NS ahead of
++        // the reading taken immediately above; 0 is the unused third word.
++        let result = unsafe { reemplazo_syscall(NR_CLOCK_SLEEP, deadline, 0) };
++        if result != 0 {
++            // The contract promises the sleep is never refused and never
++            // returns an errno; anything else is a broken kernel — abort.
++            crate::process::abort();
++        }
++        // The loop's termination: consume the piece, never the clock.
++        remaining -= piece;
++    }
++}
+diff --git a/library/std/src/sys/time/mod.rs b/library/std/src/sys/time/mod.rs
+index 179c968..3a97c7e 100644
+--- a/library/std/src/sys/time/mod.rs
++++ b/library/std/src/sys/time/mod.rs
+@@ -32,6 +32,10 @@ cfg_select! {
+         mod windows;
+         use windows as imp;
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        use reemplazo as imp;
++    }
+     target_os = "xous" => {
+         mod xous;
+         use xous as imp;
+diff --git a/library/std/src/sys/time/reemplazo.rs b/library/std/src/sys/time/reemplazo.rs
+new file mode 100644
+index 0000000..741d17d
+--- /dev/null
++++ b/library/std/src/sys/time/reemplazo.rs
+@@ -0,0 +1,81 @@
++//! `Instant` / `SystemTime` / `UNIX_EPOCH` for Reemplazo (D5a + UAL-7).
++//!
++//! The clock contract (`docs/syscall-abi.md` rows 42 and 43):
++//! `clock_monotonic` (42) is nanoseconds since boot at the 10 ms PIT tick
++//! resolution — `Instant::elapsed()` therefore has 10 ms granularity, which is
++//! a documented resolution limit, not a defect; `clock_realtime` (43) is
++//! whole-second CMOS RTC nanoseconds, so `SystemTime::now()` has 1-second
++//! resolution and the fractional part is always zero.
++//!
++//! A clock call has no error channel upstream (`Instant::now()` cannot
++//! return an error), so a negative errno aborts loudly through
++//! `crate::process::abort()` — a silent zero would make a broken clock look
++//! like 1970 or like boot time.
++
++use core::time::Duration;
++
++use super::super::reemplazo::reemplazo_syscall;
++
++const NR_CLOCK_MONOTONIC: u64 = 42;
++const NR_CLOCK_REALTIME: u64 = 43;
++
++#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
++pub struct Instant(Duration);
++
++#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
++pub struct SystemTime(Duration);
++
++pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
++
++/// One clock syscall: the raw reading, or a loud abort on a negative errno.
++fn clock_now(nr: u64) -> u64 {
++    // SAFETY: a clock syscall takes no pointer argument; 0/0 are the
++    // documented dummy arguments, and the return is the raw i64 reading.
++    let result = unsafe { reemplazo_syscall(nr, 0, 0) };
++    if result < 0 {
++        // Fail closed: there is no upstream error channel, and neither 0
++        // (boot time / 1970) nor a wrapped value may masquerade as a reading.
++        crate::process::abort();
++    }
++    result as u64
++}
++
++impl Instant {
++    pub fn now() -> Instant {
++        Instant(Duration::from_nanos(clock_now(NR_CLOCK_MONOTONIC)))
++    }
++
++    pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {
++        self.0.checked_sub(other.0)
++    }
++
++    pub fn checked_add_duration(&self, other: &Duration) -> Option<Instant> {
++        Some(Instant(self.0.checked_add(*other)?))
++    }
++
++    pub fn checked_sub_duration(&self, other: &Duration) -> Option<Instant> {
++        Some(Instant(self.0.checked_sub(*other)?))
++    }
++}
++
++impl SystemTime {
++    pub const MAX: SystemTime = SystemTime(Duration::MAX);
++
++    pub const MIN: SystemTime = SystemTime(Duration::ZERO);
++
++    pub fn now() -> SystemTime {
++        SystemTime(Duration::from_nanos(clock_now(NR_CLOCK_REALTIME)))
++    }
++
++    pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
++        self.0.checked_sub(other.0).ok_or_else(|| other.0 - self.0)
++    }
++
++    pub fn checked_add_duration(&self, other: &Duration) -> Option<SystemTime> {
++        Some(SystemTime(self.0.checked_add(*other)?))
++    }
++
++    pub fn checked_sub_duration(&self, other: &Duration) -> Option<SystemTime> {
++        Some(SystemTime(self.0.checked_sub(*other)?))
++    }
++}
