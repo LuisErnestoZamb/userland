@@ -10,3 +10,12 @@ publish = false
 
 [dependencies]
 userlib = { path = "../../userlib" }
+# The ratified AA font stack (packet 50 §6; operator ratification 2026-12-07:
+# fontkit becomes a userland-side shared crate, the D-56 mmpolicy pattern —
+# the repo-root `fontkit` symlink points at the kernel repo's crate).
+fontkit = { path = "../../fontkit" }
+
+[features]
+# The desktoptest fixture build: the yellow `ring3` window replaces the
+# workspace presenter so one run cannot assert both (packet 52 I1(iii)).
+fixture = []
