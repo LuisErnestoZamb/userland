@@ -168,6 +168,23 @@ impl Window {
         classify(userlib::key_read())
     }
 
+    /// Sample the surface's physical frames at `offset` into `buf` through
+    /// `gfx_surface_read` -- the kernel's own sampling path, not the mapped
+    /// pixels the canvas paints. Returns the byte count read. The proof's
+    /// read-back uses this with a 4-byte buffer per asserted pixel; a
+    /// whole-surface buffer would not fit the 16 KiB ring-3 stack.
+    pub fn read_surface(&self, offset: u64, buf: &mut [u8]) -> Result<usize, WindowError> {
+        if self.surface == 0 {
+            return Err(WindowError::NotOpen);
+        }
+        let read = userlib::gfx_surface_read(self.surface, offset, buf);
+        if read < 0 {
+            Err(WindowError::Refused(read))
+        } else {
+            Ok(read as usize)
+        }
+    }
+
     /// Destroy and release independently: both releases are always attempted,
     /// and when both fail the window-destroy errno takes precedence.
     pub fn close(&mut self) -> Result<(), WindowError> {

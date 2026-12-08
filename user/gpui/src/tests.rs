@@ -490,6 +490,15 @@ fn draw_on_an_unopened_window_reports_not_open_without_a_syscall() {
 }
 
 #[test]
+fn read_surface_on_an_unopened_window_reports_not_open_without_a_syscall() {
+    // G2's proof reads the surface's physical frames back through this
+    // wrapper; with no live surface it must refuse before the syscall.
+    let window = Window::from_parts(size(200, 150));
+    let mut pixel = [0u8; 4];
+    assert_eq!(window.read_surface(0, &mut pixel), Err(WindowError::NotOpen));
+}
+
+#[test]
 fn window_open_refuses_bad_geometry_without_a_syscall() {
     for bad in [
         size(75, 34),
