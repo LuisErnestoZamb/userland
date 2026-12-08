@@ -154,17 +154,30 @@ fn startup_classification_reads_argc_then_argv_zero() {
 
 #[test]
 fn role_argv_titles_and_backgrounds_are_distinct() {
-    assert_eq!(Role::ALL.len(), 2);
+    assert_eq!(Role::ALL.len(), 4);
     assert_eq!(Role::App.argv(), b"app\0");
     assert_eq!(Role::Crash.argv(), b"crash\0");
-    assert_ne!(Role::App.background(), Role::Crash.background());
-    assert_ne!(Role::App.label(), Role::Crash.label());
-    for role in Role::ALL {
+    assert_eq!(Role::Editor.argv(), b"editor\0");
+    assert_eq!(Role::Agent.argv(), b"agent\0");
+    let mut bgs = [0u32; 4];
+    let mut labels: [&str; 4] = [""; 4];
+    for (i, role) in Role::ALL.iter().enumerate() {
+        bgs[i] = role.background();
+        labels[i] = role.label();
         // The follow-up argument is already NUL-terminated: `Spawn` validates
         // exactly this and counts `argc` from the NULs.
         assert_eq!(role.argv().last(), Some(&0));
         assert!(role.window_title().len() <= 24);
         assert!(role.chip_label().len() < CHIP_W as usize);
+        assert_eq!(role.path(), SPAWN_IMAGE);
+        assert!(role.singleton());
+    }
+    // Distinct backgrounds and labels.
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            assert_ne!(bgs[i], bgs[j], "bg collision");
+            assert_ne!(labels[i], labels[j], "label collision");
+        }
     }
 }
 
@@ -186,24 +199,32 @@ fn tabs_open_a_singleton_and_refuse_the_cap_before_spawning() {
 }
 
 #[test]
-fn tabs_cap_guard_is_unreachable_with_the_two_v1_roles() {
-    // The packet states this rather than pretending the cap is exercised:
-    // v1 compiles in two roles and two slots, so every open on a full table
-    // is the singleton path and `CapReached` never fires in the guest (F6
-    // declares `TABSHELL_TAB_CAP` lane-unreachable). The guard's components
-    // are still live and host-tested: `is_full` is exact, `commit_open`
-    // refuses an occupied or out-of-range slot, and a third role added later
-    // would hit `plan_open`'s `CapReached` without any shell change.
+fn manifest_is_compiled_in_singleton_and_spawn_path_ready() {
+    assert_eq!(MANIFEST.len(), Role::ALL.len());
+    for (i, spec) in MANIFEST.iter().enumerate() {
+        assert_eq!(spec.role, Role::ALL[i]);
+        assert!(spec.singleton, "quota: singleton per role");
+        assert_eq!(spec.path, SPAWN_IMAGE);
+        assert_eq!(spec.argv, spec.role.argv());
+        // Path is a non-empty absolute path suitable for spawn_path(61).
+        assert!(!spec.path.is_empty());
+        assert_eq!(spec.path[0], b'/');
+    }
+}
+
+#[test]
+fn tabs_cap_guard_rejects_third_distinct_role() {
+    // F2: manifest has 4 roles but global cap is 2 tabs (singleton + 2 app tabs).
+    // Opening a third distinct role on a full table must be refused by cap.
     let mut tabs = Tabs::new();
     assert!(tabs.commit_open(0, Role::App, 10));
     assert!(tabs.commit_open(1, Role::Crash, 11));
     assert!(tabs.is_full());
-    for role in Role::ALL {
-        assert!(
-            matches!(tabs.plan_open(role), OpenOutcome::Existing(_)),
-            "the singleton rule must answer before the cap for {role:?}"
-        );
-    }
+    assert_eq!(tabs.plan_open(Role::Editor), OpenOutcome::CapReached);
+    assert_eq!(tabs.plan_open(Role::Agent), OpenOutcome::CapReached);
+    // Existing singletons still resolve to Existing (singleton before cap).
+    assert_eq!(tabs.plan_open(Role::App), OpenOutcome::Existing(0));
+    assert_eq!(tabs.plan_open(Role::Crash), OpenOutcome::Existing(1));
     assert!(!tabs.commit_open(0, Role::App, 12));
     assert!(!tabs.commit_open(MAX_APP_TABS, Role::App, 13));
 }
@@ -305,15 +326,19 @@ fn launcher_selection_wraps_and_resets() {
     launcher.move_by(1);
     assert_eq!(launcher.selected(), Role::Crash);
     launcher.move_by(1);
+    assert_eq!(launcher.selected(), Role::Editor);
+    launcher.move_by(1);
+    assert_eq!(launcher.selected(), Role::Agent);
+    launcher.move_by(1);
     assert_eq!(
         launcher.selected(),
         Role::App,
         "Down wraps to the first row"
     );
     launcher.move_by(-1);
-    assert_eq!(launcher.selected(), Role::Crash, "Up wraps to the last row");
+    assert_eq!(launcher.selected(), Role::Agent, "Up wraps to the last row");
     launcher.move_by(0);
-    assert_eq!(launcher.selected(), Role::Crash);
+    assert_eq!(launcher.selected(), Role::Agent);
     launcher.reset();
     assert_eq!(launcher.selected(), Role::App);
 }

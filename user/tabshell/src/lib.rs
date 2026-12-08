@@ -75,6 +75,8 @@ pub const INACTIVE_TAB_BG: u32 = 0x33_3C_48;
 pub const HOME_BG: u32 = 0x10_1A_24;
 pub const APP_BG: u32 = 0x20_40_20;
 pub const CRASH_APP_BG: u32 = 0x4A_20_20;
+pub const EDITOR_BG: u32 = 0x20_30_4A;
+pub const AGENT_BG: u32 = 0x3A_2A_10;
 pub const TEXT_FG: u32 = 0xE6_ED_F3;
 pub const SELECTION_BG: u32 = 0x2E_6D_A4;
 
@@ -124,7 +126,8 @@ pub const fn chip_probe(index: usize) -> (i32, i32) {
 /// A bar background probe: right of every chip, inside the bar client.
 pub const PROBE_BAR_BG: (i32, i32) = (700, 440);
 /// A content probe: below all Home text and inside the content client.
-pub const PROBE_CONTENT: (i32, i32) = (512, 600);
+/// Must remain below the 4-row launcher list (rows end at client y 174).
+pub const PROBE_CONTENT: (i32, i32) = (512, 684);
 
 // --- Home launcher rows (content-client coordinates) -----------------------
 
@@ -245,22 +248,75 @@ const fn contains(x: i32, y: i32, w: i32, h: i32, px: i32, py: i32) -> bool {
 
 // --- The app list (D-48: the roles compiled into the staged image) --------
 
-/// One launchable app. The v1 list is compiled in; F2's manifest replaces it.
+/// One launchable app. Compiled-in roles (the F2 manifest is this list).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
     App,
     Crash,
+    Editor,
+    Agent,
 }
+
+/// Compiled-in manifest entry (F2): path + argv + quota + presentation.
+/// `singleton` is enforced by [`Tabs::plan_open`]; the global tab cap is
+/// [`MAX_APP_TABS`] (2) — "singleton + 2 app tabs" per D-40/D-48.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AppSpec {
+    pub role: Role,
+    pub path: &'static [u8],
+    pub argv: &'static [u8],
+    pub singleton: bool,
+}
+
+/// The F2 manifest: compiled-in, ordered, no heap.
+pub const MANIFEST: [AppSpec; 4] = [
+    AppSpec {
+        role: Role::App,
+        path: SPAWN_IMAGE,
+        argv: b"app\0",
+        singleton: true,
+    },
+    AppSpec {
+        role: Role::Crash,
+        path: SPAWN_IMAGE,
+        argv: b"crash\0",
+        singleton: true,
+    },
+    AppSpec {
+        role: Role::Editor,
+        path: SPAWN_IMAGE,
+        argv: b"editor\0",
+        singleton: true,
+    },
+    AppSpec {
+        role: Role::Agent,
+        path: SPAWN_IMAGE,
+        argv: b"agent\0",
+        singleton: true,
+    },
+];
 
 impl Role {
     /// The launcher's order. `selection` indexes this array.
-    pub const ALL: [Role; 2] = [Role::App, Role::Crash];
+    pub const ALL: [Role; 4] = [Role::App, Role::Crash, Role::Editor, Role::Agent];
+
+    /// Manifest entry for this role.
+    pub const fn spec(self) -> AppSpec {
+        match self {
+            Role::App => MANIFEST[0],
+            Role::Crash => MANIFEST[1],
+            Role::Editor => MANIFEST[2],
+            Role::Agent => MANIFEST[3],
+        }
+    }
 
     /// Marker/chip label.
     pub const fn label(self) -> &'static str {
         match self {
             Role::App => "app",
             Role::Crash => "crash",
+            Role::Editor => "editor",
+            Role::Agent => "agent",
         }
     }
 
@@ -269,6 +325,8 @@ impl Role {
         match self {
             Role::App => "Demo",
             Role::Crash => "Crash",
+            Role::Editor => "Editor",
+            Role::Agent => "Agent",
         }
     }
 
@@ -277,15 +335,24 @@ impl Role {
         match self {
             Role::App => "demo",
             Role::Crash => "crash",
+            Role::Editor => "editor",
+            Role::Agent => "agent",
         }
     }
 
     /// The `argv` blob `Spawn` writes into the child's stack page.
     pub const fn argv(self) -> &'static [u8] {
-        match self {
-            Role::App => b"app\0",
-            Role::Crash => b"crash\0",
-        }
+        self.spec().argv
+    }
+
+    /// VFS/boot-module path used by `spawn_path` (61).
+    pub const fn path(self) -> &'static [u8] {
+        self.spec().path
+    }
+
+    /// Singleton quota: one live tab of this role at a time.
+    pub const fn singleton(self) -> bool {
+        self.spec().singleton
     }
 
     /// The app's client background (the lane's pixel contract).
@@ -293,6 +360,8 @@ impl Role {
         match self {
             Role::App => APP_BG,
             Role::Crash => CRASH_APP_BG,
+            Role::Editor => EDITOR_BG,
+            Role::Agent => AGENT_BG,
         }
     }
 }
@@ -305,6 +374,10 @@ pub enum Child {
     App,
     /// The crash tab: same, but the byte `b` faults it deliberately.
     Crash,
+    /// The editor tab (F3): tabshell-protocol editor role.
+    Editor,
+    /// The agent tab (F3): tabshell-protocol agent role.
+    Agent,
     /// The increment-1 boot self-test: present one window, then fault at
     /// once, so the kernel's fault-resume branch is exercised by the commit
     /// that lands it (packet §7 F7). Never reachable from the launcher.
@@ -330,6 +403,8 @@ pub fn classify_startup(argc: u64, argv0: &[u8]) -> Startup {
     match argv0 {
         b"app" => Startup::Child(Child::App),
         b"crash" => Startup::Child(Child::Crash),
+        b"editor" => Startup::Child(Child::Editor),
+        b"agent" => Startup::Child(Child::Agent),
         b"selftest" => Startup::Child(Child::SelfTest),
         _ => Startup::Unknown,
     }

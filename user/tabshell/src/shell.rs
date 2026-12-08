@@ -569,7 +569,8 @@ impl Shell {
             self.home.hide()?;
             self.shown = None;
         }
-        let pid = sys::spawn(model::SPAWN_IMAGE, role.argv());
+        let spec = role.spec();
+        let pid = sys::spawn_path(spec.path, spec.argv);
         if pid <= 0 {
             let mut line = model::open_failed(if pid == 0 { sys::EINVAL } else { pid });
             emit(&mut line);

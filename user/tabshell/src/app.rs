@@ -17,6 +17,8 @@ fn background(child: model::Child) -> u32 {
     match child {
         model::Child::App => model::APP_BG,
         model::Child::Crash | model::Child::SelfTest => model::CRASH_APP_BG,
+        model::Child::Editor => model::EDITOR_BG,
+        model::Child::Agent => model::AGENT_BG,
     }
 }
 
@@ -24,6 +26,8 @@ fn title(child: model::Child) -> &'static str {
     match child {
         model::Child::App => "Demo tab",
         model::Child::Crash => "Crash tab",
+        model::Child::Editor => "Editor tab",
+        model::Child::Agent => "Agent tab",
         model::Child::SelfTest => "Self-test",
     }
 }
@@ -32,6 +36,8 @@ fn window_title(child: model::Child) -> &'static str {
     match child {
         model::Child::App => model::Role::App.window_title(),
         model::Child::Crash => model::Role::Crash.window_title(),
+        model::Child::Editor => model::Role::Editor.window_title(),
+        model::Child::Agent => model::Role::Agent.window_title(),
         model::Child::SelfTest => "selftest",
     }
 }
