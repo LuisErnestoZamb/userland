@@ -1,43 +1,49 @@
-diff --git a/library/std/src/sys/thread_local/mod.rs b/library/std/src/sys/thread_local/mod.rs
-index 1c137e5..21012c9 100644
---- a/library/std/src/sys/thread_local/mod.rs
-+++ b/library/std/src/sys/thread_local/mod.rs
-@@ -213,6 +213,10 @@ pub(crate) mod key {
-             use moto_rt::tls::{create, destroy};
-             pub(super) use racy::LazyKey;
-         }
-+        target_os = "reemplazo" => {
-+            mod reemplazo;
-+            pub(super) use reemplazo::{Key, LazyKey, get, set};
-+        }
-         _ => {}
-     }
- }
 diff --git a/library/std/src/sys/thread_local/key/reemplazo.rs b/library/std/src/sys/thread_local/key/reemplazo.rs
 new file mode 100644
-index 0000000..d30366d
+index 0000000..37638a6
 --- /dev/null
 +++ b/library/std/src/sys/thread_local/key/reemplazo.rs
-@@ -0,0 +1,148 @@
-+//! Process-local TLS keys for Reemplazo's single-threaded S1 target.
+@@ -0,0 +1,275 @@
++//! Per-thread TLS keys for Reemplazo (D3 + D6, issue #2 option (a)).
 +//!
-+//! The table has 256 slots (6 KiB on x86-64), plus one allocation counter.
-+//! Each slot owns a value pointer, a destructor, and the generation embedded in
-+//! its key. Slots are never reclaimed, so two live keys cannot share a slot.
-+//! Exhaustion aborts loudly instead of aliasing a new key onto an old one.
++//! Keys are process-global: `LazyKey::force` claims one of [`MAX_KEYS`] slot
++//! indices exactly once and never reclaims it, so two live keys can never
++//! alias. The **values** are per-thread. Each thread owns a table of
++//! [`MAX_KEYS`] pointers ([`KEY_TABLE_BYTES`] bytes) at the address the kernel
++//! publishes as `IA32_FS_BASE`: `tls_set` (55) for the main thread,
++//! `thread_create`'s `tls` register for a spawned one. `get`/`set` address the
++//! calling thread's table through `%fs:`, so a spawned thread can hold its own
++//! value under a key the main thread already used — exactly what std's
++//! `ThreadInit::init`/`set_current` needs. Before this change the table was
++//! process-local, so the second thread's identity was refused and
++//! `std::thread::spawn` aborted.
 +//!
-+//! No thread-exit path exists yet. Destructors are stored for UAL-8 but never
-+//! invoked, so `thread_local!` destructors and `rt::thread_cleanup` do not run.
-+//! A usable `thread_local!` also needs D4's allocator; this module allocates
-+//! nothing and makes no syscall.
++//! The main thread's table is a 16-byte-aligned `.bss` static published lazily
++//! on the first key access, or by [`thread_create_begin`] before
++//! `thread_create`; [`thread_create_begin`] also records that a spawn has
++//! happened, so a child (whose FS base the kernel already set) never mistakes
++//! itself for main and republishes the main table.
++//!
++//! The thread-exit destructor walk arrives with patch `0008`. This module
++//! allocates nothing; its only syscall is the one-time main-table `tls_set`.
 +
-+use core::ptr;
-+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
++use core::cell::UnsafeCell;
++use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 +
++/// Maximum number of simultaneously live TLS keys per process.
 +const MAX_KEYS: usize = 256;
++/// `LazyKey`'s unclaimed sentinel; a valid token is `slot + 1`.
 +const UNCLAIMED: usize = 0;
++/// The size of one per-thread table entry.
++#[cfg_attr(reemplazo_harness, allow(dead_code))]
++const SLOT_BYTES: usize = core::mem::size_of::<usize>();
 +
-+/// An opaque process-local key. Its fields are private to this backend.
++/// The per-thread table's size. The thread backend's `TLS_BLOCK` must be at
++/// least this large; its compile-time assertion pins the two constants.
++#[cfg_attr(reemplazo_harness, allow(dead_code))]
++pub(crate) const KEY_TABLE_BYTES: usize = MAX_KEYS * SLOT_BYTES;
++
++/// An opaque process-global key. Its fields are private to this backend.
 +#[derive(Clone, Copy)]
 +pub struct Key {
 +    slot: usize,
@@ -50,25 +56,126 @@ index 0000000..d30366d
 +    dtor: Option<unsafe extern "C" fn(*mut u8)>,
 +}
 +
-+struct Slot {
-+    value: AtomicPtr<u8>,
-+    // Kept for UAL-8's future thread-exit destructor walk; deliberately unread.
-+    _dtor: AtomicUsize,
-+    generation: AtomicUsize,
++/// One key's process-global metadata: the destructor the later walk runs.
++static DTORS: [AtomicUsize; MAX_KEYS] = [const { AtomicUsize::new(0) }; MAX_KEYS];
++static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
++
++/// The main thread's table. The kernel publishes its address via `tls_set`;
++/// `%fs:` addresses it afterwards. 16-byte alignment is `tls_set`'s floor.
++#[cfg(not(reemplazo_harness))]
++#[repr(align(16))]
++struct MainTable(UnsafeCell<[usize; MAX_KEYS]>);
++
++// SAFETY: the main thread is the only context that reads or writes its table;
++// `UnsafeCell` supplies the interior mutability that `Sync` requires of a
++// static whose contents are mutated through `%fs:` and through this pointer.
++#[cfg(not(reemplazo_harness))]
++unsafe impl Sync for MainTable {}
++
++#[cfg(not(reemplazo_harness))]
++static MAIN_TABLE: MainTable = MainTable(UnsafeCell::new([0; MAX_KEYS]));
++
++/// Set once `MAIN_TABLE` is the live FS base.
++#[cfg(not(reemplazo_harness))]
++static MAIN_PUBLISHED: AtomicBool = AtomicBool::new(false);
++/// Set by [`thread_create_begin`] before `thread_create`; a child skips the
++/// main-table publication path because the kernel already set its FS base.
++#[cfg_attr(reemplazo_harness, allow(dead_code))]
++static SPAWNED: AtomicBool = AtomicBool::new(false);
++
++/// The kernel's `tls_set` (row 55).
++#[cfg(not(reemplazo_harness))]
++const NR_TLS_SET: u64 = 55;
++
++#[cfg(not(reemplazo_harness))]
++#[inline]
++unsafe fn slot_load(index: usize) -> *mut u8 {
++    let value: usize;
++    // SAFETY: `index` was checked against `MAX_KEYS` by `slot_of`, and the
++    // kernel's FS base names this thread's live `KEY_TABLE_BYTES` block.
++    unsafe {
++        core::arch::asm!(
++            "mov {value}, qword ptr fs:[{offset}]",
++            value = out(reg) value,
++            offset = in(reg) index * SLOT_BYTES,
++            options(nostack, readonly, preserves_flags),
++        );
++    }
++    value as *mut u8
 +}
 +
-+impl Slot {
-+    const fn new() -> Slot {
-+        Slot {
-+            value: AtomicPtr::new(ptr::null_mut()),
-+            _dtor: AtomicUsize::new(0),
-+            generation: AtomicUsize::new(0),
-+        }
++#[cfg(not(reemplazo_harness))]
++#[inline]
++unsafe fn slot_store(index: usize, value: *mut u8) {
++    // SAFETY: `index` was checked against `MAX_KEYS` by `slot_of`, and the
++    // kernel's FS base names this thread's live `KEY_TABLE_BYTES` block.
++    unsafe {
++        core::arch::asm!(
++            "mov qword ptr fs:[{offset}], {value}",
++            offset = in(reg) index * SLOT_BYTES,
++            value = in(reg) value as usize,
++            options(nostack, preserves_flags),
++        );
 +    }
 +}
 +
-+static SLOTS: [Slot; MAX_KEYS] = [const { Slot::new() }; MAX_KEYS];
-+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
++#[cfg(reemplazo_harness)]
++std::thread_local! {
++    /// The host harness has no FS base; a real host thread-local stands in for
++    /// the per-thread table, so the same `get`/`set` logic is exercised on
++    /// genuinely distinct threads.
++    static HARNESS_TABLE: UnsafeCell<[usize; MAX_KEYS]> =
++        const { UnsafeCell::new([0; MAX_KEYS]) };
++}
++
++#[cfg(reemplazo_harness)]
++#[inline]
++unsafe fn slot_load(index: usize) -> *mut u8 {
++    HARNESS_TABLE.with(|table| {
++        // SAFETY: `index` was checked against `MAX_KEYS` by `slot_of`; only the
++        // owning host thread touches its table.
++        unsafe { *table.get().cast::<usize>().add(index) as *mut u8 }
++    })
++}
++
++#[cfg(reemplazo_harness)]
++#[inline]
++unsafe fn slot_store(index: usize, value: *mut u8) {
++    HARNESS_TABLE.with(|table| {
++        // SAFETY: as `slot_load`.
++        unsafe { *table.get().cast::<usize>().add(index) = value as usize }
++    })
++}
++
++/// Publishes the calling thread's table when it is the main thread, and does
++/// nothing in a spawned thread (the kernel already set its FS base).
++#[cfg(not(reemplazo_harness))]
++pub(crate) fn ensure_thread_local() {
++    if MAIN_PUBLISHED.load(Ordering::Acquire) || SPAWNED.load(Ordering::Acquire) {
++        return;
++    }
++    let table = core::ptr::addr_of!(MAIN_TABLE) as usize as u64;
++    // SAFETY: `MAIN_TABLE` is a live, 16-byte-aligned, non-zero address in the
++    // user image; `tls_set` validates it and never dereferences it.
++    let result = unsafe { crate::sys::reemplazo::reemplazo_syscall(NR_TLS_SET, table, 0) };
++    if result != 0 {
++        rtabort!("tls_set refused the main thread's key table");
++    }
++    MAIN_PUBLISHED.store(true, Ordering::Release);
++}
++
++/// The harness has no FS base to publish: the host thread-local is the table.
++#[cfg(reemplazo_harness)]
++pub(crate) fn ensure_thread_local() {}
++
++/// Called by the thread backend immediately before `thread_create`: makes sure
++/// the calling (parent) context has a live table, then records the spawn so no
++/// child can take the main-thread publication path.
++#[cfg_attr(reemplazo_harness, allow(dead_code))]
++pub(crate) fn thread_create_begin() {
++    ensure_thread_local();
++    SPAWNED.store(true, Ordering::Release);
++}
 +
 +impl LazyKey {
 +    pub const fn new(dtor: Option<unsafe extern "C" fn(*mut u8)>) -> LazyKey {
@@ -96,13 +203,13 @@ index 0000000..d30366d
 +
 +    #[cold]
 +    fn lazy_init(&self) -> usize {
-+        // Relaxed is enough for uniqueness. The target has one thread; the
-+        // atomic also prevents duplicate claims if that changes later.
++        // Relaxed is enough for uniqueness; the atomic also prevents duplicate
++        // claims if two threads force the same `LazyKey` concurrently.
 +        let index = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
 +        if index >= MAX_KEYS {
 +            rtabort!("out of TLS keys");
 +        }
-+        let Some(slot) = SLOTS.get(index) else {
++        let Some(dtor) = DTORS.get(index) else {
 +            rtabort!("invalid TLS key");
 +        };
 +        let token = match index.checked_add(1) {
@@ -110,12 +217,10 @@ index 0000000..d30366d
 +            None => rtabort!("invalid TLS key"),
 +        };
 +
-+        // Publish the destructor and generation before publishing the token in
-+        // `self.key`. The generation equals the nonzero allocation token and
-+        // stays stable because this backend never reclaims slots.
-+        slot._dtor
-+            .store(self.dtor.map_or(0, |dtor| dtor as usize), Ordering::Relaxed);
-+        slot.generation.store(token, Ordering::Release);
++        // Publish the destructor before publishing the token in `self.key`.
++        // The generation equals the nonzero allocation token and stays stable
++        // because this backend never reclaims slots.
++        dtor.store(self.dtor.map_or(0, |dtor| dtor as usize), Ordering::Relaxed);
 +        match self
 +            .key
 +            .compare_exchange(UNCLAIMED, token, Ordering::Release, Ordering::Acquire)
@@ -128,17 +233,18 @@ index 0000000..d30366d
 +    }
 +}
 +
-+fn slot(key: Key) -> &'static Slot {
-+    let Some(slot) = SLOTS.get(key.slot) else {
++fn slot_of(key: Key) -> usize {
++    let Some(expected) = key.slot.checked_add(1) else {
 +        rtabort!("invalid TLS key");
 +    };
-+    if slot.generation.load(Ordering::Acquire) != key.generation {
++    if key.slot >= MAX_KEYS || expected != key.generation {
 +        rtabort!("stale TLS key");
 +    }
-+    slot
++    key.slot
 +}
 +
-+/// Returns exactly the pointer stored under `key`, or null if never set.
++/// Returns exactly the pointer stored under `key` in the calling thread's
++/// table, or null if never set on this thread.
 +///
 +/// In particular, upstream's without-provenance sentinels 1 and 2 are returned
 +/// verbatim. This function never dereferences the pointer.
@@ -149,11 +255,15 @@ index 0000000..d30366d
 +/// responsible for the pointed-to value's lifetime and aliasing contract.
 +#[inline]
 +pub unsafe fn get(key: Key) -> *mut u8 {
-+    // Relaxed is sufficient for a process-local value on a one-thread target.
-+    slot(key).value.load(Ordering::Relaxed)
++    ensure_thread_local();
++    let slot = slot_of(key);
++    // SAFETY: `slot_of` checked the slot index; the table belongs to this
++    // thread and is live for as long as the thread (or the process) runs.
++    unsafe { slot_load(slot) }
 +}
 +
-+/// Stores `value` under `key` without inspecting or transforming it.
++/// Stores `value` under `key` in the calling thread's table without inspecting
++/// or transforming it.
 +///
 +/// Null and upstream's sentinel pointers 1 (destructor running/defer) and 2
 +/// (run runtime cleanup) are ordinary values here and survive a round trip.
@@ -164,6 +274,24 @@ index 0000000..d30366d
 +/// responsible for the pointed-to value's lifetime and aliasing contract.
 +#[inline]
 +pub unsafe fn set(key: Key, value: *mut u8) {
-+    // Store the raw pointer verbatim, including null and both sentinels.
-+    slot(key).value.store(value, Ordering::Relaxed);
++    ensure_thread_local();
++    let slot = slot_of(key);
++    // SAFETY: as `get`.
++    unsafe { slot_store(slot, value) }
 +}
+diff --git a/library/std/src/sys/thread_local/mod.rs b/library/std/src/sys/thread_local/mod.rs
+index 1c137e5..6a29a60 100644
+--- a/library/std/src/sys/thread_local/mod.rs
++++ b/library/std/src/sys/thread_local/mod.rs
+@@ -213,6 +213,11 @@ pub(crate) mod key {
+             use moto_rt::tls::{create, destroy};
+             pub(super) use racy::LazyKey;
+         }
++        target_os = "reemplazo" => {
++            mod reemplazo;
++            pub(super) use reemplazo::{Key, LazyKey, get, set};
++            pub(crate) use reemplazo::{KEY_TABLE_BYTES, thread_create_begin};
++        }
+         _ => {}
+     }
+ }

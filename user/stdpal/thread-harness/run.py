@@ -12,7 +12,7 @@ temporarily and restore it — same restore-and-verify discipline, one extra
 restored path.
 
 Gates: the nine-patch series prepares, the harness compiles with
-`-D warnings`, 14 tests pass, and each of the six required mutations turns
+`-D warnings`, 15 tests pass, and each of the six required mutations turns
 the suite red for its named witness. The thread/futex/yield/clock numbers
 and the per-process thread cap are re-read from the live kernel sources on
 every run and pinned against the backends' own constants, and the seam's
@@ -43,9 +43,10 @@ TREE = STDPAL / "target/stdpal/rust-src/library"
 THREAD_PAL = TREE / "std/src/sys/thread/reemplazo.rs"
 FUTEX_PAL = TREE / "std/src/sys/sync/futex/reemplazo.rs"
 SEAM = TREE / "std/src/sys/reemplazo.rs"
+KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 HARNESS = STDPAL / "thread-harness/harness.rs"
 
-EXPECTED_TESTS = "test result: ok. 14 passed;"
+EXPECTED_TESTS = "test result: ok. 15 passed;"
 
 
 def run(
@@ -161,6 +162,7 @@ def assert_pal_constants(caps: dict[str, int]) -> None:
     thread_source = THREAD_PAL.read_text(encoding="utf-8")
     futex_source = FUTEX_PAL.read_text(encoding="utf-8")
     seam_source = SEAM.read_text(encoding="utf-8")
+    key_source = KEY_PAL.read_text(encoding="utf-8")
 
     expectations = {
         THREAD_PAL: [
@@ -176,6 +178,15 @@ def assert_pal_constants(caps: dict[str, int]) -> None:
                 "const TLS_BLOCK: usize = 4096;",
                 "const MIN_STACK: usize = 4096;",
                 "const ENOMEM: i32 = -12;",
+                "const _: () = assert!(crate::sys::thread_local::key::KEY_TABLE_BYTES <= TLS_BLOCK);",
+            ],
+        ],
+        KEY_PAL: [
+            key_source,
+            [
+                f"const NR_TLS_SET: u64 = {caps['NR_TLS_SET']};",
+                "const MAX_KEYS: usize = 256;",
+                "pub(crate) const KEY_TABLE_BYTES: usize = MAX_KEYS * SLOT_BYTES;",
             ],
         ],
         FUTEX_PAL: [
@@ -345,7 +356,7 @@ def main() -> int:
         print(main_result.stdout, end="", flush=True)
         if EXPECTED_TESTS not in main_result.stdout:
             raise RuntimeError(
-                f"main harness did not run exactly 14 passing tests; see {LOGS / 'tests.log'}"
+                f"main harness did not run exactly 15 passing tests; see {LOGS / 'tests.log'}"
             )
 
         for name, path, mutated, test_name in mutation_cases:
@@ -385,7 +396,7 @@ def main() -> int:
     if HARNESS.read_text(encoding="utf-8") != original_harness:
         raise RuntimeError("harness was not restored after the mutation sweep")
     print(
-        f"THREAD_HARNESS_OK tests=14 mutations={len(mutation_cases)} survivors=0"
+        f"THREAD_HARNESS_OK tests=15 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 

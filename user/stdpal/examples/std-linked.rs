@@ -34,18 +34,26 @@ pub extern "C" fn main() -> ! {
     let selected = sums.get("sum").copied().unwrap_or(0);
     let rendered = format!("{report}{selected}");
 
+    // Two-thread link proof (issue #2): the per-thread key tables let
+    // `spawn` install a second identity instead of aborting. The ring-3
+    // execution proof is the operator's smoke-user lane; this fixture is
+    // the compile/link gate.
+    let worker = std::thread::spawn(|| 7_u32);
+    let joined = worker.join().unwrap_or(0);
+    let two_thread = format!("{rendered}+{joined}");
+
     // The stdio seam (patch 0008): `print!`/`eprintln!` reach the console
     // through `sys::stdio::reemplazo` and the three-register syscall seam.
     // A ring-3 run of these lines is the battery's proof; the compile/link
     // gate is this fixture's.
-    println!("std-linked stdout {rendered}");
-    eprintln!("std-linked stderr {rendered}");
+    println!("std-linked stdout {two_thread}");
+    eprintln!("std-linked stderr {two_thread}");
 
     // Registers the `thread_local!` destructor path (patch 0008's
     // `run_dtors` walks it at exit through `sys::exit`'s reemplazo arm).
     TLS_DTOR.with(|slot| slot.borrow_mut().push(7));
 
-    exit(if rendered == "3,5,8,13,29" { 0 } else { 1 })
+    exit(if two_thread == "3,5,8,13,29+7" { 0 } else { 1 })
 }
 
 /// The real `std` exit path: `std::process::exit` → `sys::exit::exit`'s

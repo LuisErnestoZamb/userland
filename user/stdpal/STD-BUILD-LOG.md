@@ -23,6 +23,7 @@ cargo -Zjson-target-spec build --release \
 | D5a (clocks, std half) | 0 → **0** | `sys/time/reemplazo` + `sys/thread/reemplazo` over clock syscalls 42–44, shared seam `sys/reemplazo.rs` (patch `0006`) | `c4b0e9e` |
 | S1 (stdio + TLS destructor path) | 0 → **0** | `sys/stdio/reemplazo` + the seam's `reemplazo_syscall3`, the `run_dtors` walk and `sys/exit`'s arm (patch `0008`); proved by `stdio-harness/` (13 tests, 8 mutations) | — |
 | D6 + UAL-8 (threads/futex/sync, `singlethread` removed) | 0 → **0** | `sys/thread/reemplazo` (52–54) + `sys/sync/futex/reemplazo` (56/57) + the five sync dispatch arms + the seam's `reemplazo_syscall4` (patch `0007`), **with the `singlethread` flag gone from the target JSON** — the removal is what makes the sync `no_threads` fallbacks and the `os` TLS arm compile; proved by `thread-harness/` (14 tests, 6 mutations) | — |
+| Issue #2 (per-thread key-TLS) | 0 → **0** | patch `0003`'s key backend now keeps one value table per thread at the kernel-published `IA32_FS_BASE` (main table published with `tls_set` 55), and `0007`'s `Thread::new` zeroes the block and calls `key::thread_create_begin`; `0008`'s `run_dtors` walks only the calling thread's table. Proved by `thread-harness/`'s `per_thread_keys_let_a_second_identity_set_current` (15 tests, 6 mutations) | — |
 
 **Current count: 0** (a `std`-linked binary compiles and links, **with
 `target_has_threads` present** — the `singlethread` staging flag was removed
@@ -34,10 +35,11 @@ TLS-destructor halves (patch `0008`) and the thread/futex/sync backends
 Remaining gates before a `std`-linked binary *runs* in ring 3: entropy
 (**D5b**), the `rt` startup contract, and the ring-3 lane proof itself —
 see `docs/std-port-plan.md` and the stage table in
-`docs/agent-briefs/README.md`. The process-local key-TLS identity
-limitation (spawned threads share `CURRENT`/`ID` slots) is recorded in the
-D6 commit message; making those keys per-thread is an operator decision on
-patch `0003`'s file (packet 41 §15 item 5).
+`docs/agent-briefs/README.md`. The key-TLS identity question is settled by
+issue #2 (option (a), per-thread tables; see `PATCHING.md`): a spawned
+thread's `CURRENT`/`ID` are its own, so `ThreadInit::init`'s `set_current`
+accepts the second identity. Ring-3 execution of the two-thread proof
+remains the operator's `smoke-user` lane.
 
 **Hash methods:** every digest quoted in the historical log is re-derivable
 from the vendored `rust-src` under `user/stdpal/target/stdpal/` (regenerable by

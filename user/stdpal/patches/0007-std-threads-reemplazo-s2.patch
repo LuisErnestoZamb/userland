@@ -394,7 +394,7 @@ index 56fb1d3..683d73c 100644
      _ => {
          mod unsupported;
 diff --git a/library/std/src/sys/thread/reemplazo.rs b/library/std/src/sys/thread/reemplazo.rs
-index 0aee352..254fa7e 100644
+index 0aee352..1cb9a10 100644
 --- a/library/std/src/sys/thread/reemplazo.rs
 +++ b/library/std/src/sys/thread/reemplazo.rs
 @@ -1,4 +1,6 @@
@@ -405,7 +405,7 @@ index 0aee352..254fa7e 100644
  //!
  //! The kernel's `clock_sleep` (44) takes an **absolute** monotonic deadline
  //! and refuses a deadline more than `MAX_SLEEP_NS` (60 s) ahead of the
-@@ -8,10 +10,54 @@
+@@ -8,10 +10,56 @@
  //! accumulates from oversleep. The loop is duration-consuming (it decrements
  //! a remainder; it does not re-read the clock to decide whether it is
  //! finished), so termination never depends on the clock advancing.
@@ -434,13 +434,15 @@ index 0aee352..254fa7e 100644
 +//! frees it exactly once, after the kernel has reaped the target and the
 +//! stack can never run again.
 +//!
-+//! Known limitation, recorded here and not fixed (packet `41` §1.4's
-+//! precedent): this target's key-based TLS (patch `0003`) is process-local,
-+//! so `thread::current()`'s `CURRENT`/`ID` slots are shared by every
-+//! thread of a process. Making those keys per-thread is a decision on
-+//! `0003`'s file — packet `41` §15 item 5 says a decision, not a silent
-+//! edit — so the backend below is complete and fail-closed, and this
-+//! caveat travels with it.
++//! The key-based TLS values (patch `0003`, extended by issue #2) are
++//! **per-thread**: each thread's table lives at the low end of the
++//! allocation below, the address the kernel publishes as `IA32_FS_BASE`
++//! (row 52's `tls`). `thread::current()`'s `CURRENT`/`ID` keys therefore hold
++//! a different value on every thread, which is exactly what lets
++//! `ThreadInit::init`'s `set_current` install a second identity instead of
++//! aborting. `new` calls `key::thread_create_begin` before `thread_create` so
++//! the parent's table is published first; the child's FS base is set by the
++//! kernel from the same allocation.
  
 +use core::alloc::Layout;
 +use core::num::NonZero;
@@ -461,7 +463,7 @@ index 0aee352..254fa7e 100644
  
  const NR_CLOCK_MONOTONIC: u64 = 42;
  const NR_CLOCK_SLEEP: u64 = 44;
-@@ -20,6 +66,21 @@ const NR_CLOCK_SLEEP: u64 = 44;
+@@ -20,6 +68,26 @@ const NR_CLOCK_SLEEP: u64 = 44;
  /// A deadline further ahead than this is refused with `EINVAL`.
  const MAX_SLEEP_NS: u64 = 60_000_000_000;
  
@@ -470,6 +472,11 @@ index 0aee352..254fa7e 100644
 +/// FS base (row 52's `tls`): live for the whole thread lifetime, 16-byte
 +/// aligned by the allocation, and non-zero by construction.
 +const TLS_BLOCK: usize = 4096;
++
++// The per-thread key table (patch `0003`) must fit inside the block the
++// kernel publishes as this thread's FS base; a larger table would silently
++// run into the thread's stack.
++const _: () = assert!(crate::sys::thread_local::key::KEY_TABLE_BYTES <= TLS_BLOCK);
 +
 +/// The kernel's floor for `stack_top` (row 52): at least one page below it
 +/// must be a live mapping, so a smaller stack request rounds up to exactly
@@ -483,7 +490,7 @@ index 0aee352..254fa7e 100644
  /// The current monotonic reading in nanoseconds, or a loud abort.
  fn monotonic_ns() -> u64 {
      // SAFETY: `clock_monotonic` takes no pointer argument; 0/0 are the
-@@ -61,3 +122,170 @@ pub fn sleep(dur: Duration) {
+@@ -61,3 +129,179 @@ pub fn sleep(dur: Duration) {
          remaining -= piece;
      }
  }
@@ -546,6 +553,15 @@ index 0aee352..254fa7e 100644
 +        // the allocation's top; `total` is a multiple of 16 (both terms
 +        // are). The TLS block occupies [base, base + TLS_BLOCK).
 +        let stack_top = unsafe { base.add(total) } as u64;
++        // The per-thread key table (patch `0003`) lives at [base, base +
++        // TLS_BLOCK). A fresh mapping is zero, but overwrite it so a reused
++        // page can never inherit a predecessor's key values.
++        // SAFETY: `base` points at `total` writable bytes and
++        // `TLS_BLOCK <= total`.
++        unsafe { ptr::write_bytes(base, 0, TLS_BLOCK) };
++        // Publish the parent's table before the child exists (issue #2); the
++        // child's own FS base is the `base` passed to `thread_create` below.
++        crate::sys::thread_local::key::thread_create_begin();
 +        let data = Box::into_raw(init) as u64;
 +        // SAFETY: `entry` is this module's own `thread_start`, `arg` the
 +        // boxed init the trampoline reconstructs, `stack_top`/`tls` the

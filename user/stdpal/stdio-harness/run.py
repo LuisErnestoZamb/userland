@@ -9,7 +9,7 @@ The generated rust-src tree and all binaries/logs stay under target/. The
 tracked patches and this harness are never edited by the mutation sweep.
 
 Gates: the seven-patch series prepares, the harness compiles with
-`-D warnings`, 12 tests pass, and each of the eight required mutations turns
+`-D warnings`, 13 tests pass, and each of the eight required mutations turns
 the suite red for its named witness. The console numbers, the kernel's write
 cap and std's buffer size are re-read from the live sources on every run and
 pinned against the backends' own constants, so a drift on either side fails
@@ -315,9 +315,7 @@ def mutations(
         "            if value.is_null() {\n"
         "                continue;\n"
         "            }",
-        "            if value.is_null() && slot.generation.load(Ordering::Relaxed) == 0 {\n"
-        "                continue;\n"
-        "            }",
+        "            // Mutation: a null value is handed to its destructor.\n",
     )
     return [
         ("stdio_write_fd_misroute", STDIO_PAL, fd_misroute,

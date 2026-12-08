@@ -8,12 +8,12 @@ patch series**, applied in C-locale lexical order:
 |---|---|
 | `patches/0001-std-alloc-reemplazo-s0.patch` | the `target_os = "reemplazo"` allocator dispatch arm and its compile-only, always-allocation-failing module (**S0**) |
 | `patches/0002-std-io-error-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/io/error` and the four-function `sys/io/error/reemplazo.rs` backend (**D2**) |
-| `patches/0003-std-thread-local-key-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/thread_local`'s key dispatch and the process-local `sys/thread_local/key/reemplazo.rs` backend (**D3**) |
+| `patches/0003-std-thread-local-key-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/thread_local`'s key dispatch and the **per-thread** `sys/thread_local/key/reemplazo.rs` backend (**D3**, extended for issue #2): process-global key identities, one value table per thread at the kernel-published `IA32_FS_BASE`, and the main table's lazy `tls_set` publication |
 | `patches/0004-std-random-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/random` and its `sys/random/reemplazo.rs` backend — a fail-closed `fill_bytes` and an allocation-free `hashmap_random_keys` (**D3b**) |
 | `patches/0005-std-alloc-reemplazo-s1.patch` | the mapping-backed `sys/alloc/reemplazo` implementation over live `mmap`/`munmap`, with the cfg-gated host syscall seam (**D4**) |
 | `patches/0006-std-time-thread-reemplazo-s1.patch` | the **one shared syscall seam** `sys/reemplazo.rs` (D-23), the `target_os = "reemplazo"` arms of `sys/time` and `sys/thread`, their `Instant`/`SystemTime`/`sleep` backends over clock syscalls 42–44, and D4's alloc backend re-pointed at the shared seam (**D5a**) |
-| `patches/0007-std-threads-reemplazo-s2.patch` | the S2 thread/futex/sync backends (**D6 + UAL-8**): the full `sys/thread/reemplazo` (`Thread`/`Thread::new`/`join`/entry trampoline/`available_parallelism`/`yield_now` over syscalls 52–54, `sleep` kept), the new `sys/sync/futex/reemplazo.rs` over 56/57, the `target_os = "reemplazo"` arms selecting the shared futex `Mutex`/`Condvar`/`RwLock`/`Once`/`Parker`, and — because `thread_create` needs a fourth register (`tls` in `r10`) — the seam's `reemplazo_syscall4` (still one `int 0x80`, one harness extern). The `singlethread` removal itself is a tracked-file edit in the same commit, not a patch |
-| `patches/0008-std-stdio-tls-reemplazo-s1.patch` | the seam's **three-register** form `reemplazo_syscall3` (still one `int 0x80`, one harness extern — `write`/`read` carry the length in `rdx`), the `target_os = "reemplazo"` arm and `sys/stdio/reemplazo.rs` backend (S1's console `stdin`/`stdout`/`stderr` over syscalls 0/4), `run_dtors` — the TLS-destructor walk `0003` deferred to UAL-8 — with its `pub(crate)` re-export, and `sys/exit`'s reemplazo arm (the walk's process-exit caller, kernel exit 1) |
+| `patches/0007-std-threads-reemplazo-s2.patch` | the S2 thread/futex/sync backends (**D6 + UAL-8**): the full `sys/thread/reemplazo` (`Thread`/`Thread::new`/`join`/entry trampoline/`available_parallelism`/`yield_now` over syscalls 52–54, `sleep` kept, and `Thread::new` zeroing each thread's TLS block and calling `key::thread_create_begin`), the new `sys/sync/futex/reemplazo.rs` over 56/57, the `target_os = "reemplazo"` arms selecting the shared futex `Mutex`/`Condvar`/`RwLock`/`Once`/`Parker`, and — because `thread_create` needs a fourth register (`tls` in `r10`) — the seam's `reemplazo_syscall4` (still one `int 0x80`, one harness extern). The `singlethread` removal itself is a tracked-file edit in the same commit, not a patch |
+| `patches/0008-std-stdio-tls-reemplazo-s1.patch` | the seam's **three-register** form `reemplazo_syscall3` (still one `int 0x80`, one harness extern — `write`/`read` carry the length in `rdx`), the `target_os = "reemplazo"` arm and `sys/stdio/reemplazo.rs` backend (S1's console `stdin`/`stdout`/`stderr` over syscalls 0/4), `run_dtors` — the TLS-destructor walk `0003` deferred to UAL-8, now walking the **calling thread's** table only (issue #2) — with its `pub(crate)` re-export, and `sys/exit`'s reemplazo arm (the walk's process-exit caller, kernel exit 1) |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
@@ -39,6 +39,43 @@ files `sys/exit.rs`, `sys/stdio/mod.rs`, `sys/stdio/reemplazo.rs` (new),
 `sys/thread_local/mod.rs` and `sys/thread_local/key/reemplazo.rs`. The series
 grows one patch per `std`-port slice; the preparer itself never changed to
 accommodate it.
+
+**Issue #2 — the key-TLS identity choice is (a), per-thread tables.** With
+`0007` landed, `std::thread::spawn` aborted inside `ThreadInit::init` because
+`set_current` saw the process-global `CURRENT` key already set by the parent:
+the `0003` table had one value per key for the whole process. The live kernel
+already publishes a per-thread FS base (`thread_create`'s `tls` argument in
+`r10`, and `tls_set` (55) for the main thread), so the chosen fix extends
+`0003` rather than moving to native `FS/GS` `#[thread_local]`. Option (b) is
+**not usable on this target as it stands**: the JSON target has no
+`thread-local-mode`, so no `PT_TLS` image is emitted, the kernel loader would
+have to build the main thread's TLS image, and the std-linked entry is
+`ENTRY(main)` (there is no `lang_start` TLS setup) — all of that is kernel
+work this repository does not own. Option (a) keeps one mechanism (the key
+table) and only changes where the values live:
+
+- key identities (`LazyKey`, the 256 slot indices, the destructor per slot)
+  stay process-global, so `thread_local!` still has one key per variable;
+- the **values** live in a 2 KiB table (`KEY_TABLE_BYTES = 256 × 8`) at the
+  low end of each thread's stack allocation — the address the kernel sets as
+  `IA32_FS_BASE`; `get`/`set` address it with `%fs:` (no `FSGSBASE`, which the
+  Merom ISA floor forbids);
+- the main thread's table is a 16-byte-aligned `.bss` static, published once
+  with `tls_set` lazily on the first key access; `Thread::new` calls
+  `key::thread_create_begin()` before `thread_create`, which publishes the
+  parent's table first and then records the spawn so a child never takes the
+  main-table path;
+- `run_dtors` walks only the calling thread's table, so a child's exit cannot
+  destroy the main thread's values. The thread backend asserts at compile time
+  that `KEY_TABLE_BYTES <= TLS_BLOCK` (2 KiB into the 4 KiB block).
+
+The thread harness proves the decision: `per_thread_keys_let_a_second_identity_set_current`
+runs std's `set_current` check on the main thread and again inside a real
+spawned host thread, and asserts the child installs its own identity while
+main's survives. Before the change, the child saw main's `CURRENT` and the
+check returned `Err` — the same condition that aborted `spawn`. The dtor test
+also moved its value into the spawned thread, because the walk is now
+per-thread by construction.
 
 **`0004` also edits an upstream exclusion list.** Upstream's free
 `hashmap_random_keys` is gated by `#[cfg(not(any(...)))]`; `0004` adds
@@ -197,7 +234,9 @@ python3 clock-harness/run.py
 The D6 thread harness (packet 41 §8.5) proves the thread/futex/TLS
 backends over a fake kernel that models syscalls 52–57 — real host threads
 behind `thread_create`, join-once semantics, the futex fast path,
-deadlines, and the no-progress rule — with its six mutations (the
+deadlines, the no-progress rule, and the per-thread `set_current` spawn
+proof (issue #2: a second identity is accepted, main's survives) — 15
+tests, with its six mutations (the
 trampoline's destructor walk, `futex_wake`, `futex_wait`'s expected value,
 join-before-exit, `thread_create`'s tid, and the reap-once check):
 

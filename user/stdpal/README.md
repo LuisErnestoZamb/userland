@@ -78,9 +78,11 @@ git history of this file and is carried forward by
    selecting the shared futex modules) and the temporary `singlethread`
    probe flag is **removed** — the target now reports `target_has_threads`
    and the `std` build stays at 0 diagnostics. D-33: the model is
-   **preemptive**. What remains: the ring-3 two-thread proof in the
-   operator's `smoke-user` lane, and the process-local key-TLS identity
-   question recorded in the patch's commit message.
+   **preemptive**. The key-TLS identity question is settled (issue #2,
+   option (a): per-thread value tables at each thread's `IA32_FS_BASE`, with
+   the main table published by `tls_set` 55), proved by the thread
+   harness's `set_current` spawn test. What remains: the ring-3 two-thread
+   proof in the operator's `smoke-user` lane.
 3. **D5b** — random/entropy (45), fs seek/truncate/unlink/rename (46–49),
    proc_args (50), mem_map_aligned (51).
 4. **D7 / UAL-9** — spawn_path / wait_any / pipes (58–60).
