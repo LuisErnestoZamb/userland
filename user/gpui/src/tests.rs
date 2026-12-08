@@ -9,7 +9,7 @@ use crate::element::{Element, ElementId, PaintContext, View};
 use crate::entity::{Context, Entity, EntityId};
 use crate::font::{ASCII_8X8, glyph_row};
 use crate::geometry::{Bounds, Pixels, Point, Rect, Size, px};
-use crate::window::{KeyEvent, Window, WindowError, classify};
+use crate::window::{KeyEvent, MAX_SURFACE, Window, WindowError, classify};
 
 const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
 const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
@@ -207,13 +207,21 @@ fn hostile_extents_neither_panic_nor_wrap() {
     let rect_max = rect(1, 0, i32::MAX, 10);
     assert_eq!(rect_max.right(), px(i32::MAX));
     assert_eq!(rect_max.intersection(canvas_rect), Some(rect(1, 0, 99, 10)));
+    // The painted rect is capped at the crate's largest grantable surface
+    // extent (MAX_SURFACE): even with the geometric clip removed the loop is
+    // bounded by 1280 x 10 iterations instead of ~2^31 per row, so this test
+    // terminates on its own rather than wedging the whole suite (G1's F3-2).
+    let hostile = rect(1, 0, MAX_SURFACE.width.0, 10);
     let buffer = with_canvas(100, 100, |canvas| {
-        canvas.fill_rect(rect_max, PANEL);
+        canvas.fill_rect(hostile, PANEL);
     });
     assert_eq!(buffer[0], 0, "x=0 is left of the clipped band");
     assert_eq!(buffer[1], PANEL.to_rgb(), "band starts at x=1");
     assert_eq!(buffer[99], PANEL.to_rgb(), "band reaches x=99");
-    assert_eq!(buffer[100], 0, "y=1 is below the 10-row band");
+    assert_eq!(buffer[100], 0, "column 0 stays clear in every row");
+    // Index 1000 is only reachable by an unclipped write: the clipped band
+    // ends at index 999, while an unclipped row 9 reaches x=100 there.
+    assert_eq!(buffer[1000], 0, "nothing below the band is painted");
 }
 
 #[test]
@@ -575,4 +583,43 @@ fn entry_points_are_constructible_downstream() {
         let _ = T::default();
     }
     construct_default::<Application>();
+}
+
+// -------------------------------------------------------- the G2/G3 scene
+
+/// The shared scene of the UAL-10 packet §10, painted through the public API
+/// at the proof geometry: a 200 x 150 client, the background, the accent panel
+/// at (8, 8) sized 184 x 40, and the run "GPUI" at (12, 56), scale 1. The four
+/// asserted pixels are the packet's binding read-back offsets; G2 reads them
+/// back from the surface's physical frames and G3 from the screen.
+#[test]
+fn g2_scene_paints_the_four_asserted_pixels_at_the_packet_offsets() {
+    let mut buffer = vec![0u32; 200 * 150];
+    {
+        let mut canvas = Canvas::new(&mut buffer, size(200, 150));
+        canvas.clear(BG);
+        canvas.fill_rect(rect(8, 8, 184, 40), PANEL);
+        assert_eq!(
+            canvas.draw_text(
+                Point {
+                    x: px(12),
+                    y: px(56)
+                },
+                "GPUI",
+                FG,
+                BG,
+                1
+            ),
+            32
+        );
+    }
+    let at = |x: usize, y: usize| buffer[y * 200 + x];
+    // The packet's byte offsets are (y * 200 + x) * 4 on this surface.
+    assert_eq!((8 * 200 + 8) * 4, 6432);
+    assert_eq!((56 * 200 + 12) * 4, 44_848);
+    assert_eq!((58 * 200 + 12) * 4, 46_448);
+    assert_eq!(at(0, 0), BG.to_rgb(), "client background at offset 0");
+    assert_eq!(at(8, 8), PANEL.to_rgb(), "panel fill at offset 6432");
+    assert_eq!(at(12, 56), BG.to_rgb(), "G row 0 column 0 is clear");
+    assert_eq!(at(12, 58), FG.to_rgb(), "G row 2 column 0 is set");
 }
