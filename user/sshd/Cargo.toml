@@ -1,0 +1,26 @@
+[package]
+name = "user-sshd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace root, exactly like `user/net`, `user/desktop` and
+# `user/gpui`: `cargo xtask check` builds it with its own CARGO_TARGET_DIR so
+# the root workspace member list (owned by the integrator) never changes.
+[workspace]
+
+[dependencies]
+userlib = { path = "../../userlib" }
+# D-57 increment 1: the SSH wire codec is `no_std`/`forbid(unsafe_code)` and
+# now *linked into a ring-3 ELF* for the first time. Same crate the kernel's
+# ring-0 sshd uses, reached through the canonical sibling path (the `fontkit`
+# precedent: one package identity across the two workspaces).
+ssh-wire = { path = "../../../reemplazo/ssh-wire" }
+# The audited dalek + RustCrypto primitives, identical versions to the
+# kernel's `Cargo.toml` (`default-features = false`, no getrandom, no alloc).
+x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets"] }
+ed25519-dalek = { version = "3.0", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+hmac = { version = "0.13", default-features = false }
+aes = { version = "0.9", default-features = false }
+ctr = { version = "0.10", default-features = false }

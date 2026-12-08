@@ -1,0 +1,896 @@
+//! Ring-3 **sshd** — D-57 increment 1.
+//!
+//! The SSH server's listener and session engine run at CPL3, over the
+//! landed socket syscalls (`sock_open` 73, `sock_bind` 67, `sock_listen`
+//! 68, `sock_accept` 69, `sock_send2` 70, `sock_recv2` 71, `sock_close2`
+//! 72). The wire codec is the same `ssh-wire` crate the ring-0 sshd uses,
+//! and the crypto glue is ported in [`crypto`], so this crate is also the
+//! proof that the dalek + RustCrypto dependency set links into a ring-3
+//! ELF.
+//!
+//! **Increment 1 scope (honest):** the service owns the listener and the
+//! protocol engine (banner → KEXINIT → KEXDH → NEWKEYS → userauth →
+//! session channel → one `exec`). The kernel does **not** spawn it yet and
+//! still mints the `SSHD_*` markers from ring 0, so `cargo xtask
+//! smoke-ssh` is untouched. The host-key/client-key material is staged by
+//! the kernel at spawn (increment 2); an all-zero stage is a loud refusal,
+//! never a zero key.
+//!
+//! ## Fail-closed
+//!
+//! The session's policy matches the ring-0 server: drop the connection
+//! with one bounded reason line, never halt the machine. Every receive has
+//! a deadline, every buffer a cap, every parser is `ssh-wire`'s
+//! (host-tested). `Err(&'static str)` is the only failure type, so no wire
+//! byte reaches the console unsanitized.
+
+#![no_std]
+#![no_main]
+
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use userlib as sys;
+
+core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
+
+mod crypto;
+
+/// Guest-side listener port (the smoke harness forwards `:2222`).
+const LISTEN_PORT: u16 = 2222;
+/// Per-receive budget inside a session.
+const STEP_DEADLINE_MS: i64 = 5_000;
+/// Absolute budget for a whole session (banner → close).
+const SESSION_DEADLINE_MS: i64 = 120_000;
+const RX_CAP: usize = 4096;
+const PAYLOAD_CAP: usize = 1024;
+const AUTH_ATTEMPTS_MAX: u32 = 3;
+const NOISE_MAX: u32 = 32;
+const PROBES_MAX: u32 = 16;
+const CHANNEL_WINDOW: u32 = 64 * 1024;
+const MAX_PACKET: u32 = PAYLOAD_CAP as u32;
+const SERVER_CHANNEL: u32 = 0;
+const SANITIZE_CAP: usize = 200;
+/// The user the OpenSSH interop harness authenticates as; a completed
+/// session for it is what `SSHD_INTEROP_OK` means.
+const INTEROP_USER: &[u8] = b"reemplazo";
+/// Users the authorized key may authenticate as (fail-closed default).
+const SERVER_USERS: [&[u8]; 3] = [b"git", INTEROP_USER, b"luis"];
+
+/// One wire failure reason — ours, static, safe to log.
+type Wire = Result<(), &'static str>;
+
+/// Key material staged by the kernel at spawn (increment 2). Zero means
+/// "not staged": the service refuses to listen rather than serving with a
+/// predictable zero host key.
+static mut KEY_STAGE: [u8; 64] = [0; 64];
+
+/// What one bounded read attempt saw.
+enum Chunk {
+    Ready(usize),
+    Closed,
+    Idle,
+}
+
+/// A connected TCP socket, addressed only by the opaque fd the kernel
+/// handed `sock_accept`. No kernel object crosses this boundary.
+struct Tcp {
+    fd: i64,
+}
+
+impl Tcp {
+    fn send_all(&self, data: &[u8]) -> Wire {
+        let deadline = now() + STEP_DEADLINE_MS;
+        let mut sent = 0usize;
+        while sent < data.len() {
+            let n = sys::sock_send2(self.fd, &data[sent..]);
+            match n {
+                n if n > 0 => sent += n as usize,
+                _ if n == -11 => {
+                    sys::yield_now();
+                }
+                _ => return Err("tcp send rejected (connection lost)"),
+            }
+            if now() > deadline {
+                return Err("tcp send timeout");
+            }
+        }
+        Ok(())
+    }
+
+    fn recv(&self, dst: &mut [u8]) -> Chunk {
+        let n = sys::sock_recv2(self.fd, dst);
+        if n > 0 {
+            Chunk::Ready(n as usize)
+        } else if n == 0 {
+            Chunk::Closed
+        } else {
+            // `-11` EAGAIN (nothing yet) and any other refusal are both
+            // "no bytes this poll"; the caller's deadline bounds the wait.
+            Chunk::Idle
+        }
+    }
+}
+
+fn now() -> i64 {
+    sys::time()
+}
+
+fn say(line: &[u8]) {
+    let _ = sys::write(1, line);
+}
+
+fn say_str(s: &str) {
+    say(s.as_bytes());
+}
+
+/// Frame one plaintext packet and send it.
+fn send_plain(tcp: &Tcp, payload: &[u8]) -> Wire {
+    let mut buf = [0u8; 512];
+    let Some(n) =
+        ssh_wire::encode_packet(payload, ssh_wire::BLOCK_SIZE, crypto::fill_random, &mut buf)
+    else {
+        return Err("outgoing packet does not fit");
+    };
+    tcp.send_all(&buf[..n])
+}
+
+/// Wait for the client banner, copying any pipelined bytes into `rx`.
+fn recv_banner(
+    tcp: &Tcp,
+    line: &mut [u8; ssh_wire::BANNER_MAX],
+    rx: &mut [u8],
+    session_deadline: i64,
+) -> Result<(usize, usize), &'static str> {
+    let mut got = 0usize;
+    let deadline = now() + STEP_DEADLINE_MS;
+    loop {
+        match tcp.recv(&mut line[got..]) {
+            Chunk::Ready(n) => got += n,
+            Chunk::Closed => return Err("connection closed before the client banner"),
+            Chunk::Idle => {
+                sys::yield_now();
+            }
+        }
+        match ssh_wire::decode_banner(&line[..got]) {
+            ssh_wire::BannerStep::Incomplete => {}
+            ssh_wire::BannerStep::Failed(_) => {
+                return Err("malformed client banner");
+            }
+            ssh_wire::BannerStep::Done { consumed, ident } => {
+                let ident_len = ident.len();
+                let mut sbuf = [0u8; SANITIZE_CAP];
+                let printable = crypto::sanitize(ident, &mut sbuf);
+                say_str("sshd: client banner: ");
+                say_str(printable);
+                say(b"\n");
+                let leftover = got - consumed;
+                let Some(dst) = rx.get_mut(..leftover) else {
+                    return Err("banner leftover exceeds the receive buffer");
+                };
+                dst.copy_from_slice(&line[consumed..got]);
+                return Ok((ident_len, leftover));
+            }
+        }
+        if now() > deadline {
+            return Err("timeout waiting for the client banner");
+        }
+        if now() > session_deadline {
+            return Err("session deadline exceeded (banner)");
+        }
+    }
+}
+
+fn consume_plain(rx: &mut [u8], got: &mut usize, consumed: usize) {
+    rx.copy_within(consumed..*got, 0);
+    *got -= consumed;
+}
+
+/// Wait for one plaintext (pre-`NEWKEYS`) packet with a per-step deadline.
+fn recv_plain(
+    tcp: &Tcp,
+    rx: &mut [u8],
+    got: &mut usize,
+    session_deadline: i64,
+) -> Result<(usize, usize, usize), &'static str> {
+    let deadline = now() + STEP_DEADLINE_MS;
+    loop {
+        match ssh_wire::decode_packet_block(&rx[..*got], ssh_wire::BLOCK_SIZE) {
+            ssh_wire::PacketStep::Done { consumed, payload } => {
+                return Ok((5, 5 + payload.len(), consumed));
+            }
+            ssh_wire::PacketStep::Incomplete => {
+                if *got >= rx.len() {
+                    return Err("plaintext packet exceeds the receive buffer");
+                }
+            }
+            ssh_wire::PacketStep::Failed(_) => return Err("malformed plaintext packet"),
+        }
+        if now() > deadline {
+            return Err("timeout waiting for a plaintext packet");
+        }
+        if now() > session_deadline {
+            return Err("session deadline exceeded (plaintext)");
+        }
+        match tcp.recv(&mut rx[*got..]) {
+            Chunk::Ready(n) => *got += n,
+            Chunk::Closed => return Err("connection closed mid-handshake"),
+            Chunk::Idle => {
+                sys::yield_now();
+            }
+        }
+    }
+}
+
+/// One authenticated connection's live wire state.
+struct Conn<'a, 'b> {
+    tcp: &'a Tcp,
+    tx_dir: &'a mut crypto::Direction,
+    rx_dir: &'a mut crypto::Direction,
+    enc_rx: &'a mut ssh_wire::EncryptedRx<'b>,
+    seq_tx: &'a mut u32,
+    seq_rx: &'a mut u32,
+    session_deadline: i64,
+}
+
+impl Conn<'_, '_> {
+    fn send(&mut self, payload: &[u8]) -> Wire {
+        let mut buf = [0u8; 512];
+        let Some(n) = ssh_wire::seal_packet(
+            payload,
+            crypto::fill_random,
+            self.tx_dir,
+            *self.seq_tx,
+            &mut buf,
+        ) else {
+            return Err("sealed outgoing packet does not fit");
+        };
+        self.tcp.send_all(&buf[..n])?;
+        *self.seq_tx += 1;
+        Ok(())
+    }
+
+    fn recv_into(&mut self, out: &mut [u8]) -> Result<usize, &'static str> {
+        let (s, e) = self.recv()?;
+        let bytes = self.enc_rx.bytes();
+        let Some(p) = bytes.get(s..e) else {
+            return Err("encrypted payload range out of bounds");
+        };
+        let Some(dst) = out.get_mut(..p.len()) else {
+            return Err("encrypted payload exceeds the copy buffer");
+        };
+        dst.copy_from_slice(p);
+        let len = p.len();
+        self.enc_rx.consume();
+        Ok(len)
+    }
+
+    fn recv(&mut self) -> Result<(usize, usize), &'static str> {
+        let deadline = now() + STEP_DEADLINE_MS;
+        loop {
+            match self.enc_rx.next(self.rx_dir, *self.seq_rx) {
+                Ok(Some(range)) => {
+                    *self.seq_rx += 1;
+                    return Ok(range);
+                }
+                Ok(None) => {}
+                Err(ssh_wire::OpenError::MacMismatch) => {
+                    return Err("encrypted packet MAC mismatch");
+                }
+                Err(ssh_wire::OpenError::Full) | Err(ssh_wire::OpenError::TooLarge) => {
+                    return Err("encrypted packet exceeds the receive buffer");
+                }
+                Err(ssh_wire::OpenError::Packet(_)) => return Err("malformed encrypted packet"),
+            }
+            if now() > deadline {
+                return Err("timeout waiting for an encrypted packet");
+            }
+            if now() > self.session_deadline {
+                return Err("session deadline exceeded");
+            }
+            let n = match self.enc_rx.spare() {
+                Ok(space) => match self.tcp.recv(space) {
+                    Chunk::Ready(n) => Some(n),
+                    Chunk::Closed => return Err("connection closed"),
+                    Chunk::Idle => None,
+                },
+                Err(_) => return Err("receive buffer full before the packet completed"),
+            };
+            match n {
+                Some(n) if n > 0 => self.enc_rx.commit(n),
+                _ => {
+                    sys::yield_now();
+                }
+            }
+        }
+    }
+}
+
+fn choice(choice: Option<&'static str>) -> &'static [u8] {
+    match choice {
+        Some(name) => name.as_bytes(),
+        None => b"(none)",
+    }
+}
+
+/// Handle one `SSH_MSG_USERAUTH_REQUEST`. Sends the answer; never halts.
+fn auth_request(
+    wire: &mut Conn<'_, '_>,
+    payload: &[u8],
+    session_id: &[u8; 32],
+    client_key: &[u8; 32],
+) -> Result<AuthOutcome, &'static str> {
+    let req =
+        ssh_wire::parse_userauth_request(payload).map_err(|_| "malformed USERAUTH_REQUEST")?;
+    if req.service != ssh_wire::AUTH_SERVICE {
+        return Err("USERAUTH_REQUEST named a different service");
+    }
+    if !SERVER_USERS.contains(&req.user) {
+        send_failure(wire)?;
+        return Ok(AuthOutcome::Rejected);
+    }
+    if req.method == b"none" {
+        send_failure(wire)?;
+        return Ok(AuthOutcome::Rejected);
+    }
+    let key = ssh_wire::parse_ed25519_key_blob(req.key_blob)
+        .map_err(|_| "publickey request carried a malformed key blob")?;
+    if !ssh_wire::ct_eq(&key, client_key) {
+        send_failure(wire)?;
+        return Ok(AuthOutcome::Rejected);
+    }
+    if !req.has_signature {
+        let mut buf = [0u8; 128];
+        let Some(n) = ssh_wire::userauth_pk_ok_payload(req.key_blob, &mut buf) else {
+            return Err("PK_OK does not fit its buffer");
+        };
+        wire.send(&buf[..n])?;
+        return Ok(AuthOutcome::ProbeAccepted);
+    }
+    let mut signed = [0u8; 4 + 32 + PAYLOAD_CAP];
+    let Some(n) = ssh_wire::userauth_signed_data(session_id, req.signed_prefix, &mut signed) else {
+        return Err("signed-data buffer is too small");
+    };
+    let Ok(sig) = ssh_wire::parse_ed25519_signature_blob(req.signature) else {
+        return Err("publickey request carried a malformed signature blob");
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&key) else {
+        return Err("authorized key is not a valid ed25519 key");
+    };
+    use ed25519_dalek::Verifier;
+    if vk
+        .verify(&signed[..n], &ed25519_dalek::Signature::from_bytes(&sig))
+        .is_err()
+    {
+        send_failure(wire)?;
+        return Ok(AuthOutcome::Rejected);
+    }
+    let mut buf = [0u8; 8];
+    let Some(n) = ssh_wire::userauth_success_payload(&mut buf) else {
+        return Err("USERAUTH_SUCCESS does not fit");
+    };
+    wire.send(&buf[..n])?;
+    Ok(AuthOutcome::Accepted)
+}
+
+enum AuthOutcome {
+    Accepted,
+    Rejected,
+    ProbeAccepted,
+}
+
+fn send_failure(wire: &mut Conn<'_, '_>) -> Wire {
+    let mut buf = [0u8; 64];
+    let Some(n) = ssh_wire::userauth_failure_payload(b"publickey", false, &mut buf) else {
+        return Err("USERAUTH_FAILURE does not fit");
+    };
+    wire.send(&buf[..n])
+}
+
+/// The one session channel: open, one `exec`, run `echo`, reply.
+fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
+    let mut payload = [0u8; PAYLOAD_CAP];
+    let mut buf = [0u8; 512];
+    let mut noise = 0u32;
+
+    let plen = wire.recv_into(&mut payload)?;
+    let (client_channel, client_max_packet) = {
+        let p = &payload[..plen];
+        if p.first() != Some(&ssh_wire::SSH_MSG_CHANNEL_OPEN) {
+            return Err("expected CHANNEL_OPEN after authentication");
+        }
+        let open = ssh_wire::parse_channel_open(p).map_err(|_| "malformed CHANNEL_OPEN")?;
+        if open.channel_type != b"session" {
+            return Err("CHANNEL_OPEN type is not session");
+        }
+        (open.sender_channel, open.max_packet)
+    };
+    let Some(n) = ssh_wire::channel_open_confirmation_payload(
+        client_channel,
+        SERVER_CHANNEL,
+        CHANNEL_WINDOW,
+        MAX_PACKET,
+        &mut buf,
+    ) else {
+        return Err("CHANNEL_OPEN_CONFIRMATION does not fit");
+    };
+    wire.send(&buf[..n])?;
+
+    let mut command = [0u8; ssh_wire::EXEC_COMMAND_MAX];
+    let command_len;
+    let want_reply;
+    let mut tolerated = 0u32;
+    loop {
+        let plen = wire.recv_into(&mut payload)?;
+        let p = &payload[..plen];
+        let Some(&msg) = p.first() else {
+            return Err("empty channel payload");
+        };
+        match msg {
+            ssh_wire::SSH_MSG_CHANNEL_REQUEST => {
+                let req =
+                    ssh_wire::parse_channel_request(p).map_err(|_| "malformed CHANNEL_REQUEST")?;
+                if req.recipient_channel != SERVER_CHANNEL {
+                    return Err("channel request names another channel");
+                }
+                if req.request_type != b"exec" {
+                    if req.want_reply {
+                        let Some(n) = ssh_wire::channel_number_payload(
+                            ssh_wire::SSH_MSG_CHANNEL_FAILURE,
+                            SERVER_CHANNEL,
+                            &mut buf,
+                        ) else {
+                            return Err("CHANNEL_FAILURE does not fit");
+                        };
+                        wire.send(&buf[..n])?;
+                    }
+                } else {
+                    let Some(dst) = command.get_mut(..req.exec_command.len()) else {
+                        return Err("exec command exceeds the handler buffer");
+                    };
+                    dst.copy_from_slice(req.exec_command);
+                    command_len = req.exec_command.len();
+                    want_reply = req.want_reply;
+                    break;
+                }
+            }
+            ssh_wire::SSH_MSG_CHANNEL_WINDOW_ADJUST | ssh_wire::SSH_MSG_CHANNEL_EOF => {
+                tolerated += 1;
+                if tolerated > 64 {
+                    return Err("too many non-progress channel messages before exec");
+                }
+            }
+            ssh_wire::SSH_MSG_IGNORE
+            | ssh_wire::SSH_MSG_DEBUG
+            | ssh_wire::SSH_MSG_UNIMPLEMENTED => {
+                noise += 1;
+                if noise > NOISE_MAX {
+                    return Err("too many IGNORE/DEBUG messages");
+                }
+            }
+            _ => return Err("unexpected message before exec"),
+        }
+    }
+
+    if want_reply {
+        let Some(n) = ssh_wire::channel_number_payload(
+            ssh_wire::SSH_MSG_CHANNEL_SUCCESS,
+            SERVER_CHANNEL,
+            &mut buf,
+        ) else {
+            return Err("CHANNEL_SUCCESS does not fit");
+        };
+        wire.send(&buf[..n])?;
+    }
+    let mut sbuf = [0u8; SANITIZE_CAP];
+    let text = crypto::sanitize(&command[..command_len], &mut sbuf);
+    say_str("sshd: exec request: ");
+    say_str(text);
+    say(b"\n");
+    let (out, out_len, status) = run_command(&command[..command_len]);
+
+    let mut sent = 0usize;
+    while sent < out_len {
+        let chunk = (out_len - sent).min(client_max_packet as usize);
+        let Some(n) =
+            ssh_wire::channel_data_payload(SERVER_CHANNEL, &out[sent..sent + chunk], &mut buf)
+        else {
+            return Err("exec output does not fit the channel data packet");
+        };
+        wire.send(&buf[..n])?;
+        sent += chunk;
+    }
+    let Some(n) =
+        ssh_wire::channel_number_payload(ssh_wire::SSH_MSG_CHANNEL_EOF, SERVER_CHANNEL, &mut buf)
+    else {
+        return Err("CHANNEL_EOF does not fit");
+    };
+    wire.send(&buf[..n])?;
+    let Some(n) = ssh_wire::channel_exit_status_payload(SERVER_CHANNEL, status, &mut buf) else {
+        return Err("exit-status does not fit");
+    };
+    wire.send(&buf[..n])?;
+    let Some(n) =
+        ssh_wire::channel_number_payload(ssh_wire::SSH_MSG_CHANNEL_CLOSE, SERVER_CHANNEL, &mut buf)
+    else {
+        return Err("CHANNEL_CLOSE does not fit");
+    };
+    wire.send(&buf[..n])?;
+
+    let mut tolerated = 0u32;
+    loop {
+        let plen = wire.recv_into(&mut payload)?;
+        let p = &payload[..plen];
+        match p.first() {
+            Some(&ssh_wire::SSH_MSG_CHANNEL_CLOSE) => return Ok(()),
+            Some(&ssh_wire::SSH_MSG_CHANNEL_EOF)
+            | Some(&ssh_wire::SSH_MSG_CHANNEL_WINDOW_ADJUST) => {
+                tolerated += 1;
+                if tolerated > 64 {
+                    return Err("too many non-progress messages while closing");
+                }
+            }
+            Some(&ssh_wire::SSH_MSG_IGNORE)
+            | Some(&ssh_wire::SSH_MSG_DEBUG)
+            | Some(&ssh_wire::SSH_MSG_UNIMPLEMENTED) => {
+                noise += 1;
+                if noise > NOISE_MAX {
+                    return Err("too many IGNORE/DEBUG messages");
+                }
+            }
+            _ => return Err("expected CHANNEL_CLOSE"),
+        }
+    }
+}
+
+/// `echo <args>` only — the S5b handler; a real shell is a later milestone.
+fn run_command(command: &[u8]) -> ([u8; ssh_wire::EXEC_COMMAND_MAX], usize, u32) {
+    const UNKNOWN: &[u8] = b"sshd: unknown command (echo)\n";
+    let mut out = [0u8; ssh_wire::EXEC_COMMAND_MAX];
+    let rest = command.trim_ascii();
+    if let Some(args) = rest.strip_prefix(b"echo")
+        && (args.is_empty() || args[0] == b' ')
+    {
+        let msg = args.trim_ascii_start();
+        let len = msg.len().min(out.len().saturating_sub(1));
+        out[..len].copy_from_slice(&msg[..len]);
+        out[len] = b'\n';
+        return (out, len + 1, 0);
+    }
+    let len = UNKNOWN.len().min(out.len());
+    out[..len].copy_from_slice(&UNKNOWN[..len]);
+    (out, len, 1)
+}
+
+/// The whole server-side session. `Ok(interop)` only after an
+/// authenticated `exec` finished; `interop` is true exactly when the user
+/// was [`INTEROP_USER`].
+fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<bool, &'static str> {
+    let signing = SigningKey::from_bytes(host_seed);
+    let mut host_key_blob = [0u8; ssh_wire::ED25519_KEY_BLOB_LEN];
+    let Some(host_key_blob_len) =
+        ssh_wire::ed25519_key_blob(&signing.verifying_key().to_bytes(), &mut host_key_blob)
+    else {
+        return Err("host key blob does not fit");
+    };
+    let host_key_blob = &host_key_blob[..host_key_blob_len];
+
+    let mut rx = [0u8; RX_CAP];
+    let session_deadline = now() + SESSION_DEADLINE_MS;
+
+    tcp.send_all(ssh_wire::OUR_BANNER)?;
+    let mut cookie = [0u8; 16];
+    for word in cookie.chunks_mut(4) {
+        crypto::fill_random(word);
+    }
+    let mut kexinit_wire = [0u8; ssh_wire::KEXINIT_WIRE_MAX];
+    let kexinit_len = match ssh_wire::encode_kexinit_server(&cookie, &mut kexinit_wire) {
+        Some(n) => n,
+        None => return Err("server KEXINIT does not fit its buffer"),
+    };
+    tcp.send_all(&kexinit_wire[..kexinit_len])?;
+    let mut seq_tx = 1u32;
+    let mut seq_rx = 0u32;
+
+    let mut line = [0u8; ssh_wire::BANNER_MAX];
+    let (ident_len, leftover) = recv_banner(tcp, &mut line, &mut rx, session_deadline)?;
+    let mut got = leftover;
+    let mut xh = Sha256::new();
+    crypto::hash_string(&mut xh, &line[..ident_len]);
+    let v_s = ssh_wire::OUR_BANNER
+        .strip_suffix(b"\r\n")
+        .unwrap_or(ssh_wire::OUR_BANNER);
+    crypto::hash_string(&mut xh, v_s);
+
+    let i_s = match ssh_wire::decode_packet(&kexinit_wire[..kexinit_len]) {
+        ssh_wire::PacketStep::Done { payload, .. } => payload,
+        _ => return Err("server KEXINIT does not decode (encoder bug)"),
+    };
+
+    let (s, e, used) = recv_plain(tcp, &mut rx, &mut got, session_deadline)?;
+    let negotiated = {
+        let Some(payload) = rx.get(s..e) else {
+            return Err("KEXINIT payload range out of bounds");
+        };
+        let client = ssh_wire::parse_kexinit(payload).map_err(|_| "malformed client KEXINIT")?;
+        crypto::hash_string(&mut xh, payload);
+        crypto::hash_string(&mut xh, i_s);
+        let negotiated = ssh_wire::intersect_as_server(&client);
+        if ssh_wire::check_must_have(&negotiated).is_err() {
+            return Err("algorithm negotiation failed");
+        }
+        let mut a = [0u8; 64];
+        let mut b = [0u8; 64];
+        let kex = crypto::sanitize(choice(negotiated.kex), &mut a);
+        let enc = crypto::sanitize(choice(negotiated.enc_c2s), &mut b);
+        say_str("sshd: negotiated kex/enc: ");
+        say_str(kex);
+        say(b" / ");
+        say_str(enc);
+        say(b"\n");
+        // machine-checked by `cargo xtask smoke-ssh` once the kernel spawns
+        // this service (increment 2); harmless, bounded line today
+        say(b"SSHD_KEXINIT_OK\n");
+        negotiated
+    };
+    consume_plain(&mut rx, &mut got, used);
+    seq_rx += 1;
+
+    let (s, e, used) = recv_plain(tcp, &mut rx, &mut got, session_deadline)?;
+    let (derived, session_id) = {
+        let Some(payload) = rx.get(s..e) else {
+            return Err("KEXDH_INIT payload range out of bounds");
+        };
+        let e_pub = ssh_wire::parse_kexdh_init(payload).map_err(|_| "malformed KEXDH_INIT")?;
+        let mut priv_bytes = [0u8; 32];
+        crypto::fill_random(&mut priv_bytes);
+        let secret = StaticSecret::from(priv_bytes);
+        priv_bytes.fill(0);
+        let f = *PublicKey::from(&secret).as_bytes();
+        let shared = secret.diffie_hellman(&PublicKey::from(e_pub));
+        if ssh_wire::ct_eq(shared.as_bytes(), &[0u8; 32]) {
+            return Err("all-zero shared secret (small-order client value)");
+        }
+
+        crypto::hash_string(&mut xh, host_key_blob);
+        crypto::hash_string(&mut xh, &e_pub);
+        crypto::hash_string(&mut xh, &f);
+        let mut kbuf = [0u8; 40];
+        let Some(klen) = ssh_wire::encode_mpint(shared.as_bytes(), &mut kbuf) else {
+            return Err("shared secret does not fit the mpint buffer");
+        };
+        xh.update(&kbuf[..klen]);
+        let h: [u8; 32] = xh.finalize().into();
+
+        let signature = signing.sign(&h);
+        let mut sig_blob = [0u8; ssh_wire::ED25519_SIG_BLOB_LEN];
+        let Some(sig_len) = ssh_wire::ed25519_signature_blob(&signature.to_bytes(), &mut sig_blob)
+        else {
+            return Err("signature blob does not fit its buffer");
+        };
+        let mut reply = [0u8; 512];
+        let Some(reply_len) =
+            ssh_wire::kexdh_reply_payload(host_key_blob, &f, &sig_blob[..sig_len], &mut reply)
+        else {
+            return Err("KEXDH_REPLY does not fit its buffer");
+        };
+        send_plain(tcp, &reply[..reply_len])?;
+        seq_tx += 1;
+
+        let k = shared.as_bytes();
+        let key_len = match negotiated.enc_c2s {
+            Some("aes128-ctr") => 16usize,
+            _ => return Err("negotiated cipher has no key length"),
+        };
+        let mut d = crypto::Derived {
+            iv_c2s: [0; 16],
+            iv_s2c: [0; 16],
+            key_c2s: [0; 32],
+            key_s2c: [0; 32],
+            mac_c2s: [0; 32],
+            mac_s2c: [0; 32],
+            key_len_c2s: key_len,
+            key_len_s2c: key_len,
+        };
+        for (letter, out) in [
+            (b'A', &mut d.iv_c2s[..]),
+            (b'B', &mut d.iv_s2c[..]),
+            (b'C', &mut d.key_c2s[..key_len]),
+            (b'D', &mut d.key_s2c[..key_len]),
+            (b'E', &mut d.mac_c2s[..]),
+            (b'F', &mut d.mac_s2c[..]),
+        ] {
+            crypto::kdf_checked(letter, k, &h, out).map_err(|_| "key derivation failed")?;
+        }
+        (d, h)
+    };
+    consume_plain(&mut rx, &mut got, used);
+    seq_rx += 1;
+
+    send_plain(tcp, &[ssh_wire::SSH_MSG_NEWKEYS])?;
+    seq_tx += 1;
+    let (s, e, used) = recv_plain(tcp, &mut rx, &mut got, session_deadline)?;
+    {
+        let Some(payload) = rx.get(s..e) else {
+            return Err("NEWKEYS payload range out of bounds");
+        };
+        if payload != [ssh_wire::SSH_MSG_NEWKEYS] {
+            return Err("expected a bare SSH_MSG_NEWKEYS from the client");
+        }
+    }
+    consume_plain(&mut rx, &mut got, used);
+    seq_rx += 1;
+
+    let mut tx_dir = crypto::direction(
+        &derived.key_s2c[..derived.key_len_s2c],
+        &derived.iv_s2c,
+        derived.mac_s2c,
+    )
+    .ok_or("AES-CTR rejected the s2c key/IV")?;
+    let mut rx_dir = crypto::direction(
+        &derived.key_c2s[..derived.key_len_c2s],
+        &derived.iv_c2s,
+        derived.mac_c2s,
+    )
+    .ok_or("AES-CTR rejected the c2s key/IV")?;
+    let mut enc_rx = ssh_wire::EncryptedRx::new(&mut rx[..], got);
+
+    let mut wire = Conn {
+        tcp,
+        tx_dir: &mut tx_dir,
+        rx_dir: &mut rx_dir,
+        enc_rx: &mut enc_rx,
+        seq_tx: &mut seq_tx,
+        seq_rx: &mut seq_rx,
+        session_deadline,
+    };
+    let mut service_accepted = false;
+    let mut failures = 0u32;
+    let mut probes = 0u32;
+    let mut noise = 0u32;
+    let user_is_interop;
+    let mut payload = [0u8; PAYLOAD_CAP];
+    loop {
+        let plen = wire.recv_into(&mut payload)?;
+        let p = &payload[..plen];
+        let Some(&msg) = p.first() else {
+            return Err("empty encrypted payload");
+        };
+        match msg {
+            ssh_wire::SSH_MSG_IGNORE
+            | ssh_wire::SSH_MSG_DEBUG
+            | ssh_wire::SSH_MSG_UNIMPLEMENTED => {
+                noise += 1;
+                if noise > NOISE_MAX {
+                    return Err("too many IGNORE/DEBUG messages");
+                }
+            }
+            ssh_wire::SSH_MSG_KEXINIT => return Err("rekey not supported"),
+            ssh_wire::SSH_MSG_SERVICE_REQUEST => {
+                if service_accepted {
+                    return Err("duplicate SERVICE_REQUEST");
+                }
+                let name =
+                    ssh_wire::parse_service_request(p).map_err(|_| "malformed SERVICE_REQUEST")?;
+                if name != b"ssh-userauth" {
+                    return Err("SERVICE_REQUEST named an unknown service");
+                }
+                let mut buf = [0u8; 64];
+                let Some(n) = ssh_wire::service_accept_payload(name, &mut buf) else {
+                    return Err("SERVICE_ACCEPT does not fit");
+                };
+                wire.send(&buf[..n])?;
+                service_accepted = true;
+            }
+            ssh_wire::SSH_MSG_USERAUTH_REQUEST => {
+                if !service_accepted {
+                    return Err("USERAUTH_REQUEST before SERVICE_REQUEST");
+                }
+                match auth_request(&mut wire, p, &session_id, client_key)? {
+                    AuthOutcome::Rejected => {
+                        failures += 1;
+                        if failures >= AUTH_ATTEMPTS_MAX {
+                            return Err("too many authentication failures");
+                        }
+                    }
+                    AuthOutcome::ProbeAccepted => {
+                        probes += 1;
+                        if probes > PROBES_MAX {
+                            return Err("too many publickey probes");
+                        }
+                    }
+                    AuthOutcome::Accepted => {
+                        user_is_interop = ssh_wire::parse_userauth_request(p)
+                            .is_ok_and(|r| r.user == INTEROP_USER);
+                        break;
+                    }
+                }
+            }
+            _ => return Err("unexpected message before authentication"),
+        }
+    }
+
+    channel_phase(&mut wire)?;
+    Ok(user_is_interop)
+}
+
+/// Serve one accepted connection. Returns the interop verdict.
+fn serve(fd: i64, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<bool, &'static str> {
+    let tcp = Tcp { fd };
+    session(&tcp, host_seed, client_key)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> ! {
+    // SAFETY: single-threaded CPL3 entry; the static is read once at start.
+    // The read is **volatile** on purpose: the kernel writes this region
+    // before it enters ring 3, so the compiler must not assume the
+    // in-crate all-zero initializer is still what is there (a plain read
+    // let rustc fold the check to `true` and elide the whole service).
+    let stage: [u8; 64] = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(KEY_STAGE)) };
+    if stage.iter().all(|&b| b == 0) {
+        // No staged host/client keys: refuse loudly instead of serving with
+        // a predictable zero host key. Increment 2 stages them at spawn.
+        say(b"SSHD_RING3_NO_KEYS\n");
+        sys::exit(3);
+    }
+    let mut host_seed = [0u8; 32];
+    let mut client_key = [0u8; 32];
+    host_seed.copy_from_slice(&stage[..32]);
+    client_key.copy_from_slice(&stage[32..64]);
+
+    let handle = sys::sock_open();
+    if handle < 0 {
+        say(b"SSHD_RING3_OPEN_FAIL\n");
+        sys::exit(4);
+    }
+    let ipv4 = [0u8; 4];
+    if sys::sock_bind(handle, &ipv4, LISTEN_PORT) != 0 {
+        say(b"SSHD_RING3_BIND_FAIL\n");
+        sys::exit(5);
+    }
+    if sys::sock_listen(handle, 1) != 0 {
+        say(b"SSHD_RING3_LISTEN_FAIL\n");
+        sys::exit(6);
+    }
+    say(b"SSHD_RING3_LISTEN_OK\n");
+
+    loop {
+        let conn = sys::sock_accept(handle);
+        if conn < 0 {
+            sys::yield_now();
+            continue;
+        }
+        match serve(conn, &host_seed, &client_key) {
+            Ok(interop) => {
+                if interop {
+                    say(b"SSHD_RING3_INTEROP_OK\n");
+                } else {
+                    say(b"SSHD_RING3_SESSION_OK\n");
+                }
+            }
+            Err(reason) => {
+                say_str("sshd: session dropped: ");
+                say_str(reason);
+                say(b"\n");
+            }
+        }
+        sys::sock_close2(conn);
+        // Re-arm: the accept path hands back the same listener handle.
+        if sys::sock_listen(handle, 1) != 0 {
+            say(b"SSHD_RING3_RELISTEN_FAIL\n");
+            sys::exit(7);
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    say(b"FATAL: sshd ring-3 panic\n");
+    if let Some(loc) = info.location() {
+        say_str(loc.file());
+        say(b"\n");
+    }
+    sys::exit(1)
+}
