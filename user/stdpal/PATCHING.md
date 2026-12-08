@@ -115,22 +115,18 @@ The upstream source consulted is:
 https://github.com/rust-lang/cargo/blob/f93c676e3e7ab1aee08dc95d869700f6b99a1a20/src/compiler/standard_lib.rs
 ```
 
-## `target_has_threads` probe (S0 / R6)
+## `target_has_threads` probe (S0 / R6) — **retired, issue #5**
 
-Run:
+**`probe-max-threads.sh` is deleted** (2026-12-08, issue #5). Its
+pre-registered §11.1 STOP premise — "the tracked target carries no
+`singlethread` field to strip" — became false the moment `6541f60` removed
+that field, so the probe could only ever exit 1 with that error: its
+question was already answered and recorded below, and the operator's
+default call was to retire it rather than repoint it. The script remains in
+`git history` if a different invariant is ever wanted; nothing else in this
+workspace referenced it. The measurement it produced is kept as the record.
 
-```sh
-./probe-max-threads.sh
-```
-
-The script creates same-basename target JSON variants below
-`target/stdpal/max-threads-probe/` and invokes:
-
-```sh
-rustc +nightly-2026-11-20 -Zunstable-options --print cfg --target <variant.json>
-```
-
-Observed result:
+Observed result (when the probe still ran):
 
 ```text
 baseline: target_has_threads=present
@@ -151,8 +147,9 @@ the field *"affects both optimizations (e.g., atomics can be lowered to
 regular operations) and is also exposed as cfg(target_has_threads)"*. On
 **this** toolchain and target the optimisation half does **not** materialise:
 the `target_has_atomic*` cfg sets are identical with and without the field
-(checked by `probe-max-threads.sh`, which now compares the entire cfg set
-minus `target_has_threads` and fails closed on any other difference), and a
+(checked by the now-retired `probe-max-threads.sh`, which compared the
+entire cfg set
+minus `target_has_threads` and failed closed on any other difference), and a
 `#![no_std]` probe using `fetch_add`, `compare_exchange` and `fence` at
 SeqCst compiles to identical normalised disassembly with and without it — the
 `lock` prefixes survive in both. The field's only observable effect here is
@@ -163,15 +160,14 @@ temporary staging gated on S2.
 The tracked target JSON set `"singlethread": true` only for the S1
 single-threaded stage. **S2 removed it** (patch `0007`'s commit): the build
 now reports `target_has_threads`, the `std` build stays at 0 diagnostics,
-and the cfg print shows `target_has_threads` present. One consequence is
-recorded rather than papered over: `probe-max-threads.sh` derives its
-baseline by *stripping* the field from the tracked JSON and fails closed
-with `error: the tracked target carries no singlethread field to strip`
-(exit 1) now that the field is gone. Packet `41` §11.1 pre-registered
-exactly this ("if the removal breaks its baseline guard, that is a STOP,
-not an edit"), so the probe is **left unchanged** — its question is
-answered and quoted above, and retiring or re-purposing it is an operator
-decision.
+and the cfg print shows `target_has_threads` present. That removal is what
+retired the probe (issue #5): it derived its baseline by *stripping* the
+field from the tracked JSON and failed closed with
+`error: the tracked target carries no singlethread field to strip`
+(exit 1) — packet `41` §11.1 pre-registered exactly that ("if the removal
+breaks its baseline guard, that is a STOP, not an edit"), and the operator's
+answer to the STOP was to delete the script instead of repointing it. Its
+question and its observed result are quoted above; nothing else called it.
 
 The allocator's compile-only state now exists only as the `0001` patch's S0
 baseline: applying `0005` replaces it with one mapping per nonzero allocation,
