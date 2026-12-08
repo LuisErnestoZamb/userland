@@ -1,0 +1,160 @@
+diff --git a/library/std/src/sys/sync/futex/reemplazo.rs b/library/std/src/sys/sync/futex/reemplazo.rs
+new file mode 100644
+index 0000000..bae2ce2
+--- /dev/null
++++ b/library/std/src/sys/sync/futex/reemplazo.rs
+@@ -0,0 +1,154 @@
++//! `futex_wait` / `futex_wake` for Reemplazo (D6 + UAL-8): syscalls 56/57.
++//!
++//! The contract is the kernel's (`docs/syscall-abi.md` rows 56 and 57):
++//! `futex_wait` reads the four-byte word through the kernel's validation; a
++//! value different from `expected` returns `0` immediately (the fast path
++//! that makes wake ordering race-free), otherwise the calling thread parks
++//! until `futex_wake` on the same address (returns `0`), the deadline
++//! expires (returns `-11` `EAGAIN`), or the wait is refused — the
++//! no-progress rule: an indefinite wait with no runnable sibling is
++//! `EINVAL`, never a permanent park. `timeout_ns == 0` means no deadline,
++//! and a finite deadline is an **absolute** reading in the
++//! `clock_monotonic` (42) epoch.
++//!
++//! A finite timeout is **chunked** exactly like D5a's `sleep` (packet `35`
++//! §6.4): a duration beyond `MAX_SLEEP_NS` (60 s) becomes a sequence of
++//! ≤ 60 s absolute-deadline pieces, each with a **fresh** monotonic base
++//! reading, so no piece can be refused and no drift accumulates from
++//! oversleep. The loop consumes `remaining` on every expiry, so its
++//! termination never depends on the clock advancing: a mutation that made
++//! the wait return `EAGAIN` immediately still ends the loop on the
++//! remainder, never hangs the harness.
++//!
++//! Every return other than `0`/`EAGAIN` is a contract violation — the
++//! address is this process's own live `Atomic`, `count` is never 0 — and
++//! aborts loudly through `crate::process::abort()` instead of masquerading
++//! as a wake, a timeout, or a successful wake-all.
++
++use core::sync::atomic::Atomic;
++use core::time::Duration;
++
++use super::super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall3};
++
++const NR_CLOCK_MONOTONIC: u64 = 42;
++const NR_FUTEX_WAIT: u64 = 56;
++const NR_FUTEX_WAKE: u64 = 57;
++
++/// The kernel's park bound (`kernel/src/userland/syscall.rs` `MAX_SLEEP_NS`).
++/// A deadline further ahead than this is refused there; this backend chunks
++/// first, so no piece is ever near the bound.
++const MAX_SLEEP_NS: u64 = 60_000_000_000;
++
++/// The kernel's timed-out marker (`docs/syscall-abi.md` row 56).
++const EAGAIN: i64 = -11;
++
++/// An atomic for use as a futex that is at least 32-bits but may be larger.
++pub type Futex = Atomic<Primitive>;
++/// Must be the underlying type of `Futex`.
++pub type Primitive = u32;
++
++/// An atomic for use as a futex that is at least 8-bits but may be larger.
++pub type SmallFutex = Atomic<SmallPrimitive>;
++/// Must be the underlying type of `SmallFutex`.
++pub type SmallPrimitive = u32;
++
++/// The current monotonic reading in nanoseconds, or a loud abort.
++fn monotonic_ns() -> u64 {
++    // SAFETY: `clock_monotonic` takes no pointer argument; 0/0 are the
++    // documented dummy arguments, and the return is the raw i64 reading.
++    let result = unsafe { reemplazo_syscall(NR_CLOCK_MONOTONIC, 0, 0) };
++    if result < 0 {
++        // A clock that cannot be read has no upstream error channel here;
++        // a zero deadline would turn every wait into an instant timeout.
++        crate::process::abort();
++    }
++    result as u64
++}
++
++/// Map one raw `futex_wait` return: `0` → woken or value-changed (`true`),
++/// `EAGAIN` → the deadline expired (`false`), anything else → a broken
++/// kernel, aborted loudly.
++fn map_wait(result: i64) -> bool {
++    match result {
++        0 => true,
++        EAGAIN => false,
++        _ => crate::process::abort(),
++    }
++}
++
++/// Waits on `futex` until it is woken, the value differs from `expected`,
++/// or `timeout` expires. See the module docs for the chunked-deadline and
++/// fail-closed contracts.
++pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
++    // The live atomic's own address: the kernel re-validates it as a
++    // four-byte readable user word on every call.
++    let addr = futex.as_ptr() as u64;
++    let Some(total) = timeout else {
++        // `timeout_ns == 0`: no deadline (the kernel's NULL timespec).
++        // SAFETY: three register arguments; `addr`/`expected` are the
++        // caller's own word and observed value, 0 is the no-deadline marker.
++        let result = unsafe { reemplazo_syscall3(NR_FUTEX_WAIT, addr, u64::from(expected), 0) };
++        return map_wait(result);
++    };
++    let mut remaining = total;
++    loop {
++        let piece = remaining.min(Duration::from_nanos(MAX_SLEEP_NS));
++        let base = monotonic_ns();
++        // Checked arithmetic: on overflow there is no representable
++        // deadline, and an errno channel does not exist upstream — abort.
++        let Some(deadline) = base.checked_add(piece.as_nanos() as u64) else {
++            crate::process::abort();
++        };
++        if deadline > i64::MAX as u64 {
++            crate::process::abort();
++        }
++        // SAFETY: the deadline is at most MAX_SLEEP_NS ahead of the reading
++        // taken immediately above; `addr`/`expected` are as above.
++        let result = unsafe {
++            reemplazo_syscall3(NR_FUTEX_WAIT, addr, u64::from(expected), deadline)
++        };
++        match result {
++            // Woken by `futex_wake`, or the value changed (the fast path).
++            0 => return true,
++            EAGAIN => {
++                // This piece's absolute deadline expired: consume it. The
++                // final piece expiring means the caller's whole timeout did.
++                remaining -= piece;
++                if remaining.is_zero() {
++                    return false;
++                }
++            }
++            // EINVAL is the no-progress rule (an indefinite wait with no
++            // runnable sibling) and EFAULT is a refused address: both mean
++            // the kernel did not honor a contract this backend relies on.
++            _ => crate::process::abort(),
++        }
++    }
++}
++
++/// Wakes at most one waiter. `true` when a thread was woken.
++#[inline]
++pub fn futex_wake(futex: &Atomic<u32>) -> bool {
++    // SAFETY: the live atomic's own address; count 1 never trips the
++    // kernel's `count == 0` refusal.
++    let result = unsafe { reemplazo_syscall(NR_FUTEX_WAKE, futex.as_ptr() as u64, 1) };
++    if result < 0 {
++        // A live address and a nonzero count cannot be refused; a negative
++        // return is a broken kernel, not "nobody was waiting".
++        crate::process::abort();
++    }
++    result > 0
++}
++
++/// Wakes every waiter on `futex`. The returned count is intentionally
++/// ignored — wake-all cannot fail short (`u32::MAX` is clamped by the
++/// kernel to "all waiters on this address").
++#[inline]
++pub fn futex_wake_all(futex: &Atomic<u32>) {
++    // SAFETY: as `futex_wake`; `u32::MAX` is the kernel's wake-all count.
++    let result =
++        unsafe { reemplazo_syscall(NR_FUTEX_WAKE, futex.as_ptr() as u64, u64::from(u32::MAX)) };
++    if result < 0 {
++        crate::process::abort();
++    }
++}
