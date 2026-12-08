@@ -13,6 +13,7 @@ use userlib as sys;
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod chat;
+mod dialog;
 mod editor;
 #[cfg(not(feature = "fixture"))]
 mod gpui_window;

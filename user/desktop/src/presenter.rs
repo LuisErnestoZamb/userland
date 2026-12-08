@@ -111,7 +111,10 @@ fn probe_reaches(surface: i64, x: i32, y: i32) -> bool {
     if window <= 0 {
         return false;
     }
-    expect(sys::gfx_window_destroy(window) == 0, b"probe window destroy");
+    expect(
+        sys::gfx_window_destroy(window) == 0,
+        b"probe window destroy",
+    );
     true
 }
 
@@ -135,7 +138,10 @@ fn framebuffer_geometry() -> (usize, usize) {
     } else {
         600
     };
-    expect(sys::gfx_surface_unmap(surface) == 0, b"geometry probe unmap");
+    expect(
+        sys::gfx_surface_unmap(surface) == 0,
+        b"geometry probe unmap",
+    );
     (width, height)
 }
 
@@ -266,7 +272,11 @@ fn tab_at_column(col: usize) -> Option<usize> {
 
 fn chrome_background(col: usize, attr: u8, state: ChromeState) -> Option<u32> {
     if (54..=63).contains(&col) {
-        let base = if state.launcher_open { CHIP_ACTIVE } else { PANEL };
+        let base = if state.launcher_open {
+            CHIP_ACTIVE
+        } else {
+            PANEL
+        };
         return if state.pressed_launcher {
             Some(mix(base, 0, 18))
         } else if state.hovered_launcher || state.launcher_open {
@@ -342,7 +352,10 @@ fn present_rows(state: ChromeState, chrome_only: bool) {
         let this = presenter();
         (this.mapping, this.width, this.height, this.window)
     };
-    expect(mapping > 0 && width > 0 && height > BAR_HEIGHT, b"not initialized");
+    expect(
+        mapping > 0 && width > 0 && height > BAR_HEIGHT,
+        b"not initialized",
+    );
     let font = match fontkit::embedded_font() {
         Ok(font) => font,
         Err(_) => fatal(b"embedded font"),

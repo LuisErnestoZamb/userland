@@ -1,17 +1,68 @@
-//! Fixed-capacity gap-buffer editor for `/NOTES.TXT`.
+//! Fixed-capacity gap-buffer editor with bounded Open/Save-As dialogs.
 //!
-//! Saving is explicit on Esc and automatic when the tab manager leaves this
+//! `/NOTES.TXT` remains the default document. Ctrl+O opens a `/DOC` listing
+//! (syscall 15) or any typed absolute path; Ctrl+S saves and Ctrl+A opens Save
+//! As. Saving is explicit on Esc and automatic when the tab manager leaves this
 //! tab. Files larger than the document cap open read-only: a later save can
 //! therefore never silently truncate bytes that were not loaded.
 
 use userlib as sys;
 
-use crate::util::{ATTR_INVERSE, ATTR_TEXT, ATTR_TITLE, Screen};
+use crate::dialog::{PATH_CAP, PathInput};
+use crate::util::{ATTR_INVERSE, ATTR_TEXT, ATTR_TITLE, Screen, append};
 
 const DOC_CAP: usize = 8192;
 const MAX_LINES: usize = 160;
 const GUTTER: u16 = 5;
-const PATH: &[u8] = b"/NOTES.TXT";
+const DEFAULT_PATH: &[u8] = b"/NOTES.TXT";
+/// `DEFAULT_PATH` padded into the fixed `PATH_CAP` buffer so `Editor::new`
+/// stays `const` (no-alloc rule: the buffer is static, never boxed).
+const DEFAULT_PATH_BUF: [u8; PATH_CAP] = {
+    let mut buf = [0u8; PATH_CAP];
+    let mut i = 0;
+    while i < DEFAULT_PATH.len() {
+        buf[i] = DEFAULT_PATH[i];
+        i += 1;
+    }
+    buf
+};
+const DOC_DIR: &[u8] = b"/DOC";
+const LIST_CAP: usize = 8;
+#[allow(dead_code)] // Keyed in with the editor dialogs (I4).
+const CTRL_A: i64 = 0x01; // Save As.
+#[allow(dead_code)]
+const CTRL_O: i64 = 0x0f; // Open.
+#[allow(dead_code)]
+const CTRL_S: i64 = 0x13; // Save.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Open/SaveAs wire in with the editor dialogs (I4).
+enum Mode {
+    Edit,
+    Open,
+    SaveAs,
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // Filled by the Open dialog's readdir listing (I4).
+struct DirEntry {
+    name: [u8; sys::DIRENT_NAME],
+    len: usize,
+}
+
+#[allow(dead_code)] // DirEntry helpers fill with the Open dialog (I4).
+impl DirEntry {
+    const fn empty() -> Self {
+        Self {
+            name: [b' '; sys::DIRENT_NAME],
+            len: 0,
+        }
+    }
+
+    fn name(&self) -> &[u8] {
+        &self.name[..self.len]
+    }
+}
 
 struct Gap {
     data: [u8; DOC_CAP],
@@ -99,6 +150,9 @@ impl Gap {
     }
 }
 
+// The dialog-mode fields are transient dead code until the Open/Save-As
+// handlers land in the next increment (I4).
+#[allow(dead_code)]
 pub struct Editor {
     gap: Gap,
     cursor: usize,
@@ -109,6 +163,14 @@ pub struct Editor {
     read_only: bool,
     dirty: bool,
     note: &'static [u8],
+    path: [u8; PATH_CAP],
+    path_len: usize,
+    mode: Mode,
+    input: PathInput,
+    entries: [DirEntry; LIST_CAP],
+    entry_count: usize,
+    selected: usize,
+    dialog_note: &'static [u8],
 }
 
 impl Editor {
@@ -123,7 +185,29 @@ impl Editor {
             read_only: false,
             dirty: false,
             note: b"cargando /NOTES.TXT",
+            path: DEFAULT_PATH_BUF,
+            path_len: DEFAULT_PATH.len(),
+            mode: Mode::Edit,
+            input: PathInput::new(),
+            entries: [DirEntry::empty(); LIST_CAP],
+            entry_count: 0,
+            selected: 0,
+            dialog_note: b"Enter abre | Ctrl+U limpia | Esc cancela",
         }
+    }
+
+    fn path(&self) -> &[u8] {
+        &self.path[..self.path_len]
+    }
+
+    #[allow(dead_code)] // Called by the Save-As dialog (I4).
+    fn set_path(&mut self, path: &[u8]) -> bool {
+        if !valid_path(path) || path.len() > PATH_CAP {
+            return false;
+        }
+        self.path[..path.len()].copy_from_slice(path);
+        self.path_len = path.len();
+        true
     }
 
     fn load(&mut self) {
@@ -131,9 +215,10 @@ impl Editor {
             return;
         }
         self.loaded = true;
-        let mut fd = sys::fs_open(PATH, sys::O_RDWR);
+        let path = self.path();
+        let mut fd = sys::fs_open(path, sys::O_RDWR);
         if fd <= 0 {
-            fd = sys::fs_open(PATH, sys::O_RDWR | sys::O_CREAT);
+            fd = sys::fs_open(path, sys::O_RDWR | sys::O_CREAT);
         }
         if fd <= 0 {
             self.note = b"no se pudo abrir /NOTES.TXT";
@@ -182,7 +267,7 @@ impl Editor {
     }
 
     fn readback_matches(&self, expected: &[u8]) -> bool {
-        let fd = sys::fs_open(PATH, sys::O_RDONLY);
+        let fd = sys::fs_open(self.path(), sys::O_RDONLY);
         if fd <= 0 {
             return false;
         }
@@ -225,7 +310,7 @@ impl Editor {
             self.note = b"error interno al guardar";
             return;
         };
-        let fd = sys::fs_open(PATH, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC);
+        let fd = sys::fs_open(self.path(), sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC);
         if fd <= 0 {
             self.note = b"error abriendo archivo para guardar";
             return;
@@ -487,6 +572,46 @@ fn cursor_row(doc: &[u8], count: usize, cursor: usize) -> usize {
     }
     let _ = doc;
     row.min(count - 1)
+}
+
+/// Ring-3 mirror of `vfs::validate_path` (kernel `userland/vfs.rs`): one
+/// leading `/`, graphic ASCII components, no `.`/`..`, no `//` or trailing
+/// `/`, no backslash/NUL, bounded length (the kernel caps at 256, exactly
+/// `PATH_CAP`). Applied before the syscall so a dialog refuses malformed
+/// input in the status line; the kernel check stays authoritative — a path
+/// this accepts can still be rejected there (depth/name caps), and the
+/// editor surfaces that errno instead of retrying.
+fn valid_path(path: &[u8]) -> bool {
+    if path.is_empty() || path.len() > PATH_CAP || path[0] != b'/' {
+        return false;
+    }
+    let mut comp = 0usize;
+    let mut first = 0u8;
+    let mut i = 1usize;
+    while i <= path.len() {
+        let at_end = i == path.len();
+        if at_end || path[i] == b'/' {
+            if comp == 0 {
+                return false; // "//" or a trailing '/'
+            }
+            if comp == 1 && first == b'.' || comp == 2 && first == b'.' && path[i - 1] == b'.' {
+                return false;
+            }
+            comp = 0;
+            first = 0;
+        } else {
+            let b = path[i];
+            if b == 0 || b == b'\\' || !(0x21..=0x7e).contains(&b) {
+                return false;
+            }
+            if comp == 0 {
+                first = b;
+            }
+            comp += 1;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Render the editor content into a GPUI canvas (G4: editor tab uses the
