@@ -1,6 +1,8 @@
 //! M2: a bounded, tabbed ring-3 desktop over the existing user syscall ABI.
 //! No allocator and no direct hardware access; each app owns fixed seeded
-//! static storage and renders through the staged 80x25 VGA service.
+//! static storage and renders through the staged 80x25 VGA service. Production
+//! also presents that unchanged cell stream across the whole panel with AA
+//! glyphs; the `fixture` build instead exposes only the yellow pixel fixture.
 
 #![no_std]
 #![no_main]
@@ -13,8 +15,11 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 mod chat;
 mod editor;
 mod http;
+#[cfg(not(feature = "fixture"))]
+mod presenter;
 mod terminal;
 mod util;
+#[cfg(feature = "fixture")]
 mod window;
 
 use util::{ATTR_INVERSE, ATTR_TITLE, Screen};
@@ -90,6 +95,8 @@ fn render(screen: &Screen, active: Tab) {
         Tab::Terminal => terminal::render(screen),
     }
     screen.flush();
+    #[cfg(not(feature = "fixture"))]
+    presenter::present();
 }
 
 fn switch(active: &mut Tab, next: Tab) {
@@ -133,8 +140,12 @@ pub extern "C" fn main() -> ! {
     chat::init();
     editor::init();
     terminal::init();
-    // B4's final startup phase: the surface and window deliberately stay live
-    // so desktoptest can prove their exact pixels after the interactive checks.
+    // Production owns the complete client area from its first frame. The
+    // compile-time fixture build keeps B4's exact yellow window for its own
+    // short desktoptest run; the two modes can never leak into one another.
+    #[cfg(not(feature = "fixture"))]
+    presenter::init();
+    #[cfg(feature = "fixture")]
     window::present();
 
     let started = sys::time().max(0);
