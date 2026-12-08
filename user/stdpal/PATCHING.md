@@ -12,6 +12,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0004-std-random-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/random` and its `sys/random/reemplazo.rs` backend — a fail-closed `fill_bytes` and an allocation-free `hashmap_random_keys` (**D3b**) |
 | `patches/0005-std-alloc-reemplazo-s1.patch` | the mapping-backed `sys/alloc/reemplazo` implementation over live `mmap`/`munmap`, with the cfg-gated host syscall seam (**D4**) |
 | `patches/0006-std-time-thread-reemplazo-s1.patch` | the **one shared syscall seam** `sys/reemplazo.rs` (D-23), the `target_os = "reemplazo"` arms of `sys/time` and `sys/thread`, their `Instant`/`SystemTime`/`sleep` backends over clock syscalls 42–44, and D4's alloc backend re-pointed at the shared seam (**D5a**) |
+| `patches/0007-std-threads-reemplazo-s2.patch` | the S2 thread/futex/sync backends (**D6 + UAL-8**): the full `sys/thread/reemplazo` (`Thread`/`Thread::new`/`join`/entry trampoline/`available_parallelism`/`yield_now` over syscalls 52–54, `sleep` kept), the new `sys/sync/futex/reemplazo.rs` over 56/57, the `target_os = "reemplazo"` arms selecting the shared futex `Mutex`/`Condvar`/`RwLock`/`Once`/`Parker`, and — because `thread_create` needs a fourth register (`tls` in `r10`) — the seam's `reemplazo_syscall4` (still one `int 0x80`, one harness extern). The `singlethread` removal itself is a tracked-file edit in the same commit, not a patch |
 | `patches/0008-std-stdio-tls-reemplazo-s1.patch` | the seam's **three-register** form `reemplazo_syscall3` (still one `int 0x80`, one harness extern — `write`/`read` carry the length in `rdx`), the `target_os = "reemplazo"` arm and `sys/stdio/reemplazo.rs` backend (S1's console `stdin`/`stdout`/`stderr` over syscalls 0/4), `run_dtors` — the TLS-destructor walk `0003` deferred to UAL-8 — with its `pub(crate)` re-export, and `sys/exit`'s reemplazo arm (the walk's process-exit caller, kernel exit 1) |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
@@ -21,18 +22,23 @@ other upstream file, so the sorted order is required. `0006` re-points the
 re-pointed what `0001` introduced), **creates** `sys/reemplazo.rs`,
 `sys/time/reemplazo.rs` and `sys/thread/reemplazo.rs`, and **edits** the three
 dispatch files `sys/mod.rs`, `sys/time/mod.rs` and `sys/thread/mod.rs` — the
-seven-file boundary of packet `35`'s §6.2. `0008` re-points the seam `0006`
-created (the three-register form joins the same trampoline — D-23's "one
-`int 0x80`" rule holds), re-points `0003`'s key backend and dispatch arm,
-**creates** `sys/stdio/reemplazo.rs`, and **edits** `sys/stdio/mod.rs` and
-`sys/exit.rs` — its upstream file set is exactly those six files, and no
-packet had reserved the number (flagged as a plan-S1 slice, not a packet
-slice). **Packet `41`'s `0007` must reuse `reemplazo_syscall3` for
-`futex_wait`'s third argument instead of adding a second trampoline**; if
-`0007` edits the seam or `sys/thread_local` first, `0008` fails to apply
-loudly at prepare time and is regenerated against it. The series grows one
-patch per `std`-port slice; the preparer itself never changed to accommodate
-it.
+seven-file boundary of packet `35`'s §6.2. **`0007`** (packet `41` §8.2) edits
+ten upstream files: the seam `sys/reemplazo.rs`, `sys/thread/{mod,reemplazo}.rs`,
+the five `sys/sync/*/mod.rs` dispatch files, and the new
+`sys/sync/futex/reemplazo.rs`. Because `thread_create` (52) carries `tls` in a
+**fourth** register (`r10`, the kernel's `args[3]`), `0007` owns the seam's
+complete register surface — `reemplazo_syscall` → `reemplazo_syscall3` (the
+third argument `futex_wait` needs, per packet `41` §8.2's "reuse, don't add a
+second trampoline" rule) → `reemplazo_syscall4`, all funneling into the **one**
+`int 0x80` and the **one** harness extern, now with five parameters (`a4` is
+`r10`). `0008` was therefore **regenerated against the post-`0007` state** —
+exactly the procedure this file forecast ("if `0007` edits the seam … `0008`
+fails to apply loudly at prepare time and is regenerated against it") — and its
+seam hunks moved into `0007`; `0008`'s upstream file set is now the **five**
+files `sys/exit.rs`, `sys/stdio/mod.rs`, `sys/stdio/reemplazo.rs` (new),
+`sys/thread_local/mod.rs` and `sys/thread_local/key/reemplazo.rs`. The series
+grows one patch per `std`-port slice; the preparer itself never changed to
+accommodate it.
 
 **`0004` also edits an upstream exclusion list.** Upstream's free
 `hashmap_random_keys` is gated by `#[cfg(not(any(...)))]`; `0004` adds
@@ -154,10 +160,18 @@ the `target_has_threads` cfg. That is a measurement of *this* toolchain, not
 a promise about another one, and it is one more reason the field stays
 temporary staging gated on S2.
 
-The tracked target JSON now sets only this additional field for the S1
-single-threaded stage. This is temporary staging, not thread support and not a
-claim that synchronization or TLS is implemented. S2 must remove it when real
-threads, futexes, TLS, and synchronization land.
+The tracked target JSON set `"singlethread": true` only for the S1
+single-threaded stage. **S2 removed it** (patch `0007`'s commit): the build
+now reports `target_has_threads`, the `std` build stays at 0 diagnostics,
+and the cfg print shows `target_has_threads` present. One consequence is
+recorded rather than papered over: `probe-max-threads.sh` derives its
+baseline by *stripping* the field from the tracked JSON and fails closed
+with `error: the tracked target carries no singlethread field to strip`
+(exit 1) now that the field is gone. Packet `41` §11.1 pre-registered
+exactly this ("if the removal breaks its baseline guard, that is a STOP,
+not an edit"), so the probe is **left unchanged** — its question is
+answered and quoted above, and retiring or re-purposing it is an operator
+decision.
 
 The allocator's compile-only state now exists only as the `0001` patch's S0
 baseline: applying `0005` replaces it with one mapping per nonzero allocation,
@@ -182,6 +196,17 @@ witness):
 
 ```sh
 python3 clock-harness/run.py
+```
+
+The D6 thread harness (packet 41 §8.5) proves the thread/futex/TLS
+backends over a fake kernel that models syscalls 52–57 — real host threads
+behind `thread_create`, join-once semantics, the futex fast path,
+deadlines, and the no-progress rule — with its six mutations (the
+trampoline's destructor walk, `futex_wake`, `futex_wait`'s expected value,
+join-before-exit, `thread_create`'s tid, and the reap-once check):
+
+```sh
+python3 thread-harness/run.py
 ```
 
 The runner prepares the source, writes current cap constants under `target/`,

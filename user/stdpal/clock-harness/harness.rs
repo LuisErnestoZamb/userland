@@ -27,6 +27,38 @@ mod process {
     }
 }
 
+// The thread backend (patch 0007's extension) reaches four more root paths
+// from its `Thread`/trampoline half: the allocator, `io`, the boxed
+// `ThreadInit`, and the TLS walk's `rt::thread_cleanup`. Only `sleep` runs
+// here; the rest exists so the exact generated file compiles.
+pub use std::alloc;
+pub use std::io;
+
+// The TLS key backend calls `rtabort!` on an invariant violation; this is
+// the host equivalent.
+macro_rules! rtabort {
+    ($($arg:tt)*) => {{
+        eprintln!("fatal runtime error: {}, aborting", format_args!($($arg)*));
+        std::process::abort();
+    }};
+}
+
+mod rt {
+    pub fn thread_cleanup() {}
+}
+
+mod thread {
+    pub struct ThreadInit {
+        pub rust_start: Box<dyn FnOnce() + Send>,
+    }
+
+    impl ThreadInit {
+        pub(crate) fn init(self: Box<Self>) -> Box<dyn FnOnce() + Send> {
+            self.rust_start
+        }
+    }
+}
+
 // Packet 35 §6.3's mount invariant: from inside each mounted backend,
 // `super::super::reemplazo` must resolve to the ONE shared seam module.
 // File modules keep every `#[path]` base a physically existing directory.

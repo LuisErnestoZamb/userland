@@ -1,0 +1,814 @@
+//! Host proof for the exact generated thread and futex backends (D6 +
+//! UAL-8: syscalls 52–57) — packet 41 §8.5's `thread-harness`.
+//!
+//! The fake kernel below models the live thread contract
+//! (`kernel/src/userland/thread.rs` and `docs/syscall-abi.md` rows 52–57):
+//!
+//! - **`thread_create` (52)** validates `tls` (non-zero, 16-byte aligned)
+//!   and a 16-byte-aligned non-zero `stack_top`, enforces
+//!   `MAX_THREADS_PER_PROC` (`EAGAIN`), assigns a monotonic non-zero tid
+//!   (main is 0), and runs the entry on a **real host thread** with `arg`
+//!   in the first parameter — so `Thread::new`, the boxed `ThreadInit`,
+//!   and the entry trampoline are exercised end-to-end, including `a4`
+//!   (the fake records it, which is what proves the four-register seam's
+//!   `r10` forwarding).
+//! - **`thread_join` (53)** refuses self/unknown/already-reaped tids with
+//!   `-1`, refuses a null output pointer with `-2`, and **blocks until the
+//!   target is exited** before writing the 8-byte code and reaping exactly
+//!   once. The fake joins on its own state, never on the host handle: the
+//!   exited host thread parks forever (the kernel's `thread_exit` never
+//!   returns, so the backend's post-syscall abort must stay unreachable).
+//! - **`thread_exit` (54)** records the code, wakes joiners, and parks the
+//!   host thread forever.
+//! - **`tls_set` (55)** refuses 0 and misaligned bases with `-1` and
+//!   records the base on the calling thread.
+//! - **`futex_wait` (56)** returns 0 immediately on a value mismatch (the
+//!   fast path — the value is read under the same lock `futex_wake` takes,
+//!   so a wake cannot slip between the check and the park), parks on a
+//!   condvar until woken (`0`), returns `-11` at the absolute deadline
+//!   (one `clock_monotonic` epoch, `timeout_ns == 0` meaning none), enforces
+//!   the **no-progress rule** (an infinite wait while fewer than two fake
+//!   threads are runnable is `-1`; a finite wait is legal even alone), and
+//!   returns `-2` for a null address.
+//! - **`futex_wake` (57)** refuses `count == 0` (`-1`) and a null address
+//!   (`-2`), wakes at most `count` waiters by address identity, and never
+//!   touches the word.
+//!
+//! Mount invariants are packet 41 §8.3's: the seam lives at
+//! `sys::reemplazo`, the thread backend at depth 2 and the futex backend at
+//! depth 3 so `super::super[::super]::reemplazo` resolves to the one seam,
+//! the seam is never `include!`d, and `reemplazo_harness_syscall` is defined
+//! exactly once at the crate root. `process::abort` is a **catchable
+//! panic** here (not `std::process::abort`) so a fail-loud errno path can
+//! be asserted in-process with `catch_unwind`; a panic escaping the
+//! backend's `extern "C"` trampoline still aborts the suite, which is the
+//! bounded witness for a trampoline that should never reach it.
+
+#![feature(generic_atomic)]
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub use std::alloc;
+pub use std::io;
+
+// The key backend calls `rtabort!` on an invariant violation; this is the
+// host equivalent (std's own rtabort prints and aborts the same way).
+macro_rules! rtabort {
+    ($($arg:tt)*) => {{
+        eprintln!("fatal runtime error: {}, aborting", format_args!($($arg)*));
+        std::process::abort();
+    }};
+}
+
+/// The harness's `rt::thread_cleanup`: the real one drops the current
+/// thread handle; here it only counts, so the trampoline's call is
+/// observable per spawned thread.
+mod rt {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn thread_cleanup() {
+        COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn count() -> usize {
+        COUNT.load(Ordering::SeqCst)
+    }
+}
+
+/// The harness's `process::abort`: a catchable panic, so tests can assert
+/// the fail-loud paths (see the module docs).
+mod process {
+    pub fn abort() -> ! {
+        panic!("reemplazo backend abort");
+    }
+}
+
+/// Mirror of std's `thread::ThreadInit` (the pinned tree's
+/// `thread/lifecycle.rs`): the trampoline reconstructs the box and calls
+/// `init()`, which hands back the Rust entry point.
+mod thread {
+    pub struct ThreadInit {
+        pub rust_start: Box<dyn FnOnce() + Send>,
+    }
+
+    impl ThreadInit {
+        pub(crate) fn init(self: Box<Self>) -> Box<dyn FnOnce() + Send> {
+            self.rust_start
+        }
+    }
+}
+
+// File modules keep every `#[path]` base a physically existing directory.
+mod sys;
+use sys::reemplazo::{reemplazo_syscall3, reemplazo_syscall4};
+use sys::sync::futex::reemplazo as futex_pal;
+use sys::thread::reemplazo as thread_pal;
+use sys::thread_local::key::{Key, LazyKey, set};
+
+// Generated by run.py from the live kernel sources before every compilation:
+// the thread/futex/yield/clock numbers and the per-process thread cap.
+include!("../target/thread-harness/caps.rs");
+
+thread_local! {
+    static CURRENT_TID: Cell<u32> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Running,
+    Exited,
+}
+
+struct FakeThread {
+    state: State,
+    exit_code: i64,
+    reaped: bool,
+    tls: u64,
+    stack_top: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Call {
+    nr: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+}
+
+struct FakeKernel {
+    threads: BTreeMap<u32, FakeThread>,
+    next_tid: u32,
+    /// `(address, wake flag)` pairs parked in `futex_wait`.
+    waiters: Vec<(u64, Arc<AtomicBool>)>,
+    calls: Vec<Call>,
+    /// The monotonic timeline `clock_monotonic` (42) reports and the futex
+    /// deadlines are compared against — one epoch, exactly as row 56 says.
+    start: Instant,
+    /// When set, the next `thread_create` fails with this errno (the
+    /// failure-path test's switch).
+    fail_create: Option<i64>,
+}
+
+impl FakeKernel {
+    fn new() -> Self {
+        let mut threads = BTreeMap::new();
+        // Main (tid 0) is a live context from the start: the table cap
+        // counts it ("main plus three", row 52) and `tls_set` records on it.
+        threads.insert(
+            0u32,
+            FakeThread {
+                state: State::Running,
+                exit_code: 0,
+                reaped: false,
+                tls: 0,
+                stack_top: 0,
+            },
+        );
+        FakeKernel {
+            threads,
+            next_tid: 1,
+            waiters: Vec::new(),
+            calls: Vec::new(),
+            start: Instant::now(),
+            fail_create: None,
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64
+    }
+
+    fn live_count(&self) -> usize {
+        self.threads.values().filter(|t| !t.reaped).count()
+    }
+
+    /// The no-progress rule's witness: at least two fake contexts are
+    /// runnable (the caller plus one sibling that could wake it).
+    fn has_runnable_sibling(&self) -> bool {
+        self.threads.values().filter(|t| t.state == State::Running && !t.reaped).count() >= 2
+    }
+}
+
+static KERNEL: LazyLock<Mutex<FakeKernel>> = LazyLock::new(|| Mutex::new(FakeKernel::new()));
+static CV: Condvar = Condvar::new();
+
+fn kernel() -> MutexGuard<'static, FakeKernel> {
+    KERNEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A shared reference to the live atomic word at `addr` for the fake's
+/// reads. Both types are a single 4-byte cell at 4-byte alignment
+/// (`core`'s `Atomic<u32>` storage is `u32`; `AtomicU32` is
+/// `#[repr(transparent)]` over `UnsafeCell<u32>`), and the backend only
+/// ever passes `&Atomic<u32>` addresses.
+///
+/// # Safety
+///
+/// `addr` must be a live, 4-aligned `Atomic<u32>` belonging to the caller.
+unsafe fn word_at(addr: u64) -> &'static std::sync::atomic::AtomicU32 {
+    // SAFETY: delegated to the caller's contract above.
+    unsafe { &*(addr as *const std::sync::atomic::AtomicU32) }
+}
+
+/// Records a thread's exit exactly once and wakes every joiner/futex
+/// waiter. Takes and releases the kernel lock itself — callers must not
+/// hold it (std's mutex is not reentrant).
+fn record_exit(tid: u32, code: i64) {
+    {
+        let mut fake = kernel();
+        if let Some(t) = fake.threads.get_mut(&tid) {
+            if t.state == State::Running {
+                t.state = State::Exited;
+                t.exit_code = code;
+            }
+        }
+    }
+    CV.notify_all();
+}
+
+/// The sole host symbol referenced by the seam's cfg(reemplazo_harness)
+/// arms. Five parameters: `a4` is the fourth register the real trampoline
+/// carries in `r10`.
+#[unsafe(no_mangle)]
+pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    let mut fake = kernel();
+    fake.calls.push(Call { nr, a1, a2, a3, a4 });
+    match nr {
+        NR_YIELD => 0,
+        NR_CLOCK_MONOTONIC => fake.now_ns() as i64,
+        // The clock harness owns `sleep`; the thread harness only needs a
+        // live dispatch so an accidental sleep cannot panic the suite.
+        NR_CLOCK_SLEEP => 0,
+        NR_TLS_SET => {
+            // Row 55: non-zero, 16-byte aligned, else EINVAL. A rejected
+            // value records nothing (fail closed).
+            if a1 == 0 || a1 % 16 != 0 {
+                return -1;
+            }
+            let me = CURRENT_TID.with(|t| t.get());
+            if let Some(t) = fake.threads.get_mut(&me) {
+                t.tls = a1;
+            }
+            0
+        }
+        NR_THREAD_CREATE => {
+            // Row 52's validation, in the kernel's order: tls, then
+            // stack_top, then the entry, then the table.
+            if a4 == 0 || a4 % 16 != 0 {
+                return -1;
+            }
+            if a3 == 0 || a3 % 16 != 0 {
+                return -1;
+            }
+            if a1 == 0 {
+                return -1;
+            }
+            if let Some(errno) = fake.fail_create.take() {
+                return errno;
+            }
+            if fake.live_count() >= MAX_THREADS_PER_PROC {
+                return -11; // EAGAIN: the per-process table is full
+            }
+            let tid = fake.next_tid;
+            fake.next_tid = fake.next_tid.saturating_add(1);
+            fake.threads.insert(
+                tid,
+                FakeThread {
+                    state: State::Running,
+                    exit_code: 0,
+                    reaped: false,
+                    tls: a4,
+                    stack_top: a3,
+                },
+            );
+            let entry: extern "C" fn(usize) = unsafe { std::mem::transmute(a1 as usize) };
+            let arg = a2;
+            let spawned = std::thread::Builder::new().spawn(move || {
+                CURRENT_TID.with(|t| t.set(tid));
+                // `entry` is a safe `extern "C"` fn pointer; row 52
+                // guarantees it names a user image address.
+                entry(arg as usize);
+                // The contract says `thread_exit` never returns. If an entry
+                // returned anyway, close the thread so `join` cannot hang.
+                record_exit(tid, 0);
+                loop {
+                    std::thread::park();
+                }
+            });
+            if spawned.is_err() {
+                fake.threads.remove(&tid);
+                return -11; // EAGAIN: the host could not spawn
+            }
+            i64::from(tid)
+        }
+        NR_THREAD_JOIN => {
+            let tid = a1 as u32;
+            if a2 == 0 {
+                return -2; // EFAULT: the 8-byte output pointer is refused
+            }
+            let me = CURRENT_TID.with(|t| t.get());
+            if tid == me {
+                return -1; // EINVAL: joining self is a guaranteed deadlock
+            }
+            match fake.threads.get(&tid) {
+                None => return -1, // EINVAL: unknown tid
+                Some(t) if t.reaped => return -1, // EINVAL: already reaped
+                Some(_) => {}
+            }
+            if fake.threads.get(&tid).is_some_and(|t| t.state == State::Running) {
+                // Park until the target exits (row 53: the target itself is
+                // the runnable sibling, so no no-progress refusal applies).
+                loop {
+                    fake = CV.wait(fake).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match fake.threads.get(&tid) {
+                        Some(t) if t.state == State::Exited => break,
+                        Some(_) => {}
+                        None => return -1,
+                    }
+                }
+            }
+            let Some(target) = fake.threads.get(&tid) else {
+                return -1;
+            };
+            let code = target.exit_code;
+            // Reap exactly once: the slot stays visible but marked reaped,
+            // so a second join answers EINVAL (row 53's waitpid model).
+            fake.threads.get_mut(&tid).expect("target exists").reaped = true;
+            // SAFETY: `a2` is the backend's own live `i64` on its stack
+            // frame; the null case was refused above.
+            unsafe { (a2 as *mut i64).write(code) };
+            0
+        }
+        NR_THREAD_EXIT => {
+            let me = CURRENT_TID.with(|t| t.get());
+            // Row 54 never returns to the calling thread: release the lock
+            // first (std's mutex is not reentrant), record the exit, then
+            // park the host thread forever — one leaked parked thread per
+            // spawned test thread, bounded by the suite.
+            drop(fake);
+            record_exit(me, a1 as i64);
+            loop {
+                std::thread::park();
+            }
+        }
+        NR_FUTEX_WAIT => {
+            if a1 == 0 {
+                return -2; // EFAULT
+            }
+            let expected = a2 as u32;
+            let deadline = if a3 == 0 { None } else { Some(a3) };
+            // Read-then-park under the same lock `futex_wake` takes, so a
+            // wake can never slip between the value check and the park.
+            if unsafe { word_at(a1) }.load(Ordering::Relaxed) != expected {
+                return 0; // the fast path: the value already changed
+            }
+            if deadline.is_none() && !fake.has_runnable_sibling() {
+                // The no-progress rule (row 56): an infinite wait with no
+                // other runnable context must never park. A finite wait is
+                // legal even alone — the kernel sleeps on its own context.
+                return -1;
+            }
+            let flag = Arc::new(AtomicBool::new(false));
+            fake.waiters.push((a1, flag.clone()));
+            let result = loop {
+                if flag.load(Ordering::Relaxed)
+                    || unsafe { word_at(a1) }.load(Ordering::Relaxed) != expected
+                {
+                    break 0i64;
+                }
+                match deadline {
+                    None => {
+                        fake = CV.wait(fake).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(limit) => {
+                        let now = fake.now_ns();
+                        if now >= limit {
+                            break -11; // EAGAIN: the deadline expired
+                        }
+                        let (next, _) = CV
+                            .wait_timeout(fake, Duration::from_nanos(limit - now))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        fake = next;
+                    }
+                }
+            };
+            fake.waiters.retain(|(_, f)| !Arc::ptr_eq(f, &flag));
+            result
+        }
+        NR_FUTEX_WAKE => {
+            if a1 == 0 {
+                return -2; // EFAULT: a null address can never be a wake channel
+            }
+            if a2 == 0 {
+                return -1; // EINVAL: count == 0
+            }
+            let count = a2 as usize;
+            let mut woken = 0usize;
+            fake.waiters.retain(|(addr, flag)| {
+                if *addr == a1 && woken < count {
+                    flag.store(true, Ordering::Release);
+                    woken += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            CV.notify_all();
+            woken as i64
+        }
+        other => panic!("fake kernel: unexpected syscall {other}"),
+    }
+}
+
+/// Test helpers -----------------------------------------------------------
+
+fn reset() {
+    let mut fake = kernel();
+    *fake = FakeKernel::new();
+}
+
+fn calls() -> Vec<Call> {
+    kernel().calls.clone()
+}
+
+fn last_call(nr: u64) -> Call {
+    calls().into_iter().rev().find(|c| c.nr == nr).unwrap_or_else(|| panic!("no syscall {nr}"))
+}
+
+fn fail_next_create(errno: i64) {
+    kernel().fail_create = Some(errno);
+}
+
+/// A trivial thread entry for direct-seam tests: returns immediately, and
+/// the fake closes the thread (exit code 0) on the way out.
+extern "C" fn trivial_entry(_arg: usize) {}
+
+/// Direct `thread_create` through the seam with contract-valid arguments
+/// (used by the join-once and table tests).
+fn create_trivial() -> i64 {
+    // SAFETY: the documented register shapes; the fake validates them
+    // exactly as the kernel does. `trivial_entry` is a live host function,
+    // `stack_top`/`tls` are 16-aligned non-zero user-shaped values.
+    unsafe {
+        reemplazo_syscall4(
+            NR_THREAD_CREATE,
+            trivial_entry as *const () as usize as u64,
+            0,
+            0x2_0000,
+            0x1_0000,
+        )
+    }
+}
+
+/// Direct `thread_join` through the seam, returning `(errno, code)`.
+fn join_tid(tid: u64) -> (i64, i64) {
+    let mut code: i64 = -1;
+    // SAFETY: `code_out` is this frame's own live i64.
+    let result = unsafe { reemplazo_syscall3(NR_THREAD_JOIN, tid, (&mut code as *mut i64) as u64, 0) };
+    (result, code)
+}
+
+fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    // SAFETY: raw register arguments; the fake validates every one.
+    unsafe { reemplazo_syscall3(nr, a1, a2, a3) }
+}
+
+/// The destructor walk's witness: set by [`mark_dtor`] when the walk runs
+/// it at thread exit.
+static DTOR_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Tests ------------------------------------------------------------------
+
+#[test]
+fn thread_new_spawns_the_entry_and_records_the_contract() {
+    reset();
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran2 = ran.clone();
+    let init = Box::new(thread::ThreadInit {
+        rust_start: Box::new(move || {
+            ran2.store(true, Ordering::SeqCst);
+        }),
+    });
+    let started = Instant::now();
+    // SAFETY: the closure satisfies upstream's spawn contract for this test.
+    let thread = unsafe { thread_pal::Thread::new(64 * 1024, init) }
+        .expect("thread_create must succeed");
+    thread.join();
+    assert!(started.elapsed() < Duration::from_secs(5), "join must not hang");
+    assert!(ran.load(Ordering::SeqCst), "rust_start must run on the new thread");
+    let call = last_call(NR_THREAD_CREATE);
+    assert_ne!(call.a1, 0, "the entry must reach the kernel");
+    assert_ne!(call.a4, 0, "tls must reach the kernel through the fourth register (r10)");
+    assert_eq!(call.a4 % 16, 0, "tls must be 16-byte aligned");
+    assert_eq!(call.a3 % 16, 0, "stack_top must be 16-byte aligned");
+    // The layout contract: one 4096-byte TLS block below the rounded stack.
+    assert_eq!(
+        call.a3 - call.a4,
+        (64 * 1024 + 4096) as u64,
+        "stack_top - tls is the whole allocation: TLS block + 64 KiB stack"
+    );
+    let fake = kernel();
+    let spawned = fake
+        .threads
+        .values()
+        .find(|t| t.reaped)
+        .expect("join must have reaped exactly the spawned thread");
+    assert_eq!(spawned.stack_top, call.a3, "the recorded stack_top must be the one passed");
+    assert_eq!(spawned.tls, call.a4, "the recorded tls must be the one passed");
+}
+
+#[test]
+fn thread_new_failure_drops_the_closure_and_maps_errno() {
+    reset();
+    fail_next_create(-11); // EAGAIN: the thread table is full
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran2 = ran.clone();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped2 = dropped.clone();
+    struct Dropped(Arc<AtomicUsize>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let guard = Dropped(dropped2);
+    let init = Box::new(thread::ThreadInit {
+        rust_start: Box::new(move || {
+            let _ = &guard;
+            ran2.store(true, Ordering::SeqCst);
+        }),
+    });
+    // SAFETY: the closure satisfies upstream's spawn contract for this test.
+    let error = match unsafe { thread_pal::Thread::new(64 * 1024, init) } {
+        Ok(_) => panic!("a failed thread_create must not produce a Thread"),
+        Err(error) => error,
+    };
+    assert_eq!(error.raw_os_error(), Some(-11), "the kernel's errno must map verbatim");
+    assert!(!ran.load(Ordering::SeqCst), "the closure must never run on the caller's thread");
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the boxed ThreadInit (and its closure) must be dropped, not leaked"
+    );
+}
+
+#[test]
+fn thread_join_blocks_until_the_target_exits() {
+    reset();
+    static GATE: LazyLock<(Mutex<bool>, Condvar)> =
+        LazyLock::new(|| (Mutex::new(false), Condvar::new()));
+    static FINISHED: AtomicBool = AtomicBool::new(false);
+    FINISHED.store(false, Ordering::SeqCst);
+    *GATE.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+
+    let init_gated = Box::new(thread::ThreadInit {
+        rust_start: Box::new(|| {
+            let mut open = GATE.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*open {
+                open = GATE.1.wait(open).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            FINISHED.store(true, Ordering::SeqCst);
+        }),
+    });
+    let init_releaser = Box::new(thread::ThreadInit {
+        rust_start: Box::new(|| {
+            std::thread::sleep(Duration::from_millis(30));
+            *GATE.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            GATE.1.notify_all();
+        }),
+    });
+    // SAFETY: both closures satisfy upstream's spawn contract for this test.
+    let gated = unsafe { thread_pal::Thread::new(64 * 1024, init_gated) }
+        .expect("gated thread");
+    let _releaser = unsafe { thread_pal::Thread::new(64 * 1024, init_releaser) }
+        .expect("releaser thread");
+    gated.join();
+    assert!(
+        FINISHED.load(Ordering::SeqCst),
+        "join must not return before the target finished (the join-before-exit contract)"
+    );
+    _releaser.join();
+}
+
+#[test]
+fn thread_join_refuses_a_second_join_and_self_join() {
+    reset();
+    let tid = create_trivial();
+    assert!(tid > 0, "thread_create must return a positive tid (main is 0)");
+    let (first, code) = join_tid(tid as u64);
+    assert_eq!(first, 0, "the first join must succeed");
+    assert_eq!(code, 0, "the trivial entry exits with code 0");
+    let (second, _) = join_tid(tid as u64);
+    assert_eq!(second, -1, "a reaped tid must be refused: join reaps exactly once");
+    let (self_join, _) = join_tid(0);
+    assert_eq!(self_join, -1, "joining the calling thread must be refused");
+}
+
+#[test]
+fn thread_create_contract_rejects_malformed_arguments_and_enforces_the_table_cap() {
+    reset();
+    // SAFETY: deliberately malformed register shapes; the fake refuses them
+    // with EINVAL before touching any state.
+    let zero_tls = unsafe {
+        reemplazo_syscall4(
+            NR_THREAD_CREATE,
+            trivial_entry as *const () as usize as u64,
+            0,
+            0x2_0000,
+            0, // tls must be non-zero
+        )
+    };
+    assert_eq!(zero_tls, -1, "a zero tls must be EINVAL");
+    let misaligned_stack = unsafe {
+        reemplazo_syscall4(
+            NR_THREAD_CREATE,
+            trivial_entry as *const () as usize as u64,
+            0,
+            0x2_0008, // not 16-byte aligned
+            0x1_0000,
+        )
+    };
+    assert_eq!(misaligned_stack, -1, "a misaligned stack_top must be EINVAL");
+    assert_eq!(
+        kernel().threads.len(),
+        1,
+        "a refused create must leave only main behind"
+    );
+
+    let a = create_trivial();
+    let b = create_trivial();
+    let c = create_trivial();
+    assert!(a > 0 && b > 0 && c > 0, "three siblings fit beside main");
+    let d = create_trivial();
+    assert_eq!(d, -11, "the fourth sibling must be refused with EAGAIN");
+    for tid in [a, b, c] {
+        let (result, _) = join_tid(tid as u64);
+        assert_eq!(result, 0, "every created sibling must be joinable");
+    }
+    let e = create_trivial();
+    assert!(e > 0, "a reaped slot must be reusable capacity");
+    let (result, _) = join_tid(e as u64);
+    assert_eq!(result, 0);
+}
+
+#[test]
+fn thread_exit_runs_registered_tls_dtors_and_thread_cleanup() {
+    reset();
+    static DTOR_KEY: Mutex<Option<Key>> = Mutex::new(None);
+    DTOR_RAN.store(false, Ordering::SeqCst);
+    let key = LazyKey::new(Some(mark_dtor));
+    let claimed = key.force();
+    *DTOR_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(claimed);
+    // SAFETY: this test's own key.
+    unsafe { set(claimed, 0x9000 as *mut u8) };
+    let cleanup_before = rt::count();
+
+    let init = Box::new(thread::ThreadInit {
+        rust_start: Box::new(|| {}),
+    });
+    // SAFETY: the closure satisfies upstream's spawn contract for this test.
+    let thread = unsafe { thread_pal::Thread::new(64 * 1024, init) }.expect("thread_create");
+    thread.join();
+    assert!(DTOR_RAN.load(Ordering::SeqCst), "thread_exit must run the TLS destructor walk");
+    assert!(
+        rt::count() > cleanup_before,
+        "the trampoline must run rt::thread_cleanup after the walk"
+    );
+    // SAFETY: make the slot inert for every later walk.
+    unsafe { set(claimed, core::ptr::null_mut()) };
+}
+
+/// The registered destructor: flips the flag the test above asserts.
+unsafe extern "C" fn mark_dtor(_value: *mut u8) {
+    DTOR_RAN.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn tls_set_validates_the_base_and_records_it() {
+    reset();
+    assert_eq!(syscall3(NR_TLS_SET, 0, 0, 0), -1, "a zero base must be EINVAL");
+    assert_eq!(syscall3(NR_TLS_SET, 8, 0, 0), -1, "a misaligned base must be EINVAL");
+    assert_eq!(
+        syscall3(NR_TLS_SET, 0x4_0000, 0, 0),
+        0,
+        "a 16-aligned non-zero base must be accepted"
+    );
+    let fake = kernel();
+    let main = fake.threads.get(&0).expect("main exists");
+    assert_eq!(main.tls, 0x4_0000, "the accepted base must be recorded");
+}
+
+#[test]
+fn futex_wait_returns_immediately_when_the_value_differs() {
+    reset();
+    let word = std::sync::atomic::Atomic::<u32>::new(7);
+    let started = Instant::now();
+    let woken = futex_pal::futex_wait(&word, 3, Some(Duration::from_secs(1)));
+    let elapsed = started.elapsed();
+    assert!(woken, "a value mismatch is the fast path: woken-or-changed is true");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "the fast path must not park (elapsed {elapsed:?})"
+    );
+}
+
+#[test]
+fn futex_wait_times_out_on_the_deadline() {
+    reset();
+    let word = std::sync::atomic::Atomic::<u32>::new(0);
+    let started = Instant::now();
+    let woken = futex_pal::futex_wait(&word, 0, Some(Duration::from_millis(60)));
+    let elapsed = started.elapsed();
+    assert!(!woken, "an unwoken wait must time out (EAGAIN maps to false)");
+    assert!(elapsed >= Duration::from_millis(50), "the deadline must be honored (elapsed {elapsed:?})");
+    assert!(elapsed < Duration::from_secs(3), "the wait must stay bounded (elapsed {elapsed:?})");
+}
+
+#[test]
+fn futex_wake_wakes_one_waiter() {
+    reset();
+    let word = Arc::new(std::sync::atomic::Atomic::<u32>::new(0));
+    let waiter_word = Arc::clone(&word);
+    let waiter = std::thread::spawn(move || {
+        futex_pal::futex_wait(&waiter_word, 0, Some(Duration::from_secs(3)))
+    });
+    std::thread::sleep(Duration::from_millis(50)); // let the waiter park
+    let woken = futex_pal::futex_wake(&word);
+    assert!(woken, "futex_wake must report a woken thread");
+    let result = waiter.join().expect("waiter must not panic");
+    assert!(result, "the waiter must return true after the wake");
+    let call = last_call(NR_FUTEX_WAKE);
+    assert_eq!(call.a2, 1, "the single-wake count must reach the kernel");
+}
+
+#[test]
+fn futex_wake_all_wakes_every_waiter() {
+    reset();
+    let word = Arc::new(std::sync::atomic::Atomic::<u32>::new(0));
+    let mut waiters = Vec::new();
+    for _ in 0..2 {
+        let waiter_word = Arc::clone(&word);
+        waiters.push(std::thread::spawn(move || {
+            futex_pal::futex_wait(&waiter_word, 0, Some(Duration::from_secs(3)))
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    futex_pal::futex_wake_all(&word);
+    for waiter in waiters {
+        assert!(waiter.join().expect("waiter must not panic"), "every waiter must wake");
+    }
+    let call = last_call(NR_FUTEX_WAKE);
+    assert_eq!(call.a2, u64::from(u32::MAX), "wake-all must pass u32::MAX as the count");
+}
+
+#[test]
+fn futex_wake_refuses_count_zero_and_a_null_address() {
+    reset();
+    let word = std::sync::atomic::Atomic::<u32>::new(0);
+    let addr = &word as *const _ as u64;
+    // The contract tests drive the seam directly: the backend aborts on a
+    // negative return (fail closed), which is asserted elsewhere.
+    assert_eq!(syscall3(NR_FUTEX_WAKE, addr, 0, 0), -1, "count == 0 must be EINVAL");
+    assert_eq!(syscall3(NR_FUTEX_WAKE, addr, 1, 0), 0, "wake with no waiters returns 0");
+    assert_eq!(syscall3(NR_FUTEX_WAIT, 0, 0, 0), -2, "a null uaddr must be EFAULT");
+}
+
+#[test]
+fn futex_infinite_wait_without_a_sibling_is_refused() {
+    reset();
+    let word = std::sync::atomic::Atomic::<u32>::new(0);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        futex_pal::futex_wait(&word, 0, None)
+    }));
+    assert!(result.is_err(), "an infinite wait with no sibling must abort loudly (EINVAL)");
+    assert!(
+        kernel().waiters.is_empty(),
+        "the refusal must happen before any park (the no-progress rule)"
+    );
+}
+
+#[test]
+fn yield_now_dispatches_the_kernel_yield_and_parallelism_is_one() {
+    reset();
+    thread_pal::yield_now();
+    let call = last_call(NR_YIELD);
+    assert_eq!(call.nr, 2, "yield must dispatch the kernel's yield number");
+    assert_eq!(
+        thread_pal::available_parallelism().expect("single-core parallelism is known").get(),
+        1,
+        "the kernel is single-core: reporting more would size pools for parallelism that does not exist"
+    );
+    assert_eq!(
+        thread_pal::DEFAULT_MIN_STACK_SIZE,
+        64 * 1024,
+        "the default stack is the unsupported 64 KiB the page budget derives from"
+    );
+}

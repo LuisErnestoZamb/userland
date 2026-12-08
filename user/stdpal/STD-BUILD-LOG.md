@@ -22,16 +22,22 @@ cargo -Zjson-target-spec build --release \
 | D4 (mapping allocator) | 0 → **0** | `sys/alloc/reemplazo` over mapped pages | `ab6869b` + `b30ae5b` |
 | D5a (clocks, std half) | 0 → **0** | `sys/time/reemplazo` + `sys/thread/reemplazo` over clock syscalls 42–44, shared seam `sys/reemplazo.rs` (patch `0006`) | `c4b0e9e` |
 | S1 (stdio + TLS destructor path) | 0 → **0** | `sys/stdio/reemplazo` + the seam's `reemplazo_syscall3`, the `run_dtors` walk and `sys/exit`'s arm (patch `0008`); proved by `stdio-harness/` (13 tests, 8 mutations) | — |
+| D6 + UAL-8 (threads/futex/sync, `singlethread` removed) | 0 → **0** | `sys/thread/reemplazo` (52–54) + `sys/sync/futex/reemplazo` (56/57) + the five sync dispatch arms + the seam's `reemplazo_syscall4` (patch `0007`), **with the `singlethread` flag gone from the target JSON** — the removal is what makes the sync `no_threads` fallbacks and the `os` TLS arm compile; proved by `thread-harness/` (14 tests, 6 mutations) | — |
 
-**Current count: 0** (a `std`-linked binary compiles and links). The clock
-backends (**D5a**, patch `0006`) and the stdio + TLS-destructor halves
-(patch `0008`) are in — `print!`/`eprintln!` and the `thread_local!`
-destructor walk now have real backends, with `sys::exit`'s reemplazo arm as
-the walk's process-exit caller. Remaining gates before a `std`-linked
-binary *runs* in ring 3: threads/futex (**D6 + UAL-8**'s spawned-thread
-side — the walk's per-thread question is packet `41`'s to settle), entropy
-(**D5b**), and the ring-3 lane proof itself — see `docs/std-port-plan.md`
-and the stage table in `docs/agent-briefs/README.md`.
+**Current count: 0** (a `std`-linked binary compiles and links, **with
+`target_has_threads` present** — the `singlethread` staging flag was removed
+in the D6 commit). The clock backends (**D5a**, patch `0006`), the stdio +
+TLS-destructor halves (patch `0008`) and the thread/futex/sync backends
+(patch `0007`) are in — `print!`/`eprintln!`, `thread_local!` destructors
+(including the spawned-thread walk), `Mutex`/`Condvar`/`RwLock`/`Once`/
+`Parker` and `std::thread`'s backend all have real implementations.
+Remaining gates before a `std`-linked binary *runs* in ring 3: entropy
+(**D5b**), the `rt` startup contract, and the ring-3 lane proof itself —
+see `docs/std-port-plan.md` and the stage table in
+`docs/agent-briefs/README.md`. The process-local key-TLS identity
+limitation (spawned threads share `CURRENT`/`ID` slots) is recorded in the
+D6 commit message; making those keys per-thread is an operator decision on
+patch `0003`'s file (packet 41 §15 item 5).
 
 **Hash methods:** every digest quoted in the historical log is re-derivable
 from the vendored `rust-src` under `user/stdpal/target/stdpal/` (regenerable by

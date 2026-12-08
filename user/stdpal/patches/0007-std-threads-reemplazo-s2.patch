@@ -1,3 +1,156 @@
+diff --git a/library/std/src/sys/reemplazo.rs b/library/std/src/sys/reemplazo.rs
+index a53a34e..2eae4e4 100644
+--- a/library/std/src/sys/reemplazo.rs
++++ b/library/std/src/sys/reemplazo.rs
+@@ -2,27 +2,65 @@
+ //!
+ //! Exactly one copy of the `int 0x80` trampoline and of the
+ //! `reemplazo_harness_syscall` extern declaration exists in the patched tree:
+-//! here. Every backend (`sys/alloc`, `sys/time`, `sys/thread`) reaches it
+-//! through `super::super::reemplazo::reemplazo_syscall`, and the host harness
+-//! binds its fake kernel through the same `reemplazo_harness_syscall`
+-//! declaration. The `std` build declares but never sets `reemplazo_harness`;
+-//! only a harness sets it (with `--check-cfg=cfg(reemplazo_harness)`).
++//! here. Every backend (`sys/alloc`, `sys/time`, `sys/thread`, `sys/stdio`,
++//! `sys/sync/futex`) reaches it through `super::super::reemplazo` (or one
++//! more `super` for the deeper `sys/sync/futex` module) —
++//! `reemplazo_syscall` (two register arguments), `reemplazo_syscall3`
++//! (three — `write`/`read` carry the buffer length in `rdx`,
++//! `futex_wait` its absolute deadline), or `reemplazo_syscall4` (four —
++//! `thread_create` carries `tls` in `r10`, the kernel's `args[3]`) — and
++//! the host harness binds its fake kernel through the same
++//! `reemplazo_harness_syscall` declaration. The `std` build declares but
++//! never sets `reemplazo_harness`; only a harness sets it (with
++//! `--check-cfg=cfg(reemplazo_harness)`). All register forms funnel into
++//! the one `int 0x80` in `reemplazo_syscall4`: still exactly one
++//! trampoline, one extern (D-23).
+ 
+ /// The one syscall seam: `nr` = the number, `a1`/`a2` = the arguments, the
+-/// result is the kernel's raw `i64` (negative = errno).
++/// result is the kernel's raw `i64` (negative = errno). `a3`/`a4` are
++/// forwarded as 0 — every current two-register kernel arm ignores `rdx`
++/// (`mmap` reads `rdi` only, `munmap` `rdi`/`rsi`, the clocks, `sleep` and
++/// `futex_wake` `rdi`/`rsi`).
+ #[cfg(not(reemplazo_harness))]
+ #[inline(always)]
+ pub(crate) unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
++    // SAFETY: this only forwards to the one trampoline below with dummy
++    // third/fourth arguments; the trampoline's invariants are exactly its
++    // own.
++    unsafe { reemplazo_syscall3(nr, a1, a2, 0) }
++}
++
++/// The three-register form: `a3` lands in `rdx`, which `sys_write` (0),
++/// `sys_read` (4) and `futex_wait` (56) read (`kernel/src/userland/syscall.rs`,
++/// `kernel/src/userland/thread.rs`).
++#[cfg(not(reemplazo_harness))]
++#[inline(always)]
++pub(crate) unsafe fn reemplazo_syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
++    // SAFETY: dummy fourth argument only; as above.
++    unsafe { reemplazo_syscall4(nr, a1, a2, a3, 0) }
++}
++
++/// The four-register form: `a4` lands in `r10`, which the thread dispatch
++/// reads as `args[3]` — `thread_create` (52) carries `tls` there. The
++/// kernel's argument array is `rdi, rsi, rdx, r10, r8, r9`
++/// (`kernel/src/userland/syscall.rs`), so `r10` — never `rcx` — is the
++/// fourth argument on this ABI (`userlib`'s `arch::syscall4` doc).
++#[cfg(not(reemplazo_harness))]
++#[inline(always)]
++pub(crate) unsafe fn reemplazo_syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+     let ret: i64;
+     // SAFETY: `int 0x80` is the ABI's entry gate; the kernel validates every
+     // argument and never trusts a user buffer. `nostack`: the instruction
+-    // itself does not touch our stack.
++    // itself does not touch our stack. The CPU does not clobber `r10`, and
++    // the kernel restores every general register from the saved frame.
+     unsafe {
+         core::arch::asm!(
+             "int 0x80",
+             inlateout("rax") nr as i64 => ret,
+             in("rdi") a1,
+             in("rsi") a2,
++            in("rdx") a3,
++            in("r10") a4,
+             options(nostack),
+         );
+     }
+@@ -30,16 +68,43 @@ pub(crate) unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
+ }
+ 
+ /// The harness arm: the fake kernel is bound by the harness at link time.
++/// `allow(dead_code)`: a harness that exercises only one register shape
++/// leaves the other arms uncalled (the `std` build uses all three).
+ #[cfg(reemplazo_harness)]
++#[allow(dead_code)]
+ #[inline(always)]
+ pub(crate) unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
+     // SAFETY: the harness defines `reemplazo_harness_syscall` and links it
+-    // into this binary; it is the fake kernel's entry point.
+-    unsafe { reemplazo_harness_syscall(nr, a1, a2) }
++    // into this binary; the two-register path passes 0 as `a3`/`a4`, so a
++    // harness definition keeps seeing the same first three registers (C
++    // ABI, trailing arguments ignored by an older definition).
++    unsafe { reemplazo_harness_syscall(nr, a1, a2, 0, 0) }
++}
++
++/// The harness arm of the three-register form: `a3` reaches the fake kernel,
++/// which is how a harness proves `rdx` really carries the length. See
++/// `reemplazo_syscall` for the `allow(dead_code)` rationale.
++#[cfg(reemplazo_harness)]
++#[allow(dead_code)]
++#[inline(always)]
++pub(crate) unsafe fn reemplazo_syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
++    // SAFETY: as above; `a4` is 0 on this path.
++    unsafe { reemplazo_harness_syscall(nr, a1, a2, a3, 0) }
++}
++
++/// The harness arm of the four-register form: `a4` (the real trampoline's
++/// `r10`) reaches the fake kernel, which is how the thread harness proves
++/// `tls` really travels. See `reemplazo_syscall` for the rationale.
++#[cfg(reemplazo_harness)]
++#[allow(dead_code)]
++#[inline(always)]
++pub(crate) unsafe fn reemplazo_syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
++    // SAFETY: as above; the fifth argument is forwarded verbatim.
++    unsafe { reemplazo_harness_syscall(nr, a1, a2, a3, a4) }
+ }
+ 
+ #[cfg(reemplazo_harness)]
+ unsafe extern "C" {
+     /// The host harness's fake kernel. Never present in the `std` build.
+-    fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64) -> i64;
++    fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64;
+ }
+diff --git a/library/std/src/sys/sync/condvar/mod.rs b/library/std/src/sys/sync/condvar/mod.rs
+index 615781e..7ad87d8 100644
+--- a/library/std/src/sys/sync/condvar/mod.rs
++++ b/library/std/src/sys/sync/condvar/mod.rs
+@@ -35,6 +35,10 @@ cfg_select! {
+         mod xous;
+         pub use xous::Condvar;
+     }
++    target_os = "reemplazo" => {
++        mod futex;
++        pub use futex::Condvar;
++    }
+     _ => {
+         mod no_threads;
+         pub use no_threads::Condvar;
+diff --git a/library/std/src/sys/sync/futex/mod.rs b/library/std/src/sys/sync/futex/mod.rs
+index 0edb46c..1d0fc56 100644
+--- a/library/std/src/sys/sync/futex/mod.rs
++++ b/library/std/src/sys/sync/futex/mod.rs
+@@ -35,5 +35,9 @@ cfg_select! {
+     target_os = "motor" => {
+         pub use moto_rt::futex::*;
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        pub use reemplazo::*;
++    }
+     _ => {}
+ }
 diff --git a/library/std/src/sys/sync/futex/reemplazo.rs b/library/std/src/sys/sync/futex/reemplazo.rs
 new file mode 100644
 index 0000000..bae2ce2
@@ -155,6 +308,349 @@ index 0000000..bae2ce2
 +    let result =
 +        unsafe { reemplazo_syscall(NR_FUTEX_WAKE, futex.as_ptr() as u64, u64::from(u32::MAX)) };
 +    if result < 0 {
++        crate::process::abort();
++    }
++}
+diff --git a/library/std/src/sys/sync/mutex/mod.rs b/library/std/src/sys/sync/mutex/mod.rs
+index 895ab9c..b17da95 100644
+--- a/library/std/src/sys/sync/mutex/mod.rs
++++ b/library/std/src/sys/sync/mutex/mod.rs
+@@ -38,6 +38,10 @@ cfg_select! {
+         mod xous;
+         pub use xous::Mutex;
+     }
++    target_os = "reemplazo" => {
++        mod futex;
++        pub use futex::Mutex;
++    }
+     _ => {
+         mod no_threads;
+         pub use no_threads::Mutex;
+diff --git a/library/std/src/sys/sync/once/mod.rs b/library/std/src/sys/sync/once/mod.rs
+index eee7edf..d3ad3ff 100644
+--- a/library/std/src/sys/sync/once/mod.rs
++++ b/library/std/src/sys/sync/once/mod.rs
+@@ -34,6 +34,10 @@ cfg_select! {
+         mod queue;
+         pub use queue::{Once, OnceState};
+     }
++    target_os = "reemplazo" => {
++        mod futex;
++        pub use futex::{Once, OnceState};
++    }
+     _ => {
+         mod no_threads;
+         pub use no_threads::{Once, OnceState};
+diff --git a/library/std/src/sys/sync/rwlock/mod.rs b/library/std/src/sys/sync/rwlock/mod.rs
+index 9991f29..c032669 100644
+--- a/library/std/src/sys/sync/rwlock/mod.rs
++++ b/library/std/src/sys/sync/rwlock/mod.rs
+@@ -29,6 +29,10 @@ cfg_select! {
+         mod solid;
+         pub use solid::RwLock;
+     }
++    target_os = "reemplazo" => {
++        mod futex;
++        pub use futex::RwLock;
++    }
+     _ => {
+         mod no_threads;
+         pub use no_threads::RwLock;
+diff --git a/library/std/src/sys/sync/thread_parking/mod.rs b/library/std/src/sys/sync/thread_parking/mod.rs
+index dffa0ad..2bf05eb 100644
+--- a/library/std/src/sys/sync/thread_parking/mod.rs
++++ b/library/std/src/sys/sync/thread_parking/mod.rs
+@@ -39,6 +39,10 @@ cfg_select! {
+         mod pthread;
+         pub use pthread::Parker;
+     }
++    target_os = "reemplazo" => {
++        mod futex;
++        pub use futex::Parker;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::Parker;
+diff --git a/library/std/src/sys/thread/mod.rs b/library/std/src/sys/thread/mod.rs
+index 56fb1d3..683d73c 100644
+--- a/library/std/src/sys/thread/mod.rs
++++ b/library/std/src/sys/thread/mod.rs
+@@ -128,13 +128,12 @@ cfg_select! {
+     }
+     target_os = "reemplazo" => {
+         mod reemplazo;
+-        pub use reemplazo::sleep;
++        pub use reemplazo::{
++            DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, sleep, yield_now,
++        };
+         #[expect(dead_code)]
+         mod unsupported;
+-        pub use unsupported::{
+-            DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, current_os_id, set_name,
+-            yield_now,
+-        };
++        pub use unsupported::{current_os_id, set_name};
+     }
+     _ => {
+         mod unsupported;
+diff --git a/library/std/src/sys/thread/reemplazo.rs b/library/std/src/sys/thread/reemplazo.rs
+index 0aee352..254fa7e 100644
+--- a/library/std/src/sys/thread/reemplazo.rs
++++ b/library/std/src/sys/thread/reemplazo.rs
+@@ -1,4 +1,6 @@
+-//! `sleep` for Reemplazo (D5a + UAL-7): chunked absolute-deadline parking.
++//! `sleep` and the thread backend for Reemplazo (D5a + UAL-7, D6 + UAL-8).
++//!
++//! # `sleep` — chunked absolute-deadline parking
+ //!
+ //! The kernel's `clock_sleep` (44) takes an **absolute** monotonic deadline
+ //! and refuses a deadline more than `MAX_SLEEP_NS` (60 s) ahead of the
+@@ -8,10 +10,54 @@
+ //! accumulates from oversleep. The loop is duration-consuming (it decrements
+ //! a remainder; it does not re-read the clock to decide whether it is
+ //! finished), so termination never depends on the clock advancing.
++//!
++//! # Threads — syscalls 52–54 (`docs/syscall-abi.md` rows 52–54)
++//!
++//! A thread is a context inside the calling process: the kernel owns its
++//! kernel stack and TCB, this backend owns its **user stack and TLS block**
++//! as one allocation through the global allocator (D4's `mmap` path, charged
++//! against the process's page/VMA budget). The allocation's low end is a
++//! one-page TLS block, so `tls` is a real, live, 16-byte-aligned, non-zero
++//! address in the user range — exactly what row 52's validation demands —
++//! and the usable stack sits above it, ending at the 16-aligned `stack_top`.
++//!
++//! The entry trampoline reconstructs the boxed `ThreadInit`, runs
++//! `init.init()` and the returned `rust_start`, then the TLS-destructor
++//! walk (patch `0008`'s `key::run_dtors` — the same walk `sys::exit` runs
++//! at process exit; packet `41` §8.4's `destructors::run` template exists
++//! only under `target_thread_local`, which this target is not), then
++//! `rt::thread_cleanup`, and finally exits through syscall 54. The exit
++//! code is always 0: the spawn's real result travels through the `Packet`
++//! the `rust_start` closure writes, not through the OS status.
++//!
++//! A detached `Thread` (dropped without `join`) **leaks** its stack
++//! allocation by design: the thread may still be running on it. `join`
++//! frees it exactly once, after the kernel has reaped the target and the
++//! stack can never run again.
++//!
++//! Known limitation, recorded here and not fixed (packet `41` §1.4's
++//! precedent): this target's key-based TLS (patch `0003`) is process-local,
++//! so `thread::current()`'s `CURRENT`/`ID` slots are shared by every
++//! thread of a process. Making those keys per-thread is a decision on
++//! `0003`'s file — packet `41` §15 item 5 says a decision, not a silent
++//! edit — so the backend below is complete and fail-closed, and this
++//! caveat travels with it.
+ 
++use core::alloc::Layout;
++use core::num::NonZero;
++use core::ptr;
+ use core::time::Duration;
+ 
+-use super::super::reemplazo::reemplazo_syscall;
++use crate::alloc::{GlobalAlloc, System};
++use crate::thread::ThreadInit;
++use crate::io;
++
++use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall3, reemplazo_syscall4};
++
++const NR_YIELD: u64 = 2;
++const NR_THREAD_CREATE: u64 = 52;
++const NR_THREAD_JOIN: u64 = 53;
++const NR_THREAD_EXIT: u64 = 54;
+ 
+ const NR_CLOCK_MONOTONIC: u64 = 42;
+ const NR_CLOCK_SLEEP: u64 = 44;
+@@ -20,6 +66,21 @@ const NR_CLOCK_SLEEP: u64 = 44;
+ /// A deadline further ahead than this is refused with `EINVAL`.
+ const MAX_SLEEP_NS: u64 = 60_000_000_000;
+ 
++/// The thread-local storage block carved out of the low end of every
++/// thread's stack allocation. It is the address published as the thread's
++/// FS base (row 52's `tls`): live for the whole thread lifetime, 16-byte
++/// aligned by the allocation, and non-zero by construction.
++const TLS_BLOCK: usize = 4096;
++
++/// The kernel's floor for `stack_top` (row 52): at least one page below it
++/// must be a live mapping, so a smaller stack request rounds up to exactly
++/// one usable page above the TLS block.
++const MIN_STACK: usize = 4096;
++
++/// `ENOMEM` (`docs/syscall-abi.md` §5): the allocation itself failed, or
++/// the requested size is not representable.
++const ENOMEM: i32 = -12;
++
+ /// The current monotonic reading in nanoseconds, or a loud abort.
+ fn monotonic_ns() -> u64 {
+     // SAFETY: `clock_monotonic` takes no pointer argument; 0/0 are the
+@@ -61,3 +122,170 @@ pub fn sleep(dur: Duration) {
+         remaining -= piece;
+     }
+ }
++
++/// The default stack size: the `unsupported` value, kept — packet `41`
++/// §5.2's page budget (4 threads × 16 pages) is derived from it.
++pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
++
++/// A thread of this process: its kernel-side tid plus the user stack +
++/// TLS-block allocation this backend owns until `join`.
++pub struct Thread {
++    tid: u32,
++    stack: *mut u8,
++    stack_layout: Layout,
++}
++
++// SAFETY: the tid is a plain kernel identifier and the allocation is owned
++// by the handle; moving the handle between threads is safe because the
++// allocator is process-global and nothing else can free the stack (there
++// is no `Drop`).
++unsafe impl Send for Thread {}
++// SAFETY: sharing `&Thread` cannot mutate the allocation or the tid.
++unsafe impl Sync for Thread {}
++
++/// Round `value` up to a multiple of 16, or `None` on overflow.
++fn align16(value: usize) -> Option<usize> {
++    value.checked_add(15).map(|rounded| rounded & !15)
++}
++
++impl Thread {
++    /// Creates a thread running `init` on a fresh stack of `stack` bytes.
++    ///
++    /// # Safety
++    ///
++    /// Upstream's `thread::Builder::spawn_unchecked` contract: the data
++    /// behind `init` must outlive the new thread until it is joined.
++    pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
++        // One allocation: [TLS block | usable stack], rounded to 16 so both
++        // `stack_top` and `tls` satisfy row 52's alignment floor.
++        let Some(usable) = align16(stack.max(MIN_STACK)) else {
++            drop(init);
++            return Err(io::Error::from_raw_os_error(ENOMEM));
++        };
++        let Some(total) = usable.checked_add(TLS_BLOCK) else {
++            drop(init);
++            return Err(io::Error::from_raw_os_error(ENOMEM));
++        };
++        let Ok(layout) = Layout::from_size_align(total, 16) else {
++            drop(init);
++            return Err(io::Error::from_raw_os_error(ENOMEM));
++        };
++        // SAFETY: `layout` is non-zero (both terms are ≥ 4096) and
++        // 16-aligned; a null return is checked before any access.
++        let base = unsafe { System.alloc(layout) };
++        if base.is_null() {
++            drop(init);
++            return Err(io::Error::from_raw_os_error(ENOMEM));
++        }
++        // SAFETY: `base` points at `total` live bytes, so one-past-end is
++        // the allocation's top; `total` is a multiple of 16 (both terms
++        // are). The TLS block occupies [base, base + TLS_BLOCK).
++        let stack_top = unsafe { base.add(total) } as u64;
++        let data = Box::into_raw(init) as u64;
++        // SAFETY: `entry` is this module's own `thread_start`, `arg` the
++        // boxed init the trampoline reconstructs, `stack_top`/`tls` the
++        // live allocation's top and base — all validated by the kernel
++        // (row 52) before anything is created. `a4` rides in `r10`.
++        let result = unsafe {
++            reemplazo_syscall4(
++                NR_THREAD_CREATE,
++                thread_start as *const () as usize as u64,
++                data,
++                stack_top,
++                base as u64,
++            )
++        };
++        if result <= 0 {
++            // The thread was not created, so the kernel consumed nothing:
++            // reconstruct-and-drop the box (hermit's rule — the closure
++            // never ran and must not leak) and release the allocation.
++            // SAFETY: `data` is exactly what `Box::into_raw` returned above.
++            unsafe {
++                drop(Box::from_raw(ptr::with_exposed_provenance_mut::<ThreadInit>(
++                    data as usize,
++                )))
++            };
++            // SAFETY: exactly the allocation made above; nothing else can
++            // free it (there is no `Drop` on `Thread`).
++            unsafe { System.dealloc(base, layout) };
++            // Fail-closed errno mapping: the kernel's own negative value,
++            // decoded by D2's `sys/io/error` backend (EAGAIN for a full
++            // thread table or a failed kernel-stack allocation, EINVAL for
++            // a malformed argument, EFAULT for an unmapped stack range).
++            return Err(io::Error::from_raw_os_error(result as i32));
++        }
++        Ok(Thread { tid: result as u32, stack: base, stack_layout: layout })
++    }
++
++    /// Waits for the thread to exit, reaps it exactly once, and frees its
++    /// stack allocation. A kernel errno aborts loudly: the tid is ours,
++    /// joined exactly once, so an errno means the runtime's bookkeeping is
++    /// broken (packet `41` §8.4's fail-loud rule).
++    pub fn join(self) {
++        let mut code: i64 = 0;
++        // SAFETY: `code_out` is this frame's own live i64; the kernel
++        // validates all eight bytes before writing (row 53). The exit code
++        // itself is intentionally unused — the spawn's result rode the
++        // `Packet`.
++        let result = unsafe {
++            reemplazo_syscall3(NR_THREAD_JOIN, u64::from(self.tid), (&mut code as *mut i64) as u64, 0)
++        };
++        if result != 0 {
++            crate::process::abort();
++        }
++        // The target is reaped: it can never run on this stack again.
++        // SAFETY: exactly the allocation `new` made, freed here once; no
++        // other path frees it (no `Drop`), so a detached handle leaks the
++        // stack instead of freeing a stack its thread may still own.
++        unsafe { System.dealloc(self.stack, self.stack_layout) };
++    }
++}
++
++/// The kernel hands the new context `arg` in `rdi` and `entry` as its first
++/// RIP; this reconstructs the boxed init, runs the thread to completion,
++/// walks the TLS destructors, and exits through syscall 54.
++extern "C" fn thread_start(data: usize) {
++    // SAFETY: `data` is the `Box::into_raw` pointer `new` handed to the
++    // kernel; only this thread reconstructs it, exactly once, before any
++    // allocation happens (upstream's `ThreadInit` contract).
++    let init = unsafe { Box::from_raw(ptr::with_exposed_provenance_mut::<ThreadInit>(data)) };
++    let rust_start = init.init();
++    rust_start();
++
++    // The TLS-destructor walk: registered `thread_local!` destructors run
++    // in rounds, and the guard's CLEANUP key fires `rt::thread_cleanup`
++    // after the value destructors (patch `0008`'s contract — the same walk
++    // `sys::exit` uses). SAFETY: runs at thread exit, when this thread's
++    // runtime state is exactly what should be torn down.
++    unsafe { crate::sys::thread_local::key::run_dtors() };
++    // Belt and braces with the CLEANUP key above: `thread_cleanup` is
++    // idempotent (`drop_current` stops at the `DESTROYED` sentinel), and a
++    // thread whose `current()` handle was never initialized still must not
++    // skip it.
++    crate::rt::thread_cleanup();
++
++    // SAFETY: one register argument (the status); the kernel never returns
++    // from `thread_exit` (row 54) — the last live thread takes the
++    // process-exit path.
++    unsafe { reemplazo_syscall(NR_THREAD_EXIT, 0, 0) };
++    // A kernel that returns from `thread_exit` handed control back to a
++    // dead thread's stack: fail loud instead of running off the frame.
++    crate::process::abort();
++}
++
++pub fn available_parallelism() -> io::Result<NonZero<usize>> {
++    // The kernel is single-core (D-33 keeps one CPU; PD-8): reporting the
++    // Core2's two hardware threads would size pools for parallelism that
++    // does not exist.
++    Ok(NonZero::<usize>::MIN)
++}
++
++#[inline]
++pub fn yield_now() {
++    // SAFETY: no pointer argument; 0/0 are the dummy registers.
++    let result = unsafe { reemplazo_syscall(NR_YIELD, 0, 0) };
++    if result != 0 {
++        // Row 2's yield is infallible (the dispatch always answers 0).
 +        crate::process::abort();
 +    }
 +}

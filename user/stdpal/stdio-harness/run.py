@@ -297,8 +297,8 @@ def mutations(
     )
     seam_drops_length = replace_once(
         seam_source,
-        "    unsafe { reemplazo_harness_syscall(nr, a1, a2, a3) }",
-        "    let _ = a3;\n    unsafe { reemplazo_harness_syscall(nr, a1, a2, 0) }",
+        "    unsafe { reemplazo_harness_syscall(nr, a1, a2, a3, 0) }",
+        "    let _ = a3;\n    unsafe { reemplazo_harness_syscall(nr, a1, a2, 0, 0) }",
     )
     walk_skips_dtors = replace_once(
         key_source,

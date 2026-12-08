@@ -1,7 +1,8 @@
 diff --git a/library/std/src/sys/exit.rs b/library/std/src/sys/exit.rs
+index 51f8f22..ab44c53 100644
 --- a/library/std/src/sys/exit.rs
 +++ b/library/std/src/sys/exit.rs
-@@ -145,6 +145,24 @@
+@@ -145,6 +145,24 @@ pub fn exit(code: i32) -> ! {
          }
          target_os = "windows" => unsafe { crate::sys::pal::c::ExitProcess(code as u32) },
          target_os = "xous" => crate::os::xous::ffi::exit(code as u32),
@@ -27,9 +28,10 @@ diff --git a/library/std/src/sys/exit.rs b/library/std/src/sys/exit.rs
              let _ = code;
              crate::intrinsics::abort_immediate()
 diff --git a/library/std/src/sys/stdio/mod.rs b/library/std/src/sys/stdio/mod.rs
+index 86d0f3f..0559168 100644
 --- a/library/std/src/sys/stdio/mod.rs
 +++ b/library/std/src/sys/stdio/mod.rs
-@@ -45,6 +45,10 @@
+@@ -45,6 +45,10 @@ cfg_select! {
          mod zkvm;
          pub use zkvm::*;
      }
@@ -40,222 +42,9 @@ diff --git a/library/std/src/sys/stdio/mod.rs b/library/std/src/sys/stdio/mod.rs
      _ => {
          mod unsupported;
          pub use unsupported::*;
-diff --git a/library/std/src/sys/reemplazo.rs b/library/std/src/sys/reemplazo.rs
---- a/library/std/src/sys/reemplazo.rs
-+++ b/library/std/src/sys/reemplazo.rs
-@@ -2,17 +2,31 @@
- //!
- //! Exactly one copy of the `int 0x80` trampoline and of the
- //! `reemplazo_harness_syscall` extern declaration exists in the patched tree:
--//! here. Every backend (`sys/alloc`, `sys/time`, `sys/thread`) reaches it
--//! through `super::super::reemplazo::reemplazo_syscall`, and the host harness
--//! binds its fake kernel through the same `reemplazo_harness_syscall`
--//! declaration. The `std` build declares but never sets `reemplazo_harness`;
--//! only a harness sets it (with `--check-cfg=cfg(reemplazo_harness)`).
-+//! here. Every backend (`sys/alloc`, `sys/time`, `sys/thread`, `sys/stdio`)
-+//! reaches it through `super::super::reemplazo::reemplazo_syscall` (two
-+//! register arguments) or `reemplazo_syscall3` (three — `write`/`read` carry
-+//! the buffer length in `rdx`), and the host harness binds its fake kernel
-+//! through the same `reemplazo_harness_syscall` declaration. The `std` build
-+//! declares but never sets `reemplazo_harness`; only a harness sets it (with
-+//! `--check-cfg=cfg(reemplazo_harness)`).
- 
- /// The one syscall seam: `nr` = the number, `a1`/`a2` = the arguments, the
--/// result is the kernel's raw `i64` (negative = errno).
-+/// result is the kernel's raw `i64` (negative = errno). `a3` is forwarded as
-+/// 0 — every current two-register kernel arm ignores `rdx` (`mmap` reads
-+/// `rdi` only, `munmap` `rdi`/`rsi`, the clocks and `sleep` `rdi`).
- #[cfg(not(reemplazo_harness))]
- #[inline(always)]
- pub(crate) unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
-+    // SAFETY: this only forwards to the one trampoline below with a dummy
-+    // third argument; the trampoline's invariants are exactly its own.
-+    unsafe { reemplazo_syscall3(nr, a1, a2, 0) }
-+}
-+
-+/// The three-register form: `a3` lands in `rdx`, which `sys_write` (0) and
-+/// `sys_read` (4) read as the buffer length (`kernel/src/userland/syscall.rs`).
-+#[cfg(not(reemplazo_harness))]
-+#[inline(always)]
-+pub(crate) unsafe fn reemplazo_syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-     let ret: i64;
-     // SAFETY: `int 0x80` is the ABI's entry gate; the kernel validates every
-     // argument and never trusts a user buffer. `nostack`: the instruction
-@@ -23,6 +37,7 @@
-             inlateout("rax") nr as i64 => ret,
-             in("rdi") a1,
-             in("rsi") a2,
-+            in("rdx") a3,
-             options(nostack),
-         );
-     }
-@@ -30,16 +45,32 @@
- }
- 
- /// The harness arm: the fake kernel is bound by the harness at link time.
-+/// `allow(dead_code)`: a harness that exercises only one register shape
-+/// leaves the other arm uncalled (the `std` build always uses both).
- #[cfg(reemplazo_harness)]
-+#[allow(dead_code)]
- #[inline(always)]
- pub(crate) unsafe fn reemplazo_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
-     // SAFETY: the harness defines `reemplazo_harness_syscall` and links it
--    // into this binary; it is the fake kernel's entry point.
--    unsafe { reemplazo_harness_syscall(nr, a1, a2) }
-+    // into this binary; the two-register path passes 0 as `a3`, so an
-+    // older three-parameter harness definition keeps seeing the same first
-+    // three registers (C ABI, fourth argument ignored).
-+    unsafe { reemplazo_harness_syscall(nr, a1, a2, 0) }
-+}
-+
-+/// The harness arm of the three-register form: `a3` reaches the fake kernel,
-+/// which is how a harness proves `rdx` really carries the length. See
-+/// `reemplazo_syscall` for the `allow(dead_code)` rationale.
-+#[cfg(reemplazo_harness)]
-+#[allow(dead_code)]
-+#[inline(always)]
-+pub(crate) unsafe fn reemplazo_syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-+    // SAFETY: as above; the fourth argument is forwarded verbatim.
-+    unsafe { reemplazo_harness_syscall(nr, a1, a2, a3) }
- }
- 
- #[cfg(reemplazo_harness)]
- unsafe extern "C" {
-     /// The host harness's fake kernel. Never present in the `std` build.
--    fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64) -> i64;
-+    fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64) -> i64;
- }
-diff --git a/library/std/src/sys/thread_local/key/reemplazo.rs b/library/std/src/sys/thread_local/key/reemplazo.rs
---- a/library/std/src/sys/thread_local/key/reemplazo.rs
-+++ b/library/std/src/sys/thread_local/key/reemplazo.rs
-@@ -1,14 +1,16 @@
--//! Process-local TLS keys for Reemplazo's single-threaded S1 target.
-+//! Process-local TLS keys for Reemplazo's target.
- //!
- //! The table has 256 slots (6 KiB on x86-64), plus one allocation counter.
- //! Each slot owns a value pointer, a destructor, and the generation embedded in
- //! its key. Slots are never reclaimed, so two live keys cannot share a slot.
- //! Exhaustion aborts loudly instead of aliasing a new key onto an old one.
- //!
--//! No thread-exit path exists yet. Destructors are stored for UAL-8 but never
--//! invoked, so `thread_local!` destructors and `rt::thread_cleanup` do not run.
- //! A usable `thread_local!` also needs D4's allocator; this module allocates
--//! nothing and makes no syscall.
-+//! nothing and makes no syscall. [`run_dtors`] is the destructor walk UAL-8
-+//! needs: registration (D3, patch `0003`) stored the destructor, the walk
-+//! runs it at thread exit, and the guard's CLEANUP key — the `os` backend's
-+//! `super::guard` dance — runs `rt::thread_cleanup` after the value
-+//! destructors, exactly as upstream's key-based targets do.
- 
- use core::ptr;
- use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-@@ -31,8 +33,9 @@
- 
- struct Slot {
-     value: AtomicPtr<u8>,
--    // Kept for UAL-8's future thread-exit destructor walk; deliberately unread.
--    _dtor: AtomicUsize,
-+    // The destructor `LazyKey::force` published for this slot; run by
-+    // `run_dtors` at thread exit.
-+    dtor: AtomicUsize,
-     generation: AtomicUsize,
- }
- 
-@@ -40,7 +43,7 @@
-     const fn new() -> Slot {
-         Slot {
-             value: AtomicPtr::new(ptr::null_mut()),
--            _dtor: AtomicUsize::new(0),
-+            dtor: AtomicUsize::new(0),
-             generation: AtomicUsize::new(0),
-         }
-     }
-@@ -92,7 +95,7 @@
-         // Publish the destructor and generation before publishing the token in
-         // `self.key`. The generation equals the nonzero allocation token and
-         // stays stable because this backend never reclaims slots.
--        slot._dtor
-+        slot.dtor
-             .store(self.dtor.map_or(0, |dtor| dtor as usize), Ordering::Relaxed);
-         slot.generation.store(token, Ordering::Release);
-         match self
-@@ -146,3 +149,63 @@
-     // Store the raw pointer verbatim, including null and both sentinels.
-     slot(key).value.store(value, Ordering::Relaxed);
- }
-+
-+/// The hard cap on destructor rounds — the upstream key-based precedent
-+/// (xous and Windows both run five). A round that changes no stored value
-+/// stops earlier; a value destructor that keeps re-registering values is
-+/// cut off here, leaking rather than spinning.
-+const MAX_DTOR_ROUNDS: usize = 5;
-+
-+/// Runs every registered TLS destructor — UAL-8's thread-exit walk.
-+///
-+/// One round visits every claimed slot that has a registered destructor and
-+/// a non-null value, calls it, and records whether any stored value changed;
-+/// rounds repeat while something changed, up to [`MAX_DTOR_ROUNDS`]. Two
-+/// passes are the common case: the first runs the value destructors (each
-+/// `destroy_value` clears its slot and re-arms the guard), the second lets
-+/// the guard's CLEANUP key observe `DEFER` and fire `rt::thread_cleanup`
-+/// after them. A pass that changes nothing stops the walk — the documented
-+/// upstream trade-off is a leak, never a hang.
-+///
-+/// The table is **process-local**: every thread would share these slots, so
-+/// this walk may only run when no other thread can touch a TLS value — the
-+/// single ring-3 thread at process exit today (`sys::exit`'s reemplazo arm).
-+/// With D6's threads the per-thread story is packet `41`'s to settle.
-+///
-+/// # Safety
-+///
-+/// May only run at thread exit: a destructor may drop a value the exiting
-+/// thread still holds a reference to, and no other thread may be reading
-+/// this table while the walk runs.
-+pub unsafe fn run_dtors() {
-+    for _ in 0..MAX_DTOR_ROUNDS {
-+        let count = NEXT_SLOT.load(Ordering::Acquire);
-+        let mut changed = false;
-+        for index in 0..count {
-+            let Some(slot) = SLOTS.get(index) else {
-+                break;
-+            };
-+            let dtor = slot.dtor.load(Ordering::Relaxed);
-+            if dtor == 0 {
-+                continue;
-+            }
-+            let value = slot.value.load(Ordering::Acquire);
-+            if value.is_null() {
-+                continue;
-+            }
-+            // SAFETY: `LazyKey::force` published this function pointer for
-+            // this slot together with the value's type (the `os` backend's
-+            // `destroy_value<T>` or the guard's `run`); `value` is what that
-+            // same backend stored under this key, and no other thread may
-+            // run concurrently with this walk (the `# Safety` contract).
-+            let dtor: unsafe extern "C" fn(*mut u8) = unsafe { core::mem::transmute(dtor) };
-+            unsafe { dtor(value) };
-+            if slot.value.load(Ordering::Acquire) != value {
-+                changed = true;
-+            }
-+        }
-+        if !changed {
-+            break;
-+        }
-+    }
-+}
-diff --git a/library/std/src/sys/thread_local/mod.rs b/library/std/src/sys/thread_local/mod.rs
---- a/library/std/src/sys/thread_local/mod.rs
-+++ b/library/std/src/sys/thread_local/mod.rs
-@@ -216,6 +216,7 @@
-         target_os = "reemplazo" => {
-             mod reemplazo;
-             pub(super) use reemplazo::{Key, LazyKey, get, set};
-+            pub(crate) use reemplazo::run_dtors;
-         }
-         _ => {}
-     }
 diff --git a/library/std/src/sys/stdio/reemplazo.rs b/library/std/src/sys/stdio/reemplazo.rs
 new file mode 100644
+index 0000000..d1c05b4
 --- /dev/null
 +++ b/library/std/src/sys/stdio/reemplazo.rs
 @@ -0,0 +1,137 @@
@@ -396,3 +185,134 @@ new file mode 100644
 +pub fn panic_output() -> Option<impl io::Write> {
 +    Some(Stderr::new())
 +}
+diff --git a/library/std/src/sys/thread_local/key/reemplazo.rs b/library/std/src/sys/thread_local/key/reemplazo.rs
+index d30366d..2a255c1 100644
+--- a/library/std/src/sys/thread_local/key/reemplazo.rs
++++ b/library/std/src/sys/thread_local/key/reemplazo.rs
+@@ -1,14 +1,16 @@
+-//! Process-local TLS keys for Reemplazo's single-threaded S1 target.
++//! Process-local TLS keys for Reemplazo's target.
+ //!
+ //! The table has 256 slots (6 KiB on x86-64), plus one allocation counter.
+ //! Each slot owns a value pointer, a destructor, and the generation embedded in
+ //! its key. Slots are never reclaimed, so two live keys cannot share a slot.
+ //! Exhaustion aborts loudly instead of aliasing a new key onto an old one.
+ //!
+-//! No thread-exit path exists yet. Destructors are stored for UAL-8 but never
+-//! invoked, so `thread_local!` destructors and `rt::thread_cleanup` do not run.
+ //! A usable `thread_local!` also needs D4's allocator; this module allocates
+-//! nothing and makes no syscall.
++//! nothing and makes no syscall. [`run_dtors`] is the destructor walk UAL-8
++//! needs: registration (D3, patch `0003`) stored the destructor, the walk
++//! runs it at thread exit, and the guard's CLEANUP key — the `os` backend's
++//! `super::guard` dance — runs `rt::thread_cleanup` after the value
++//! destructors, exactly as upstream's key-based targets do.
+ 
+ use core::ptr;
+ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+@@ -31,8 +33,9 @@ pub struct LazyKey {
+ 
+ struct Slot {
+     value: AtomicPtr<u8>,
+-    // Kept for UAL-8's future thread-exit destructor walk; deliberately unread.
+-    _dtor: AtomicUsize,
++    // The destructor `LazyKey::force` published for this slot; run by
++    // `run_dtors` at thread exit.
++    dtor: AtomicUsize,
+     generation: AtomicUsize,
+ }
+ 
+@@ -40,7 +43,7 @@ impl Slot {
+     const fn new() -> Slot {
+         Slot {
+             value: AtomicPtr::new(ptr::null_mut()),
+-            _dtor: AtomicUsize::new(0),
++            dtor: AtomicUsize::new(0),
+             generation: AtomicUsize::new(0),
+         }
+     }
+@@ -92,7 +95,7 @@ impl LazyKey {
+         // Publish the destructor and generation before publishing the token in
+         // `self.key`. The generation equals the nonzero allocation token and
+         // stays stable because this backend never reclaims slots.
+-        slot._dtor
++        slot.dtor
+             .store(self.dtor.map_or(0, |dtor| dtor as usize), Ordering::Relaxed);
+         slot.generation.store(token, Ordering::Release);
+         match self
+@@ -146,3 +149,63 @@ pub unsafe fn set(key: Key, value: *mut u8) {
+     // Store the raw pointer verbatim, including null and both sentinels.
+     slot(key).value.store(value, Ordering::Relaxed);
+ }
++
++/// The hard cap on destructor rounds — the upstream key-based precedent
++/// (xous and Windows both run five). A round that changes no stored value
++/// stops earlier; a value destructor that keeps re-registering values is
++/// cut off here, leaking rather than spinning.
++const MAX_DTOR_ROUNDS: usize = 5;
++
++/// Runs every registered TLS destructor — UAL-8's thread-exit walk.
++///
++/// One round visits every claimed slot that has a registered destructor and
++/// a non-null value, calls it, and records whether any stored value changed;
++/// rounds repeat while something changed, up to [`MAX_DTOR_ROUNDS`]. Two
++/// passes are the common case: the first runs the value destructors (each
++/// `destroy_value` clears its slot and re-arms the guard), the second lets
++/// the guard's CLEANUP key observe `DEFER` and fire `rt::thread_cleanup`
++/// after them. A pass that changes nothing stops the walk — the documented
++/// upstream trade-off is a leak, never a hang.
++///
++/// The table is **process-local**: every thread would share these slots, so
++/// this walk may only run when no other thread can touch a TLS value — the
++/// single ring-3 thread at process exit today (`sys::exit`'s reemplazo arm).
++/// With D6's threads the per-thread story is packet `41`'s to settle.
++///
++/// # Safety
++///
++/// May only run at thread exit: a destructor may drop a value the exiting
++/// thread still holds a reference to, and no other thread may be reading
++/// this table while the walk runs.
++pub unsafe fn run_dtors() {
++    for _ in 0..MAX_DTOR_ROUNDS {
++        let count = NEXT_SLOT.load(Ordering::Acquire);
++        let mut changed = false;
++        for index in 0..count {
++            let Some(slot) = SLOTS.get(index) else {
++                break;
++            };
++            let dtor = slot.dtor.load(Ordering::Relaxed);
++            if dtor == 0 {
++                continue;
++            }
++            let value = slot.value.load(Ordering::Acquire);
++            if value.is_null() {
++                continue;
++            }
++            // SAFETY: `LazyKey::force` published this function pointer for
++            // this slot together with the value's type (the `os` backend's
++            // `destroy_value<T>` or the guard's `run`); `value` is what that
++            // same backend stored under this key, and no other thread may
++            // run concurrently with this walk (the `# Safety` contract).
++            let dtor: unsafe extern "C" fn(*mut u8) = unsafe { core::mem::transmute(dtor) };
++            unsafe { dtor(value) };
++            if slot.value.load(Ordering::Acquire) != value {
++                changed = true;
++            }
++        }
++        if !changed {
++            break;
++        }
++    }
++}
+diff --git a/library/std/src/sys/thread_local/mod.rs b/library/std/src/sys/thread_local/mod.rs
+index 21012c9..11914f1 100644
+--- a/library/std/src/sys/thread_local/mod.rs
++++ b/library/std/src/sys/thread_local/mod.rs
+@@ -216,6 +216,7 @@ pub(crate) mod key {
+         target_os = "reemplazo" => {
+             mod reemplazo;
+             pub(super) use reemplazo::{Key, LazyKey, get, set};
++            pub(crate) use reemplazo::run_dtors;
+         }
+         _ => {}
+     }

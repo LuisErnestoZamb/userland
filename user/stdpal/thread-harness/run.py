@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Compile and prove the exact generated Reemplazo thread and futex backends.
+
+Run from user/stdpal/:
+
+    python3 thread-harness/run.py
+
+The generated rust-src tree and all binaries/logs stay under target/. The
+tracked patches are never edited by the mutation sweep; the fake kernel
+lives in `harness.rs`, so its three kernel-layer mutations edit that file
+temporarily and restore it — same restore-and-verify discipline, one extra
+restored path.
+
+Gates: the nine-patch series prepares, the harness compiles with
+`-D warnings`, 14 tests pass, and each of the six required mutations turns
+the suite red for its named witness. The thread/futex/yield/clock numbers
+and the per-process thread cap are re-read from the live kernel sources on
+every run and pinned against the backends' own constants, and the seam's
+`in("rdx") a3` / `in("r10") a4` lines (the real trampoline the harness
+cannot execute) are source-pinned the same way — a drift on either side
+fails closed.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+STDPAL = Path(__file__).resolve().parent.parent
+REPO = STDPAL.parent.parent
+# D-56 split: kernel/ lives in the sibling kernel repository. The thread
+# numbers are the kernel's ABI, so they are read there.
+KERNEL_REPO = Path(os.environ.get("REEMPLAZO_KERNEL_REPO") or (REPO.parent / "reemplazo"))
+KERNEL_THREAD = KERNEL_REPO / "kernel/src/userland/thread.rs"
+KERNEL_SYSCALL = KERNEL_REPO / "kernel/src/userland/syscall.rs"
+OUT = STDPAL / "target" / "thread-harness"
+LOGS = OUT / "logs"
+TREE = STDPAL / "target/stdpal/rust-src/library"
+THREAD_PAL = TREE / "std/src/sys/thread/reemplazo.rs"
+FUTEX_PAL = TREE / "std/src/sys/sync/futex/reemplazo.rs"
+SEAM = TREE / "std/src/sys/reemplazo.rs"
+HARNESS = STDPAL / "thread-harness/harness.rs"
+
+EXPECTED_TESTS = "test result: ok. 14 passed;"
+
+
+def run(
+    command: list[str],
+    log: Path,
+    expected: int | None = 0,
+    timeout: int = 300,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command with separated streams (alloc run.py's N3 lesson) and a
+    wall-clock bound so a runaway loop goes red instead of hanging."""
+    printable = shlex.join(command)
+    try:
+        result = subprocess.run(
+            command,
+            cwd=STDPAL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={key: value for key, value in os.environ.items()},
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(
+            f"$ {printable}\nTIMEOUT after {timeout}s\n"
+            f"[stdout]\n{error.stdout or ''}\n[stderr]\n{error.stderr or ''}\n",
+            encoding="utf-8",
+        )
+        raise RuntimeError(f"{printable}: timed out after {timeout}s; see {log}") from error
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        f"$ {printable}\n[stdout]\n{result.stdout}\n[stderr]\n{result.stderr}\n"
+        f"[exit {result.returncode}]\n",
+        encoding="utf-8",
+    )
+    if expected is not None and result.returncode != expected:
+        print(result.stdout, end="", file=sys.stderr)
+        print(result.stderr, end="", file=sys.stderr)
+        raise RuntimeError(
+            f"{printable}: exit {result.returncode}, expected {expected}; see {log}"
+        )
+    return result
+
+
+def source_int(source: str, name: str) -> tuple[int, int]:
+    match = re.search(
+        rf"^\s*(?:pub\s+)?const\s+{re.escape(name)}\s*:\s*(?:usize|u64|i64)\s*=\s*([0-9_]+)\s*;",
+        source,
+        flags=re.MULTILINE,
+    )
+    if match is None:
+        raise RuntimeError(f"cannot re-read integer constant {name}")
+    return int(match.group(1).replace("_", ""), 10), source.count("\n", 0, match.start()) + 1
+
+
+def generate_caps() -> dict[str, int]:
+    """Re-read the live thread ABI from the kernel sources (read-only)."""
+    thread = KERNEL_THREAD.read_text(encoding="utf-8")
+    syscall = KERNEL_SYSCALL.read_text(encoding="utf-8")
+
+    caps: dict[str, int] = {}
+    lines = ["// Generated from the live sources by thread-harness/run.py; do not edit."]
+    for name in (
+        "NR_THREAD_CREATE",
+        "NR_THREAD_JOIN",
+        "NR_THREAD_EXIT",
+        "NR_TLS_SET",
+        "NR_FUTEX_WAIT",
+        "NR_FUTEX_WAKE",
+        "MAX_THREADS_PER_PROC",
+    ):
+        value, line = source_int(thread, name)
+        caps[name] = value
+        # The cap is a `usize` in both the kernel and the fake's comparisons.
+        kind = "usize" if name == "MAX_THREADS_PER_PROC" else "u64"
+        lines.append(f"const {name}: {kind} = {value}; // kernel/src/userland/thread.rs:{line}")
+    for name in ("NR_YIELD", "NR_CLOCK_MONOTONIC", "NR_CLOCK_SLEEP", "MAX_SLEEP_NS"):
+        value, line = source_int(syscall, name)
+        caps[name] = value
+        # MAX_SLEEP_NS is pinned against the backends by run.py only; the
+        # harness itself never reads it, so it stays out of caps.rs.
+        if name != "MAX_SLEEP_NS":
+            lines.append(f"const {name}: u64 = {value}; // kernel/src/userland/syscall.rs:{line}")
+
+    expected = {
+        "NR_THREAD_CREATE": 52,
+        "NR_THREAD_JOIN": 53,
+        "NR_THREAD_EXIT": 54,
+        "NR_TLS_SET": 55,
+        "NR_FUTEX_WAIT": 56,
+        "NR_FUTEX_WAKE": 57,
+        "NR_YIELD": 2,
+    }
+    for name, value in expected.items():
+        if caps[name] != value:
+            raise RuntimeError(f"kernel {name} = {caps[name]}, expected {value} (D-15)")
+    if caps["MAX_THREADS_PER_PROC"] < 2:
+        raise RuntimeError("MAX_THREADS_PER_PROC must allow at least one sibling")
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "caps.rs").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(
+        "THREAD_CAPS "
+        + " ".join(f"{key.lower()}={value}" for key, value in caps.items()),
+        flush=True,
+    )
+    return caps
+
+
+def assert_pal_constants(caps: dict[str, int]) -> None:
+    """The backends' own constants must equal the live sources, exactly once."""
+    thread_source = THREAD_PAL.read_text(encoding="utf-8")
+    futex_source = FUTEX_PAL.read_text(encoding="utf-8")
+    seam_source = SEAM.read_text(encoding="utf-8")
+
+    expectations = {
+        THREAD_PAL: [
+            thread_source,
+            [
+                f"const NR_THREAD_CREATE: u64 = {caps['NR_THREAD_CREATE']};",
+                f"const NR_THREAD_JOIN: u64 = {caps['NR_THREAD_JOIN']};",
+                f"const NR_THREAD_EXIT: u64 = {caps['NR_THREAD_EXIT']};",
+                f"const NR_YIELD: u64 = {caps['NR_YIELD']};",
+                f"const NR_CLOCK_MONOTONIC: u64 = {caps['NR_CLOCK_MONOTONIC']};",
+                f"const NR_CLOCK_SLEEP: u64 = {caps['NR_CLOCK_SLEEP']};",
+                "pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;",
+                "const TLS_BLOCK: usize = 4096;",
+                "const MIN_STACK: usize = 4096;",
+                "const ENOMEM: i32 = -12;",
+            ],
+        ],
+        FUTEX_PAL: [
+            futex_source,
+            [
+                f"const NR_FUTEX_WAIT: u64 = {caps['NR_FUTEX_WAIT']};",
+                f"const NR_FUTEX_WAKE: u64 = {caps['NR_FUTEX_WAKE']};",
+                f"const NR_CLOCK_MONOTONIC: u64 = {caps['NR_CLOCK_MONOTONIC']};",
+                "const EAGAIN: i64 = -11;",
+            ],
+        ],
+        SEAM: [
+            seam_source,
+            # The real `int 0x80` trampoline the harness cannot execute:
+            # rdx carries the third argument, r10 the fourth.
+            ['in("rdx") a3,', 'in("r10") a4,'],
+        ],
+    }
+    for path, (source, declarations) in expectations.items():
+        for declaration in declarations:
+            if source.count(declaration) != 1:
+                raise RuntimeError(
+                    f"{path.name} does not contain exactly one live-source "
+                    f"declaration {declaration!r}"
+                )
+    for source, name in ((thread_source, "MAX_SLEEP_NS"), (futex_source, "MAX_SLEEP_NS")):
+        value, _ = source_int(source, name)
+        if value != caps["MAX_SLEEP_NS"]:
+            raise RuntimeError(f"{name} backend {value} != kernel {caps['MAX_SLEEP_NS']}")
+
+
+def host_triple() -> str:
+    result = run(["rustc", "-vV"], LOGS / "host.log")
+    hosts = [
+        line.removeprefix("host: ")
+        for line in result.stdout.splitlines()
+        if line.startswith("host: ")
+    ]
+    if len(hosts) != 1 or not hosts[0].strip():
+        raise RuntimeError(f"cannot derive one rustc host triple: {result.stdout!r}")
+    return hosts[0].strip()
+
+
+def compile_command(binary: Path, host: str) -> list[str]:
+    return [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-D",
+        "warnings",
+        "--cfg",
+        "reemplazo_harness",
+        "--check-cfg=cfg(reemplazo_harness)",
+        "--check-cfg=cfg(test)",
+        "--target",
+        host,
+        "-o",
+        str(binary.relative_to(STDPAL)),
+        "thread-harness/harness.rs",
+    ]
+
+
+def replace_once(source: str, old: str, new: str) -> str:
+    if source.count(old) != 1:
+        raise RuntimeError(
+            f"mutation anchor count {source.count(old)}, expected 1: {old!r}"
+        )
+    return source.replace(old, new, 1)
+
+
+JOIN_WAIT_BLOCK = """            if fake.threads.get(&tid).is_some_and(|t| t.state == State::Running) {
+                // Park until the target exits (row 53: the target itself is
+                // the runnable sibling, so no no-progress refusal applies).
+                loop {
+                    fake = CV.wait(fake).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match fake.threads.get(&tid) {
+                        Some(t) if t.state == State::Exited => break,
+                        Some(_) => {}
+                        None => return -1,
+                    }
+                }
+            }
+"""
+
+
+def mutations(
+    thread_source: str, futex_source: str, harness_source: str
+) -> list[tuple[str, Path, str, str]]:
+    """The six mutations, each with its named witness test.
+
+    Three mutate the generated backends (the `std` side), three mutate the
+    fake kernel in `harness.rs` (the kernel-model side — in a host harness
+    the model *is* the kernel, so packet 41's kernel-layer mutations land
+    there).
+    """
+    skip_dtors = replace_once(
+        thread_source,
+        "    unsafe { crate::sys::thread_local::key::run_dtors() };\n",
+        "    // Mutation: the TLS-destructor walk never runs.\n",
+    )
+    wake_skips_syscall = replace_once(
+        futex_source,
+        "    let result = unsafe { reemplazo_syscall(NR_FUTEX_WAKE, futex.as_ptr() as u64, 1) };",
+        "    let result: i64 = { let _ = futex; 0 };",
+    )
+    wait_ignores_expected = replace_once(
+        futex_source,
+        "            reemplazo_syscall3(NR_FUTEX_WAIT, addr, u64::from(expected), deadline)",
+        "            reemplazo_syscall3(\n"
+        "                NR_FUTEX_WAIT,\n"
+        "                addr,\n"
+        "                u64::from(futex.load(core::sync::atomic::Ordering::Relaxed)),\n"
+        "                deadline,\n"
+        "            )",
+    )
+    join_returns_early = replace_once(harness_source, JOIN_WAIT_BLOCK, "")
+    create_returns_zero = replace_once(harness_source, "            i64::from(tid)\n", "            0\n")
+    join_skips_reap_once = replace_once(
+        harness_source,
+        "                Some(t) if t.reaped => return -1, // EINVAL: already reaped\n",
+        "",
+    )
+    return [
+        ("trampoline_skips_tls_dtors", THREAD_PAL, skip_dtors,
+         "thread_exit_runs_registered_tls_dtors_and_thread_cleanup"),
+        ("futex_wake_skips_the_syscall", FUTEX_PAL, wake_skips_syscall,
+         "futex_wake_wakes_one_waiter"),
+        ("futex_wait_ignores_expected", FUTEX_PAL, wait_ignores_expected,
+         "futex_wait_returns_immediately_when_the_value_differs"),
+        ("join_returns_before_exit", HARNESS, join_returns_early,
+         "thread_join_blocks_until_the_target_exits"),
+        ("create_returns_zero_on_success", HARNESS, create_returns_zero,
+         "thread_new_spawns_the_entry_and_records_the_contract"),
+        ("join_skips_the_reap_once_check", HARNESS, join_skips_reap_once,
+         "thread_join_refuses_a_second_join_and_self_join"),
+    ]
+
+
+def main() -> int:
+    OUT.mkdir(parents=True, exist_ok=True)
+    prepared = run(["./prepare-sysroot.sh"], LOGS / "prepare.log")
+    expected_library = (STDPAL / "target/stdpal/rust-src/library").resolve()
+    if Path(prepared.stdout.strip()).resolve() != expected_library:
+        raise RuntimeError(f"preparer returned unexpected path: {prepared.stdout!r}")
+    for pal in (THREAD_PAL, FUTEX_PAL, SEAM):
+        if not pal.is_file():
+            raise RuntimeError(f"generated source is missing: {pal}")
+    host = host_triple()
+    caps = generate_caps()
+    assert_pal_constants(caps)
+
+    original_thread = THREAD_PAL.read_text(encoding="utf-8")
+    original_futex = FUTEX_PAL.read_text(encoding="utf-8")
+    original_harness = HARNESS.read_text(encoding="utf-8")
+    mutation_cases = mutations(original_thread, original_futex, original_harness)
+    try:
+        binary = OUT / "thread-harness"
+        compile_result = run(compile_command(binary, host), LOGS / "compile.log")
+        print(
+            "COMPILE exit="
+            f"{compile_result.returncode} command={shlex.join(compile_command(binary, host))}"
+        )
+        main_result = run(
+            [str(binary), "--test-threads=1", "--nocapture"],
+            LOGS / "tests.log",
+        )
+        print(main_result.stdout, end="", flush=True)
+        if EXPECTED_TESTS not in main_result.stdout:
+            raise RuntimeError(
+                f"main harness did not run exactly 14 passing tests; see {LOGS / 'tests.log'}"
+            )
+
+        for name, path, mutated, test_name in mutation_cases:
+            path.write_text(mutated, encoding="utf-8")
+            mutant_binary = OUT / f"mutant-{name}"
+            run(
+                compile_command(mutant_binary, host),
+                LOGS / f"mutation-{name}-compile.log",
+            )
+            result = run(
+                [str(mutant_binary), "--exact", test_name, "--nocapture", "--test-threads=1"],
+                LOGS / f"mutation-{name}.log",
+                expected=None,
+                timeout=120,
+            )
+            if result.returncode == 0:
+                raise RuntimeError(f"mutation {name} survived: harness exited 0")
+            if test_name not in result.stdout:
+                raise RuntimeError(
+                    f"mutation {name} failed without executing its intended probe "
+                    f"{test_name}; see {LOGS / f'mutation-{name}.log'}"
+                )
+            print(
+                f"MUTATION name={name} intended_test={test_name} "
+                f"exit={result.returncode} SURVIVORS=0",
+                flush=True,
+            )
+    finally:
+        THREAD_PAL.write_text(original_thread, encoding="utf-8")
+        FUTEX_PAL.write_text(original_futex, encoding="utf-8")
+        HARNESS.write_text(original_harness, encoding="utf-8")
+
+    if THREAD_PAL.read_text(encoding="utf-8") != original_thread:
+        raise RuntimeError("thread PAL was not restored after the mutation sweep")
+    if FUTEX_PAL.read_text(encoding="utf-8") != original_futex:
+        raise RuntimeError("futex PAL was not restored after the mutation sweep")
+    if HARNESS.read_text(encoding="utf-8") != original_harness:
+        raise RuntimeError("harness was not restored after the mutation sweep")
+    print(
+        f"THREAD_HARNESS_OK tests=14 mutations={len(mutation_cases)} survivors=0"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        print(f"THREAD_HARNESS_FAIL: {error}", file=sys.stderr)
+        raise SystemExit(1)

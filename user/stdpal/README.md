@@ -55,8 +55,9 @@ source compilation of upstream `core`/`alloc`/`std` (diagnostic count **0**,
 invariants; no post-v1 (SSE4+/AVX) mnemonics in the linked image
 (`user/stdpal/scan_isa.py`, two-argument form).
 
-**Not proven:** any *execution* of a `std`-linked binary in ring 3 (needs
-D5a + UAL-7, D6 + UAL-8), real hardware, GPUI compatibility, or the root
+**Not proven:** any *execution* of a `std`-linked binary in ring 3 (D5a +
+UAL-7 and D6 + UAL-8 have landed; what remains is D5b's capability set and
+the `rt` startup contract), real hardware, GPUI compatibility, or the root
 workspace's QEMU smoke chains.
 
 ## 4. Remaining work for a *running* official `std`
@@ -71,8 +72,15 @@ git history of this file and is carried forward by
    and the shared syscall seam landed as patch `0006`
    (`Instant`/`SystemTime`/chunked `sleep`); what remains is the ring-3
    pacing proof (the operator's `desktoptest` lane).
-2. **D6 + UAL-8** — threads, TLS base publication, futex (52–57); remove the
-   temporary `singlethread` probe flag; D-33: the model is **preemptive**.
+2. **D6 + UAL-8** — threads, TLS base publication, futex (52–57): the `std`
+   backends landed as patch `0007` (`Thread`/join/trampoline over 52–54,
+   the futex over 56/57, `Mutex`/`Condvar`/`RwLock`/`Once`/`Parker`
+   selecting the shared futex modules) and the temporary `singlethread`
+   probe flag is **removed** — the target now reports `target_has_threads`
+   and the `std` build stays at 0 diagnostics. D-33: the model is
+   **preemptive**. What remains: the ring-3 two-thread proof in the
+   operator's `smoke-user` lane, and the process-local key-TLS identity
+   question recorded in the patch's commit message.
 3. **D5b** — random/entropy (45), fs seek/truncate/unlink/rename (46–49),
    proc_args (50), mem_map_aligned (51).
 4. **D7 / UAL-9** — spawn_path / wait_any / pipes (58–60).
