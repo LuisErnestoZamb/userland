@@ -87,7 +87,7 @@ pub const NR_FS_UNLINK: u64 = 48;
 pub const NR_FS_RENAME: u64 = 49;
 pub const NR_PROC_ARGS: u64 = 50;
 pub const NR_MEM_MAP_ALIGNED: u64 = 51;
-// D6 — committed TCB skeleton reservations; dispatch handlers are not live yet.
+// D6 + UAL-8 — preemptive threads, per-context TLS, and futex parking.
 pub const NR_THREAD_CREATE: u64 = 52;
 pub const NR_THREAD_JOIN: u64 = 53;
 pub const NR_THREAD_EXIT: u64 = 54;
@@ -265,11 +265,7 @@ pub fn clock_sleep_until(deadline_ns: i64) -> i64 {
 /// access; requests over 64 KiB return [`EINVAL`].
 #[inline]
 pub fn random_bytes(buf: &mut [u8]) -> i64 {
-    arch::syscall2(
-        NR_RANDOM_BYTES,
-        buf.as_mut_ptr() as u64,
-        buf.len() as u64,
-    )
+    arch::syscall2(NR_RANDOM_BYTES, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
 // --- Hito 3: console + VGA service ---------------------------------------
@@ -672,11 +668,7 @@ pub fn munmap(ptr: core::ptr::NonNull<u8>, len: usize) -> i64 {
 /// padded backing mapping; calling [`munmap`] with the returned pointer and
 /// the original `len` releases the whole backing extent. Errors match `mmap`.
 #[inline]
-pub fn mem_map_aligned(
-    len: usize,
-    align: u64,
-    flags: u64,
-) -> Result<core::ptr::NonNull<u8>, i64> {
+pub fn mem_map_aligned(len: usize, align: u64, flags: u64) -> Result<core::ptr::NonNull<u8>, i64> {
     let ret = arch::syscall3(NR_MEM_MAP_ALIGNED, len as u64, align, flags);
     if ret < 0 {
         return Err(ret);
@@ -1002,6 +994,56 @@ pub fn ipc_recv(buf: &mut [u8]) -> i64 {
 #[inline]
 pub fn ipc_close() -> i64 {
     arch::syscall0(NR_IPC_CLOSE)
+}
+
+/// Create a thread in the calling process. `stack_top` is the aligned
+/// one-past-end of a caller-owned user stack and `tls` its nonzero aligned FS
+/// base. The new thread starts with `arg` in `rdi`, shares the process CR3,
+/// and first runs at a yield, park, or PIT preemption point.
+#[inline]
+pub fn thread_create(entry: u64, arg: u64, stack_top: u64, tls: u64) -> i64 {
+    arch::syscall4(NR_THREAD_CREATE, entry, arg, stack_top, tls)
+}
+
+/// Wait for one process-local tid and write its exit code exactly once.
+/// Unknown, foreign, self, and already-reaped tids return `EINVAL`; a bad
+/// output pointer returns `EFAULT` without consuming the exit status.
+#[inline]
+pub fn thread_join(tid: u32, code_out: &mut i64) -> i64 {
+    arch::syscall2(NR_THREAD_JOIN, u64::from(tid), code_out as *mut i64 as u64)
+}
+
+/// End the calling thread. The last live thread takes the process-exit path.
+/// A correct kernel never returns from this call.
+#[inline]
+pub fn thread_exit(code: i64) -> ! {
+    let _ = arch::syscall1(NR_THREAD_EXIT, code as u64);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Set the calling thread's FS base. The value must be nonzero, 16-byte
+/// aligned, and inside the user address range; rejection changes no state.
+#[inline]
+pub fn tls_set(base: u64) -> i64 {
+    arch::syscall1(NR_TLS_SET, base)
+}
+
+/// Park on a shared user word while it equals `expected`. A changed value or
+/// explicit wake returns `0`; `timeout_ns == 0` means no deadline, and a real
+/// timeout returns `EAGAIN`. An indefinite wait with no runnable sibling is
+/// refused with `EINVAL` instead of permanently parking the machine.
+#[inline]
+pub fn futex_wait(uaddr: *mut u32, expected: u32, timeout_ns: u64) -> i64 {
+    arch::syscall3(NR_FUTEX_WAIT, uaddr as u64, u64::from(expected), timeout_ns)
+}
+
+/// Wake at most `count` threads waiting on `uaddr` in this process and return
+/// the number actually woken. `count == 0` is `EINVAL`; `u32::MAX` wakes all.
+#[inline]
+pub fn futex_wake(uaddr: *const u32, count: u32) -> i64 {
+    arch::syscall2(NR_FUTEX_WAKE, uaddr as u64, u64::from(count))
 }
 
 /// The one piece of unsafe in this crate: the raw `int 0x80` wrappers.
