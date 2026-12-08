@@ -32,6 +32,7 @@ mod gpui;
 mod legacy;
 mod pipe;
 mod surface;
+mod threads;
 mod window;
 
 const RESP_CAP: usize = 1024;
@@ -107,6 +108,7 @@ pub extern "C" fn main() -> ! {
     gpui::prove();
     net_proof();
     pipe::prove();
+    threads::prove();
     events::prove();
     sys::exit(0)
 }

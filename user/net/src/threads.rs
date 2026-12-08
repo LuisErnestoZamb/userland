@@ -1,0 +1,219 @@
+//! D6 + UAL-8: two-context preemptive scheduling, TLS, futex, and join proof.
+//!
+//! Main and the worker first spin without syscalls. Only a PIT-driven thread
+//! switch can let the worker publish STAGE and then let main observe it. The
+//! second half uses a futex handoff, join-once, and the finite/no-progress
+//! timeout paths. Every spin is bounded so a broken scheduler fails the lane
+//! instead of hanging it.
+
+use userlib as sys;
+
+use super::{die, expect};
+
+const STACK_BYTES: usize = 64 * 1024;
+const TLS_BYTES: usize = 4096;
+const MAX_SPINS: u32 = 50_000_000;
+const MAIN_MARK: u64 = 0x4d41_494e_5f54_4c53;
+const WORKER_MARK: u64 = 0x574f_524b_4552_4c53;
+const FUTEX_VALUE: u32 = 0x5eed_1234;
+const WORKER_EXIT: i64 = 73;
+
+const STAGE: usize = 0;
+const STOP: usize = 1;
+const WORD: usize = 2;
+const STAGE_EMPTY: u32 = 0;
+const STAGE_STARTED: u32 = 1;
+const STAGE_HANDOFF: u32 = 2;
+const STAGE_TLS_ERROR: u32 = 0xdead_0001;
+const STAGE_SPIN_ERROR: u32 = 0xdead_0002;
+
+// One nonzero member keeps the whole object in .data, not .bss. Threads use
+// volatile raw accesses; no overlapping Rust references are manufactured.
+static mut SHARED: [u32; 3] = [1, 0, 0];
+
+fn cell(index: usize) -> *mut u32 {
+    // SAFETY: all callers use one of the three constants above. The resulting
+    // raw pointer is used only for volatile reads/writes or futex validation.
+    unsafe { core::ptr::addr_of_mut!(SHARED).cast::<u32>().add(index) }
+}
+
+fn read(index: usize) -> u32 {
+    // SAFETY: `cell` is in bounds and the shared word is plain u32 storage.
+    unsafe { core::ptr::read_volatile(cell(index)) }
+}
+
+fn write(index: usize, value: u32) {
+    // SAFETY: `cell` is in bounds and writable for the whole process lifetime.
+    unsafe { core::ptr::write_volatile(cell(index), value) };
+}
+
+fn fs_slot() -> u64 {
+    let value: u64;
+    // SAFETY: this reads eight bytes at FS:0. The selected thread's base was
+    // installed by the kernel and names one live 4 KiB mapping owned by it.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, qword ptr fs:[0]",
+            out(reg) value,
+            options(nostack, preserves_flags, readonly)
+        )
+    };
+    value
+}
+
+extern "C" fn worker(tls_base: u64) -> ! {
+    if fs_slot() != WORKER_MARK {
+        write(STAGE, STAGE_TLS_ERROR);
+        let _ = sys::futex_wake(cell(WORD), 1);
+        sys::thread_exit(90);
+    }
+    // The pointer is passed only to cross-check the base used by this proof;
+    // FS:0 itself is the load-bearing observation above.
+    if tls_base == 0 {
+        sys::thread_exit(91);
+    }
+    write(STAGE, STAGE_STARTED);
+
+    // No syscall in this loop: main can set STOP only if the tick preempts us.
+    let mut spins = 0u32;
+    while read(STOP) == 0 && spins < MAX_SPINS {
+        core::hint::spin_loop();
+        spins = spins.saturating_add(1);
+    }
+    if read(STOP) == 0 {
+        write(STAGE, STAGE_SPIN_ERROR);
+        let _ = sys::futex_wake(cell(WORD), 1);
+        sys::thread_exit(92);
+    }
+
+    write(WORD, FUTEX_VALUE);
+    write(STAGE, STAGE_HANDOFF);
+    let _ = sys::futex_wake(cell(WORD), 1);
+    sys::thread_exit(WORKER_EXIT);
+}
+
+pub fn prove() {
+    expect(sys::tls_set(0) == sys::EINVAL, b"zero TLS base accepted");
+    expect(
+        sys::tls_set(3) == sys::EINVAL,
+        b"misaligned TLS base accepted",
+    );
+    expect(
+        sys::futex_wake(cell(WORD), 0) == sys::EINVAL,
+        b"zero-count futex wake accepted",
+    );
+    expect(
+        sys::futex_wait(0xdead_beef as *mut u32, 0, 1) == sys::EFAULT,
+        b"bad futex pointer accepted",
+    );
+
+    let main_tls = match sys::mmap(TLS_BYTES) {
+        Ok(ptr) => ptr,
+        Err(_) => die(b"main TLS mapping refused"),
+    };
+    // SAFETY: main_tls names a fresh 4 KiB writable mapping and u64 is aligned.
+    unsafe { (main_tls.as_ptr().cast::<u64>()).write(MAIN_MARK) };
+    expect(
+        sys::tls_set(main_tls.as_ptr() as u64) == 0 && fs_slot() == MAIN_MARK,
+        b"main TLS publication",
+    );
+
+    let worker_stack = match sys::mmap(STACK_BYTES) {
+        Ok(ptr) => ptr,
+        Err(_) => die(b"worker stack mapping refused"),
+    };
+    let worker_tls = match sys::mmap(TLS_BYTES) {
+        Ok(ptr) => ptr,
+        Err(_) => die(b"worker TLS mapping refused"),
+    };
+    // SAFETY: worker_tls names a fresh 4 KiB writable mapping and u64 aligned.
+    unsafe { (worker_tls.as_ptr().cast::<u64>()).write(WORKER_MARK) };
+    write(STAGE, STAGE_EMPTY);
+    write(STOP, 0);
+    write(WORD, 0);
+
+    let stack_top = worker_stack.as_ptr() as u64 + STACK_BYTES as u64;
+    let tid = sys::thread_create(
+        worker as *const () as usize as u64,
+        worker_tls.as_ptr() as u64,
+        stack_top,
+        worker_tls.as_ptr() as u64,
+    );
+    expect(tid > 0, b"thread_create refused valid context");
+
+    // No syscall in this loop: only PIT preemption lets the worker start, then
+    // lets main resume while the worker remains in its own syscall-free spin.
+    let mut spins = 0u32;
+    while read(STAGE) == STAGE_EMPTY && spins < MAX_SPINS {
+        core::hint::spin_loop();
+        spins = spins.saturating_add(1);
+    }
+    expect(
+        read(STAGE) == STAGE_STARTED,
+        b"PIT did not switch both threads",
+    );
+    expect(fs_slot() == MAIN_MARK, b"main TLS base was not restored");
+    write(STOP, 1);
+
+    expect(
+        sys::futex_wait(cell(WORD), 0, 1_000_000_000) == 0,
+        b"futex handoff did not wake main",
+    );
+    expect(read(WORD) == FUTEX_VALUE, b"futex handoff value");
+    expect(
+        read(STAGE) == STAGE_HANDOFF,
+        b"worker did not finish handoff",
+    );
+    expect(
+        fs_slot() == MAIN_MARK,
+        b"main TLS base changed across futex",
+    );
+
+    let mut code = -1i64;
+    expect(
+        sys::thread_join(tid as u32, &mut code) == 0,
+        b"thread_join failed",
+    );
+    expect(code == WORKER_EXIT, b"wrong worker exit code");
+    expect(
+        sys::thread_join(tid as u32, &mut code) == sys::EINVAL,
+        b"thread joined twice",
+    );
+    expect(
+        sys::thread_join(0, &mut code) == sys::EINVAL,
+        b"self join accepted",
+    );
+    expect(
+        sys::thread_join(u32::MAX, &mut code) == sys::EINVAL,
+        b"foreign tid accepted",
+    );
+    expect(
+        sys::munmap(worker_stack, STACK_BYTES) == 0,
+        b"worker stack unmap",
+    );
+    expect(sys::munmap(worker_tls, TLS_BYTES) == 0, b"worker TLS unmap");
+    sys::write_str("USER_THREAD_OK\n");
+
+    // No runnable sibling remains: the finite path must reach EAGAIN, while
+    // the indefinite no-progress case must be refused instead of hanging.
+    let started = sys::time();
+    expect(
+        sys::futex_wait(cell(WORD), FUTEX_VALUE, 20_000_000) == sys::EAGAIN,
+        b"futex timeout did not return EAGAIN",
+    );
+    let elapsed = sys::time().saturating_sub(started);
+    expect((20..220).contains(&elapsed), b"futex timeout elapsed bound");
+    expect(
+        sys::futex_wait(cell(WORD), FUTEX_VALUE, 0) == sys::EINVAL,
+        b"indefinite no-progress wait accepted",
+    );
+    expect(
+        sys::futex_wait(cell(WORD), FUTEX_VALUE ^ 1, 0) == 0,
+        b"futex value-mismatch fast path",
+    );
+    expect(
+        sys::futex_wake(cell(WORD), u32::MAX) == 0,
+        b"empty futex wake count",
+    );
+    sys::write_str("USER_FUTEX_OK\n");
+}
