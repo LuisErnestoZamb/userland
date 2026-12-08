@@ -311,43 +311,19 @@ pub fn paint_gpui(
     canvas: &mut user_gpui::Canvas<'_>,
     bounds: user_gpui::Bounds<user_gpui::Pixels>,
 ) {
-    use user_gpui::{Point, Rect, Rgba, Size, px};
+    use user_gpui::{Point, Rect, Size, px, text, widgets};
     init();
-    const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
-    const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
-    const HDR_BG: Rgba = Rgba::rgb(0x2E, 0x6D, 0xA4);
-    const INPUT_BG: Rgba = Rgba::rgb(0x40, 0xC0, 0xFF);
-    const INPUT_FG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
 
-    canvas.fill_rect(bounds, BG);
-    canvas.fill_rect(
-        Rect {
-            origin: Point { x: px(0), y: px(0) },
-            size: Size {
-                width: bounds.size.width,
-                height: px(10),
-            },
-        },
-        HDR_BG,
-    );
-    let _ = canvas.draw_text(
-        Point { x: px(2), y: px(1) },
-        "terminal  help echo uptime ping resolve",
-        FG,
-        HDR_BG,
-        1,
-    );
-
+    canvas.fill_rect(bounds, widgets::SUNKEN);
+    let body_top = widgets::title_bar(canvas, bounds, widgets::Icon::Terminal, "Terminal", "READY");
     let this = terminal();
-    // Render output lines (simple wrapping by bytes, fixed 8px glyph advance).
-    let max_cols = ((bounds.size.width.0.max(1) - 4) / 8).max(1) as usize;
-    let line_h = 10i32;
-    let top_y = 12i32;
-    let bottom_reserve = 12i32;
-    let avail_h = (bounds.size.height.0 - top_y - bottom_reserve).max(line_h);
-    let max_lines = (avail_h / line_h).max(1) as usize;
 
-    // Collect last max_lines wrapped rows from output into a small ring.
+    // Output: simple byte wrapping at the measured average column width.
+    let scroll_top = body_top + widgets::PAD;
+    let body_bottom = bounds.size.height.0 - widgets::BAR_H - widgets::GAP;
+    let max_lines = ((body_bottom - scroll_top) / text::LINE_HEIGHT).max(1) as usize;
+    let max_cols = ((bounds.size.width.0 - 2 * widgets::PAD - 6) / 7).max(8) as usize;
+
     let mut ring: [[u8; 96]; 24] = [[b' '; 96]; 24];
     let mut ring_len: [usize; 24] = [0; 24];
     let mut ring_n: usize = 0;
@@ -403,61 +379,36 @@ pub fn paint_gpui(
         if len == 0 {
             continue;
         }
-        // draw_text takes &str; our bytes are ascii
         if let Ok(s) = core::str::from_utf8(&ring[idx][..len]) {
-            let _ = canvas.draw_text(
+            canvas.draw_text_sized(
                 Point {
-                    x: px(2),
-                    y: px(top_y + (i as i32) * line_h),
+                    x: px(bounds.origin.x.0 + widgets::PAD),
+                    y: px(bounds.origin.y.0 + scroll_top + (i as i32) * text::LINE_HEIGHT),
                 },
                 s,
-                FG,
-                BG,
-                1,
+                widgets::TERMINAL_TEXT,
+                widgets::SUNKEN,
+                text::BODY_PX,
             );
         }
     }
-
-    // Input line at bottom.
-    let input_y = bounds.size.height.0 - 10;
-    canvas.fill_rect(
+    widgets::scrollbar(
+        canvas,
         Rect {
             origin: Point {
-                x: px(0),
-                y: px(input_y),
+                x: bounds.origin.x,
+                y: px(bounds.origin.y.0 + body_top),
             },
             size: Size {
                 width: bounds.size.width,
-                height: px(10),
+                height: px(bounds.size.height.0 - body_top - widgets::BAR_H),
             },
         },
-        INPUT_BG,
+        total,
+        max_lines,
+        0,
     );
-    let _ = canvas.draw_text(
-        Point {
-            x: px(2),
-            y: px(input_y + 1),
-        },
-        "$ ",
-        INPUT_FG,
-        INPUT_BG,
-        1,
-    );
-    let avail = max_cols.saturating_sub(2);
-    let start = this.input_len.saturating_sub(avail);
-    let ilen = (this.input_len - start).min(avail);
-    if ilen > 0 {
-        if let Ok(s) = core::str::from_utf8(&this.input[start..start + ilen]) {
-            let _ = canvas.draw_text(
-                Point {
-                    x: px(18),
-                    y: px(input_y + 1),
-                },
-                s,
-                INPUT_FG,
-                INPUT_BG,
-                1,
-            );
-        }
-    }
+
+    let value = core::str::from_utf8(&this.input[..this.input_len]).unwrap_or("");
+    widgets::input_bar(canvas, bounds, "$", value, widgets::State::Normal);
 }

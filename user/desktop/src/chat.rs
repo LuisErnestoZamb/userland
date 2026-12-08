@@ -629,66 +629,55 @@ pub fn render(screen: &Screen) {
 }
 
 /// G5: render the chat tab into a GPUI canvas (no VGA cells).
+///
+/// Visual modernization: antialiased text through `fontkit`, the ratified
+/// theme's surfaces, a toolbar with an icon and a status chip, a sunken input
+/// field with an accent prompt marker and a primary send button, and a
+/// proportional scrollbar. The semantic chat state (scrollback, input, model,
+/// busy) is unchanged.
 pub fn paint_gpui(
     canvas: &mut user_gpui::Canvas<'_>,
     bounds: user_gpui::Bounds<user_gpui::Pixels>,
 ) {
-    use user_gpui::{Point, Rect, Rgba, Size, px};
+    use user_gpui::{Point, Rect, Size, px, text, widgets};
     chat().initialize();
-    const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
-    const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
-    const HDR_BG: Rgba = Rgba::rgb(0x2E, 0x6D, 0xA4);
-    const INPUT_BG: Rgba = Rgba::rgb(0x40, 0xC0, 0xFF);
-    const INPUT_FG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
-
-    canvas.fill_rect(bounds, BG);
-    canvas.fill_rect(
-        Rect {
-            origin: Point { x: px(0), y: px(0) },
-            size: Size {
-                width: bounds.size.width,
-                height: px(10),
-            },
-        },
-        HDR_BG,
-    );
-    let _ = canvas.draw_text(Point { x: px(2), y: px(1) }, "chat  model=", FG, HDR_BG, 1);
     let this = chat();
-    // model name (ascii)
-    let mlen = this.config.model_len.min(32);
-    if mlen > 0 {
-        if let Ok(s) = core::str::from_utf8(&this.config.model[..mlen]) {
-            let _ = canvas.draw_text(
-                Point {
-                    x: px(98),
-                    y: px(1),
-                },
-                s,
-                FG,
-                HDR_BG,
-                1,
-            );
-        }
+
+    canvas.fill_rect(bounds, widgets::PANEL);
+    let status = if this.busy { "WAIT" } else { "READY" };
+    let body_top = widgets::title_bar(canvas, bounds, widgets::Icon::Chat, "Chat", status);
+
+    // Model caption (muted, caption size) under the toolbar.
+    let mut sub = [b' '; 48];
+    let mut sub_len = 0usize;
+    for &byte in b"model: " {
+        sub[sub_len] = byte;
+        sub_len += 1;
     }
-    let state = if this.busy { " [waiting]" } else { " [ready]" };
-    let _ = canvas.draw_text(
+    let model_len = this.config.model_len.min(32);
+    sub[sub_len..sub_len + model_len].copy_from_slice(&this.config.model[..model_len]);
+    sub_len += model_len;
+    let model = if model_len == 0 {
+        "model: none"
+    } else {
+        core::str::from_utf8(&sub[..sub_len]).unwrap_or("model: ?")
+    };
+    canvas.draw_text_sized(
         Point {
-            x: px(98 + (mlen as i32) * 8),
-            y: px(1),
+            x: px(bounds.origin.x.0 + widgets::PAD),
+            y: px(bounds.origin.y.0 + body_top + 4),
         },
-        state,
-        FG,
-        HDR_BG,
-        1,
+        model,
+        widgets::MUTED,
+        widgets::PANEL,
+        text::CAPTION_PX,
     );
 
-    // Scrollback (wrapped, tail).
-    let max_cols = ((bounds.size.width.0.max(1) - 4) / 8).max(1) as usize;
-    let line_h = 10i32;
-    let top_y = 12i32;
-    let bottom_reserve = 12i32;
-    let avail_h = (bounds.size.height.0 - top_y - bottom_reserve).max(line_h);
-    let max_lines = (avail_h / line_h).max(1) as usize;
+    // Scrollback: wrapped to the pixel width, tail first, ring of visible rows.
+    let scroll_top = body_top + 22;
+    let body_bottom = bounds.size.height.0 - widgets::BAR_H - widgets::GAP;
+    let max_lines = ((body_bottom - scroll_top) / text::LINE_HEIGHT).max(1) as usize;
+    let max_cols = ((bounds.size.width.0 - 2 * widgets::PAD - 6) / 7).max(8) as usize;
     let mut ring: [[u8; 96]; 24] = [[b' '; 96]; 24];
     let mut ring_len_arr: [usize; 24] = [0; 24];
     let mut ring_n: usize = 0;
@@ -745,59 +734,37 @@ pub fn paint_gpui(
             continue;
         }
         if let Ok(s) = core::str::from_utf8(&ring[idx][..len]) {
-            let _ = canvas.draw_text(
+            canvas.draw_text_sized(
                 Point {
-                    x: px(2),
-                    y: px(top_y + (i as i32) * line_h),
+                    x: px(bounds.origin.x.0 + widgets::PAD),
+                    y: px(bounds.origin.y.0 + scroll_top + (i as i32) * text::LINE_HEIGHT),
                 },
                 s,
-                FG,
-                BG,
-                1,
+                widgets::TEXT,
+                widgets::PANEL,
+                text::BODY_PX,
             );
         }
     }
-
-    // Input line.
-    let input_y = bounds.size.height.0 - 10;
-    canvas.fill_rect(
+    widgets::scrollbar(
+        canvas,
         Rect {
             origin: Point {
-                x: px(0),
-                y: px(input_y),
+                x: bounds.origin.x,
+                y: px(bounds.origin.y.0 + body_top),
             },
             size: Size {
                 width: bounds.size.width,
-                height: px(10),
+                height: px(bounds.size.height.0 - body_top - widgets::BAR_H),
             },
         },
-        INPUT_BG,
+        total,
+        max_lines,
+        this.scroll,
     );
-    let _ = canvas.draw_text(
-        Point {
-            x: px(2),
-            y: px(input_y + 1),
-        },
-        "> ",
-        INPUT_FG,
-        INPUT_BG,
-        1,
-    );
-    let avail = max_cols.saturating_sub(2);
-    let start = this.input_len.saturating_sub(avail);
-    let ilen = (this.input_len - start).min(avail);
-    if ilen > 0 {
-        if let Ok(s) = core::str::from_utf8(&this.input[start..start + ilen]) {
-            let _ = canvas.draw_text(
-                Point {
-                    x: px(18),
-                    y: px(input_y + 1),
-                },
-                s,
-                INPUT_FG,
-                INPUT_BG,
-                1,
-            );
-        }
-    }
+
+    // Input bar: sunken field, accent marker, primary send button.
+    let send = widgets::State::from_pointer(false, false, !this.busy);
+    let value = core::str::from_utf8(&this.input[..this.input_len]).unwrap_or("");
+    widgets::input_bar(canvas, bounds, ">", value, send);
 }

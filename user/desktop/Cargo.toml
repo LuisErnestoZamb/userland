@@ -12,8 +12,10 @@ publish = false
 userlib = { path = "../../userlib" }
 # The ratified AA font stack (packet 50 §6; operator ratification 2026-12-07:
 # fontkit becomes a userland-side shared crate, the D-56 mmpolicy pattern —
-# the repo-root `fontkit` symlink points at the kernel repo's crate).
-fontkit = { path = "../../fontkit" }
+# the repo-root `fontkit` symlink points at the kernel repo's crate). The
+# canonical sibling path keeps one Cargo package identity across both
+# repositories (see user/gpui/Cargo.toml).
+fontkit = { path = "../../../reemplazo/fontkit" }
 # G3 / UAL-10: the GPUI-shaped API (not upstream-compatible) — additive
 # screen-pixel proof window below the console band.
 user-gpui = { path = "../gpui" }

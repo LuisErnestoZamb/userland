@@ -7,8 +7,9 @@ use crate::canvas::Canvas;
 use crate::color::Rgba;
 use crate::element::{Element, ElementId, PaintContext, View};
 use crate::entity::{Context, Entity, EntityId};
-use crate::font::{ASCII_8X8, glyph_row};
+use crate::font::AaFont;
 use crate::geometry::{Bounds, Pixels, Point, Rect, Size, px};
+use crate::text;
 use crate::window::{KeyEvent, MAX_SURFACE, Window, WindowError, classify};
 
 const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
@@ -278,55 +279,85 @@ fn stroke_rect_draws_only_the_original_outline_as_clipped() {
 // --------------------------------------------------------------- draw_text
 
 #[test]
-fn draw_text_paints_the_scene_g_glyph_exactly() {
-    let buffer = with_canvas(200, 150, |canvas| {
+fn draw_text_paints_antialiased_ink_inside_the_run_box() {
+    let buffer = with_canvas(64, 32, |canvas| {
         canvas.clear(BG);
-        assert_eq!(
-            canvas.draw_text(
-                Point {
-                    x: px(12),
-                    y: px(56)
-                },
-                "GPUI",
-                FG,
-                BG,
-                1
-            ),
-            32
-        );
+        let advance = canvas.draw_text(Point { x: px(4), y: px(4) }, "G", FG, BG, 1);
+        assert!(advance > 0, "the font reports an advance");
     });
-    let at = |x: i32, y: i32| buffer[y as usize * 200 + x as usize];
-    assert_eq!(at(12, 56), BG.to_rgb());
-    assert_eq!(at(12, 58), FG.to_rgb());
-    assert_eq!(at(11, 56), BG.to_rgb());
-    assert_eq!(12 * 4 + 56 * 200 * 4, 44_848);
-    assert_eq!(12 * 4 + 58 * 200 * 4, 46_448);
+    let mut solid = 0;
+    let mut partial = 0;
+    for y in 4..(4 + text::LINE_HEIGHT) {
+        for x in 4..28 {
+            let pixel = buffer[(y as usize) * 64 + x as usize];
+            if pixel == FG.to_rgb() {
+                solid += 1;
+            } else if pixel != BG.to_rgb() {
+                partial += 1;
+            }
+        }
+    }
+    assert!(solid > 0, "the glyph has fully covered pixels");
+    assert!(
+        partial > 0,
+        "coverage between 0 and 255 must blend (this is the AA proof)"
+    );
 }
 
 #[test]
-fn non_ascii_and_control_characters_render_as_question() {
-    let reference = with_canvas(64, 16, |canvas| {
+fn draw_text_fills_its_own_background_box() {
+    // A reverse-video cursor cell is one draw_text(fg=CUR_FG, bg=CUR_BG) call,
+    // so the run's line box must be opaque in `bg` even over a different fill.
+    let buffer = with_canvas(40, 24, |canvas| {
+        canvas.clear(PANEL);
+        canvas.draw_text(Point { x: px(2), y: px(2) }, "i", FG, BG, 1);
+    });
+    assert_eq!(buffer[3 * 40 + 3], BG.to_rgb(), "box above the glyph ink");
+    assert_eq!(buffer[0], PANEL.to_rgb(), "outside the run stays untouched");
+}
+
+#[test]
+fn draw_text_advance_matches_the_font_measurement() {
+    let mut probe: [u32; 0] = [];
+    let measured = Canvas::new(&mut probe, Size::default()).measure_text("GPUI", 1);
+    let mut advance = 0;
+    with_canvas(80, 32, |canvas| {
+        advance = canvas.draw_text(Point { x: px(0), y: px(0) }, "GPUI", FG, BG, 1);
+    });
+    assert_eq!(advance, measured);
+    assert!(advance > 0);
+}
+
+#[test]
+fn non_control_characters_render_their_own_glyph() {
+    // The Latin-1 subset covers `é`, so it is drawn as itself rather than
+    // normalized to `?` the way the 8×8 table had to.
+    let question = with_canvas(32, 24, |canvas| {
         canvas.draw_text(Point { x: px(0), y: px(0) }, "?", FG, BG, 1);
     });
-    let non_ascii = with_canvas(64, 16, |canvas| {
+    let e_acute = with_canvas(32, 24, |canvas| {
         canvas.draw_text(Point { x: px(0), y: px(0) }, "é", FG, BG, 1);
     });
-    let control = with_canvas(64, 16, |canvas| {
+    assert_ne!(question, e_acute);
+    let control = with_canvas(32, 24, |canvas| {
         canvas.draw_text(Point { x: px(0), y: px(0) }, "\u{7}", FG, BG, 1);
     });
-    assert_eq!(reference, non_ascii);
-    assert_eq!(reference, control);
+    assert_eq!(question, control, "control codepoints fall back to '?'");
 }
 
 #[test]
-fn draw_text_truncates_an_overlong_run_and_stops_advance() {
+fn draw_text_clips_paint_but_reports_the_full_advance() {
+    let mut probe: [u32; 0] = [];
+    let expected = Canvas::new(&mut probe, Size::default()).measure_text("ABCDEFGH", 1);
     let buffer = with_canvas(32, 8, |canvas| {
         assert_eq!(
             canvas.draw_text(Point { x: px(0), y: px(0) }, "ABCDEFGH", FG, BG, 1),
-            32
+            expected
         );
     });
     assert_eq!(buffer.len(), 32 * 8);
+    // The canvas is smaller than the run: painting is clipped, never a panic
+    // and never a write past the backing slice.
     let mut backing = vec![0u32; 32 * 8];
     assert_eq!(
         Canvas::new(&mut backing, size(32, 8)).draw_text(
@@ -336,59 +367,41 @@ fn draw_text_truncates_an_overlong_run_and_stops_advance() {
             BG,
             1,
         ),
-        32
+        {
+            let mut empty: [u32; 0] = [];
+            Canvas::new(&mut empty, Size::default()).measure_text("AAAAAAAAAAAAAAAA", 1)
+        }
     );
 }
 
 #[test]
-fn draw_text_scale_clamps_and_replicates_pixels() {
-    for (requested, expected) in [(0, 8), (1, 8), (2, 16), (9, 16)] {
+fn draw_text_scale_selects_a_larger_em_size() {
+    let advance = |requested| {
         let mut advance = 0;
-        with_canvas(64, 32, |canvas| {
+        with_canvas(64, 48, |canvas| {
             advance = canvas.draw_text(Point { x: px(0), y: px(0) }, "G", FG, BG, requested);
         });
-        assert_eq!(advance, expected);
-    }
-    let scaled = with_canvas(32, 32, |canvas| {
-        canvas.draw_text(Point { x: px(0), y: px(0) }, "G", FG, BG, 2);
-    });
-    for (x, y) in [(0, 4), (1, 4), (0, 5), (1, 5)] {
-        assert_eq!(scaled[y * 32 + x], FG.to_rgb());
-    }
-    assert_eq!(scaled[4 * 32 + 4], BG.to_rgb());
+        advance
+    };
+    assert_eq!(advance(0), advance(1), "scale 0 clamps to body");
+    assert_eq!(advance(9), advance(2), "scale clamps at 2");
+    assert!(advance(2) > advance(1), "scale 2 is a larger em size");
 }
 
 // -------------------------------------------------------------------- font
 
 #[test]
-fn font_table_shape_and_g_bitmap_are_exact() {
-    assert_eq!(ASCII_8X8.len(), 128);
-    assert!(ASCII_8X8.iter().all(|glyph| glyph.len() == 8));
-    assert_eq!(core::mem::size_of_val(&ASCII_8X8), 1024);
-    assert!(ASCII_8X8[b'?' as usize].iter().any(|&byte| byte != 0));
+fn aa_font_is_the_embedded_subset_with_real_metrics() {
+    let font = AaFont::embedded().expect("the compiled-in subset parses");
+    assert_eq!(font.ascent(text::BODY_PX), 12);
+    assert_eq!(font.descent(text::BODY_PX), 3);
     assert_eq!(
-        ASCII_8X8[b'G' as usize],
-        [0x3C, 0x66, 0x03, 0x03, 0x73, 0x66, 0x7C, 0x00]
+        text::LINE_HEIGHT,
+        font.ascent(text::BODY_PX) + font.descent(text::BODY_PX) + text::LEADING,
+        "the layout constant follows the font, not a copy"
     );
-}
-
-#[test]
-fn glyph_row_returns_exact_msb_left_rows() {
-    assert_eq!(glyph_row(b'G', 0), 0x3C);
-    assert_eq!(glyph_row(b'G', 1), 0x66);
-    assert_eq!(glyph_row(b'G', 2), 0xC0);
-    assert_eq!(glyph_row(b'G', 4), 0xCE);
-}
-
-#[test]
-fn glyph_row_control_and_non_ascii_become_question() {
-    for bad in [0x00u8, 0x07, 0x1F, 0x7F, 0x80, 0xFF] {
-        for row in 0..8u8 {
-            assert_eq!(glyph_row(bad, row), glyph_row(b'?', row));
-        }
-    }
-    assert_eq!(glyph_row(b'?', 8), 0);
-    assert_eq!(glyph_row(b'G', 255), 0);
+    assert!(font.measure("A", text::BODY_PX) > 0);
+    assert_eq!(font.measure("", text::BODY_PX), 0);
 }
 
 // ---------------------------------------------------------------- classify
@@ -601,17 +614,16 @@ fn entry_points_are_constructible_downstream() {
 
 /// The shared scene of the UAL-10 packet §10, painted through the public API
 /// at the proof geometry: a 200 x 150 client, the background, the accent panel
-/// at (8, 8) sized 184 x 40, and the run "GPUI" at (12, 56), scale 1. The four
-/// asserted pixels are the packet's binding read-back offsets; G2 reads them
-/// back from the surface's physical frames and G3 from the screen.
+/// at (8, 8) sized 184 x 40, and the run "GPUI" at (12, 56). The exact fills
+/// stay pinned; the text proof is now antialiased ink inside the run box.
 #[test]
-fn g2_scene_paints_the_four_asserted_pixels_at_the_packet_offsets() {
+fn g2_scene_paints_the_panel_and_antialiased_text() {
     let mut buffer = vec![0u32; 200 * 150];
     {
         let mut canvas = Canvas::new(&mut buffer, size(200, 150));
         canvas.clear(BG);
         canvas.fill_rect(rect(8, 8, 184, 40), PANEL);
-        assert_eq!(
+        assert!(
             canvas.draw_text(
                 Point {
                     x: px(12),
@@ -621,17 +633,27 @@ fn g2_scene_paints_the_four_asserted_pixels_at_the_packet_offsets() {
                 FG,
                 BG,
                 1
-            ),
-            32
+            ) > 0
         );
     }
     let at = |x: usize, y: usize| buffer[y * 200 + x];
-    // The packet's byte offsets are (y * 200 + x) * 4 on this surface.
     assert_eq!((8 * 200 + 8) * 4, 6432);
-    assert_eq!((56 * 200 + 12) * 4, 44_848);
-    assert_eq!((58 * 200 + 12) * 4, 46_448);
     assert_eq!(at(0, 0), BG.to_rgb(), "client background at offset 0");
     assert_eq!(at(8, 8), PANEL.to_rgb(), "panel fill at offset 6432");
-    assert_eq!(at(12, 56), BG.to_rgb(), "G row 0 column 0 is clear");
-    assert_eq!(at(12, 58), FG.to_rgb(), "G row 2 column 0 is set");
+    assert_eq!(at(8, 47), PANEL.to_rgb(), "panel bottom edge");
+    assert_eq!(at(8, 48), BG.to_rgb(), "background below the panel");
+    let mut ink = 0;
+    let mut partial = 0;
+    for y in 56..(56 + text::LINE_HEIGHT) {
+        for x in 12..44 {
+            let pixel = buffer[y as usize * 200 + x as usize];
+            if pixel == FG.to_rgb() {
+                ink += 1;
+            } else if pixel != BG.to_rgb() {
+                partial += 1;
+            }
+        }
+    }
+    assert!(ink > 0, "the run paints solid ink");
+    assert!(partial > 0, "the run is antialiased, not a bitmap");
 }

@@ -3,9 +3,19 @@
 version = 4
 
 [[package]]
+name = "fontkit"
+version = "0.1.0"
+
+[[package]]
+name = "mmpolicy"
+version = "0.1.0"
+
+[[package]]
 name = "user-gpui"
 version = "0.1.0"
 dependencies = [
+ "fontkit",
+ "mmpolicy",
  "userlib",
 ]
 

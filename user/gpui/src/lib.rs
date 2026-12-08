@@ -18,6 +18,8 @@ pub mod element;
 pub mod entity;
 pub mod font;
 pub mod geometry;
+pub mod text;
+pub mod widgets;
 pub mod window;
 
 pub use app::{App, AppContext, Application};
@@ -25,7 +27,7 @@ pub use canvas::Canvas;
 pub use color::Rgba;
 pub use element::{Element, ElementId, PaintContext, View};
 pub use entity::{Context, Entity, EntityContext, EntityId};
-pub use font::{ASCII_8X8, glyph_row};
+pub use font::AaFont;
 pub use geometry::{Bounds, Pixels, Point, Rect, Size, px};
 pub use window::{KeyEvent, Window, WindowError, classify};
 

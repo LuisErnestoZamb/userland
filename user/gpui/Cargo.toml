@@ -9,3 +9,11 @@ publish = false
 
 [dependencies]
 userlib = { path = "../../userlib" }
+# The ratified AA font stack (packet 50 §6; operator ratification 2026-12-07):
+# `fontkit` is the kernel-repo crate reached through the canonical sibling
+# path. The repo-root `fontkit` symlink remains for standalone use, but the
+# manifests use the canonical path so Cargo sees ONE package identity: the
+# kernel workspace's `fontkit` and this one are otherwise a lockfile collision
+# when xtask links both user-tabshell (→ user-gpui) and its own fontkit.
+fontkit = { path = "../../../reemplazo/fontkit" }
+mmpolicy = { path = "../../../reemplazo/mmpolicy" }

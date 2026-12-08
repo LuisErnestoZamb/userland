@@ -969,39 +969,27 @@ fn valid_path(path: &[u8]) -> bool {
 /// Render the editor content into a GPUI canvas (G4: editor tab uses the
 /// GPUI API in the client area). Pure pixel painting over the editor's own
 /// gap-buffer state; no VGA cell writes.
+///
+/// Visual modernization: antialiased text through `fontkit`, a toolbar with
+/// an icon and a mode chip, a selection band on the cursor line, a proportional
+/// scrollbar and a status bar. The editor's I4 open/save semantics and its
+/// cursor/scroll state are unchanged.
 pub fn paint_gpui(
     canvas: &mut user_gpui::Canvas<'_>,
     bounds: user_gpui::Bounds<user_gpui::Pixels>,
 ) {
-    use user_gpui::{Point, Rect, Rgba, Size, px};
+    use user_gpui::{Point, Rect, Size, px, text, widgets};
     let ed = editor();
     ed.load();
-    const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
-    const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
-    const HDR_BG: Rgba = Rgba::rgb(0x2E, 0x6D, 0xA4);
-    const CUR_BG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
-    const CUR_FG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
 
-    canvas.fill_rect(bounds, BG);
-    // Header band.
-    canvas.fill_rect(
-        Rect {
-            origin: Point { x: px(0), y: px(0) },
-            size: Size {
-                width: bounds.size.width,
-                height: px(10),
-            },
-        },
-        HDR_BG,
-    );
-    let mut title = [b' '; 7 + PATH_CAP];
-    let mut title_len = 0usize;
-    if append(&mut title, &mut title_len, b"EDITOR ")
-        && append(&mut title, &mut title_len, ed.path())
-        && let Ok(title) = core::str::from_utf8(&title[..title_len])
-    {
-        let _ = canvas.draw_text(Point { x: px(2), y: px(1) }, title, FG, HDR_BG, 1);
-    }
+    canvas.fill_rect(bounds, widgets::SUNKEN);
+    let mode = match ed.mode {
+        Mode::Edit => "EDIT",
+        Mode::Open => "OPEN",
+        Mode::SaveAs => "SAVE AS",
+    };
+    let body_top = widgets::title_bar(canvas, bounds, widgets::Icon::Editor, "Editor", mode);
+    let status_top = widgets::status_bar(canvas, bounds, "Esc: guarda", "I4 open/save");
 
     let doc = scratch();
     let Some(len) = ed.gap.copy_out(doc) else {
@@ -1011,13 +999,10 @@ pub fn paint_gpui(
     let cursor = ed.cursor.min(len);
     let count = scan_lines(&doc[..len]);
     let row = cursor_row(&doc[..len], count, cursor);
-    let (line_start, line_end) = line_span(&doc[..len], count, row);
-    let col = cursor.saturating_sub(line_start).min(line_end - line_start);
 
-    // Visible rows (8px per glyph row, header takes 12px).
-    let top_px = 12i32;
-    let line_h = 8i32;
-    let max_rows = ((bounds.size.height.0 - top_px).max(0) / line_h) as usize;
+    let line_h = text::LINE_HEIGHT;
+    let top_px = body_top + widgets::PAD;
+    let max_rows = ((status_top - top_px) / line_h).max(0) as usize;
     let mut top = ed.top;
     if row < top {
         top = row;
@@ -1025,6 +1010,9 @@ pub fn paint_gpui(
         top = row + 1 - max_rows;
     }
 
+    let x0 = bounds.origin.x.0;
+    let text_x = x0 + widgets::PAD;
+    let width = bounds.size.width.0;
     for visible in 0..max_rows {
         let line = top + visible;
         if line >= count {
@@ -1032,64 +1020,97 @@ pub fn paint_gpui(
         }
         let (ls, le) = line_span(&doc[..len], count, line);
         let line_len = le - ls;
-        let y = px(top_px + (visible as i32) * line_h);
-        // Render up to what fits (200px / 8px = 25 chars).
-        let max_chars = (bounds.size.width.0.max(0) / 8) as usize;
-        let take = line_len.min(max_chars);
-        if take > 0 {
-            // draw_text takes &str; the document is ASCII.
-            if let Ok(text) = core::str::from_utf8(&doc[ls..ls + take]) {
-                let _ = canvas.draw_text(Point { x: px(2), y }, text, FG, BG, 1);
-            }
-        }
-        // Cursor on this line.
-        if line == row && col <= take {
-            let glyph = if cursor < le { doc[cursor] } else { b' ' };
-            let mut one = [0u8; 1];
-            one[0] = glyph;
-            if let Ok(s) = core::str::from_utf8(&one) {
-                let _ = canvas.draw_text(
-                    Point {
-                        x: px(2 + (col as i32) * 8),
-                        y,
+        let y = top_px + (visible as i32) * line_h;
+        let selected = line == row;
+        if selected {
+            widgets::list_row(
+                canvas,
+                Rect {
+                    origin: Point {
+                        x: px(x0),
+                        y: px(y),
                     },
-                    s,
-                    CUR_FG,
-                    CUR_BG,
-                    1,
-                );
+                    size: Size {
+                        width: px(width),
+                        height: px(line_h),
+                    },
+                },
+                true,
+            );
+        }
+        let row_bg = if selected {
+            widgets::ROW
+        } else {
+            widgets::SUNKEN
+        };
+        // draw_text takes &str; the document is ASCII.
+        if let Ok(document) = core::str::from_utf8(&doc[ls..ls + line_len]) {
+            canvas.draw_text_sized(
+                Point {
+                    x: px(text_x),
+                    y: px(y),
+                },
+                document,
+                widgets::TEXT,
+                row_bg,
+                text::BODY_PX,
+            );
+        }
+        // Cursor on this line: a reverse-video glyph, or a caret past the end.
+        if line == row {
+            let col = cursor.saturating_sub(ls).min(line_len);
+            let prefix = core::str::from_utf8(&doc[ls..ls + col]).unwrap_or("");
+            let caret_x = text_x + canvas.measure_text(prefix, 1) as i32;
+            if caret_x < x0 + width - 4 {
+                if cursor < le && doc[cursor] != b' ' {
+                    let mut one = [0u8; 1];
+                    one[0] = doc[cursor];
+                    if let Ok(s) = core::str::from_utf8(&one) {
+                        canvas.draw_text_sized(
+                            Point {
+                                x: px(caret_x),
+                                y: px(y),
+                            },
+                            s,
+                            widgets::SUNKEN,
+                            widgets::TEXT,
+                            text::BODY_PX,
+                        );
+                    }
+                } else {
+                    canvas.fill_rect(
+                        Rect {
+                            origin: Point {
+                                x: px(caret_x),
+                                y: px(y + 2),
+                            },
+                            size: Size {
+                                width: px(2),
+                                height: px(line_h - 4),
+                            },
+                        },
+                        widgets::TEXT,
+                    );
+                }
             }
         }
     }
-    // Status line at bottom.
-    let status_y = px(bounds.size.height.0 - 8);
-    canvas.fill_rect(
+
+    widgets::scrollbar(
+        canvas,
         Rect {
             origin: Point {
-                x: px(0),
-                y: status_y,
+                x: bounds.origin.x,
+                y: px(body_top),
             },
             size: Size {
                 width: bounds.size.width,
-                height: px(8),
+                height: px(status_top - body_top),
             },
         },
-        HDR_BG,
-    );
-    let status = match ed.mode {
-        Mode::Edit => "Esc guarda",
-        Mode::Open => "OPEN /DOC: Enter abre",
-        Mode::SaveAs => "SAVE AS: Enter guarda",
-    };
-    let _ = canvas.draw_text(
-        Point {
-            x: px(2),
-            y: status_y,
-        },
-        status,
-        FG,
-        HDR_BG,
-        1,
+        count.max(1),
+        max_rows.max(1),
+        top,
     );
 }
 

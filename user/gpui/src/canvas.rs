@@ -1,8 +1,9 @@
 //! Bounds-checked software rasterization over a mapped `0x00RRGGBB` surface.
 
 use crate::color::Rgba;
-use crate::font::glyph_row;
+use crate::font::{AaFont, MAX_TEXT_CHARS};
 use crate::geometry::{Pixels, Point, Rect, Size};
+use crate::text;
 
 /// A bounded software canvas. Primitives clip to the declared extent and every
 /// write is also checked against the backing slice.
@@ -136,8 +137,15 @@ impl<'a> Canvas<'a> {
         );
     }
 
-    /// Draw opaque 8×8 cells. Non-ASCII and control characters become `?`;
-    /// scale clamps to 1..=2. The run stops at the first wholly clipped cell.
+    /// Draw an antialiased text run. `origin` is the top-left of the line box;
+    /// the baseline is derived from the font metrics. The run's own background
+    /// rectangle is filled with `bg` first (so a single-glyph reverse-video
+    /// cursor cell still works), then each glyph's coverage is blended
+    /// source-over into the canvas.
+    ///
+    /// Returns the run's full horizontal advance in pixels. `scale` keeps its
+    /// historical 1..=2 meaning; it now selects an em size instead of a bitmap
+    /// multiplier (see [`crate::text::px_for_scale`]).
     pub fn draw_text(
         &mut self,
         origin: Point<Pixels>,
@@ -146,56 +154,94 @@ impl<'a> Canvas<'a> {
         bg: Rgba,
         scale: u32,
     ) -> u32 {
-        let scale = scale.clamp(1, 2) as i32;
-        let cell_size = 8 * scale;
-        let mut advance = 0u32;
-        for (char_index, character) in text.chars().enumerate() {
-            let offset = i32::try_from(char_index)
-                .unwrap_or(i32::MAX)
-                .saturating_mul(cell_size);
-            let cell_x = origin.x.0.saturating_add(offset);
-            let cell = Rect {
-                origin: Point {
-                    x: Pixels(cell_x),
-                    y: origin.y,
+        self.draw_text_sized(origin, text, fg, bg, text::px_for_scale(scale))
+    }
+
+    /// [`Self::draw_text`] at an explicit em size in pixels.
+    pub fn draw_text_sized(
+        &mut self,
+        origin: Point<Pixels>,
+        text: &str,
+        fg: Rgba,
+        bg: Rgba,
+        px: u8,
+    ) -> u32 {
+        if self.width() <= 0 || self.height() <= 0 {
+            return 0;
+        }
+        let Some(mut raster) = AaFont::embedded() else {
+            return 0;
+        };
+        let ascent = raster.ascent(px);
+        let line = (ascent + raster.descent(px) + text::LEADING).max(1);
+        let mut total = 0i32;
+        for codepoint in text.chars().take(MAX_TEXT_CHARS) {
+            total = total.saturating_add(raster.advance(codepoint, px));
+        }
+        if total > 0 {
+            self.fill_rect(
+                Rect {
+                    origin,
+                    size: Size {
+                        width: Pixels(total),
+                        height: Pixels(line),
+                    },
                 },
-                size: Size {
-                    width: Pixels(cell_size),
-                    height: Pixels(cell_size),
-                },
-            };
-            if cell.intersection(self.clip_rect()).is_none() {
-                break;
-            }
-            let byte = if character.is_ascii() && !character.is_ascii_control() {
-                character as u8
-            } else {
-                b'?'
-            };
-            for row in 0..8u8 {
-                let bits = glyph_row(byte, row);
-                for column in 0..8u8 {
-                    let color = if bits & (0x80 >> column) != 0 { fg } else { bg };
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let x = cell_x
-                                .saturating_add(i32::from(column).saturating_mul(scale))
-                                .saturating_add(dx);
-                            let y = origin
-                                .y
-                                .0
-                                .saturating_add(i32::from(row).saturating_mul(scale))
-                                .saturating_add(dy);
+                bg,
+            );
+        }
+        let mut pen = 0i32;
+        for codepoint in text.chars().take(MAX_TEXT_CHARS) {
+            match raster.rasterize(codepoint, px) {
+                Ok(glyph) => {
+                    let origin_x = origin
+                        .x
+                        .0
+                        .saturating_add(pen)
+                        .saturating_add(i32::from(glyph.left));
+                    let origin_y = origin
+                        .y
+                        .0
+                        .saturating_add(ascent)
+                        .saturating_sub(i32::from(glyph.top));
+                    let width = u32::from(glyph.width);
+                    let height = u32::from(glyph.height);
+                    for row in 0..height {
+                        for col in 0..width {
+                            let coverage = glyph.coverage_at(col as usize, row as usize);
+                            if coverage == 0 {
+                                continue;
+                            }
+                            let x = origin_x.saturating_add(col as i32);
+                            let y = origin_y.saturating_add(row as i32);
                             if let Some(index) = self.index(x, y) {
-                                self.pixels[index] = color.to_rgb();
+                                let destination = self.pixels[index];
+                                self.pixels[index] =
+                                    fontkit::blend_over(coverage, fg.to_rgb(), destination);
                             }
                         }
                     }
+                    pen = pen.saturating_add(glyph.advance_q6 >> 6);
+                }
+                Err(_) => {
+                    // A refusal draws no ink but keeps the run's spacing.
+                    pen = pen.saturating_add(raster.advance(codepoint, px));
                 }
             }
-            advance += cell_size as u32;
         }
-        advance
+        total.max(0) as u32
+    }
+
+    /// Horizontal advance of `text` at a historical `scale`.
+    pub fn measure_text(&self, text: &str, scale: u32) -> u32 {
+        self.measure_text_sized(text, text::px_for_scale(scale))
+    }
+
+    /// Horizontal advance of `text` at an explicit em size.
+    pub fn measure_text_sized(&self, text: &str, px: u8) -> u32 {
+        AaFont::embedded()
+            .map(|font| font.measure(text, px).max(0) as u32)
+            .unwrap_or(0)
     }
 
     pub fn pixel(&self, x: Pixels, y: Pixels) -> Option<u32> {
