@@ -28,10 +28,24 @@ const PANEL: Rgba = Rgba::rgb(0x40, 0xC0, 0xFF);
 
 // The four binding read-back offsets from packet 31 §10, in bytes into the
 // 200x150 32-bit surface: (y * 200 + x) * 4.
+//
+// The two surface probes keep their packet offsets. The two glyph probes moved
+// with D-56's antialiased fontkit text (`216ad27`): the old 8x8 bitmap put ink
+// at (12, 56) and (12, 58), while the DejaVu 13 px G has no coverage before
+// row 58 (its first inked row starts at x=15) and is solid on its stem at
+// (13, 62). The ink probe is therefore exact FG at (13, 62), and (12, 62) is
+// the stem's coverage edge — a genuine partial blend, which is the
+// antialiasing itself, not a tolerance.
 const OFF_BG: u64 = 0;
 const OFF_PANEL: u64 = 6_432;
-const OFF_G_BG: u64 = 44_848;
-const OFF_G_FG: u64 = 46_448;
+// (12, 56): inside the run's own background box, above the ink.
+const OFF_G_BOX_BG: u64 = 44_848;
+// (13, 62): full-coverage ink of the G's stem.
+const OFF_G_INK: u64 = 49_652;
+// (12, 62): the stem's left coverage edge — 0x40 0x45 0x50, i.e. FG blended
+// ~24% over the 0x1E2430 background by `fontkit::blend_over`.
+const OFF_G_EDGE: u64 = 49_648;
+const G_EDGE_PIXEL: u32 = 0x40_4550;
 
 /// The packet §10 scene: background, a 184x40 accent panel at (8, 8), and the
 /// text run "GPUI" at (12, 56) scale 1 (fg on bg).
@@ -66,8 +80,9 @@ impl Element for GpuiScene {
             BG,
             1,
         );
-        // "GPUI" is 4 glyphs * 8 px at scale 1.
-        debug_assert_eq!(advance, 32);
+        // "GPUI" at 13 px (scale 1's em size) advances 29 px, 2026-12-08: the
+        // old 8x8 bitmap's 32 is gone with the bitmap itself.
+        debug_assert_eq!(advance, 29);
         let _ = advance;
     }
 }
@@ -131,16 +146,18 @@ pub fn prove() {
     }
 
     // (4) Read back the four binding pixels from the surface's physical frames
-    // (kernel sample path, not the mapped VA). Four per-pixel 4-byte reads;
-    // a whole-surface buffer would overflow the 16 KiB ring-3 stack.
+    // (kernel sample path, not the mapped VA). Per-pixel 4-byte reads; a
+    // whole-surface buffer would overflow the 16 KiB ring-3 stack.
     let p0 = read_pixel(&window, OFF_BG);
     let p1 = read_pixel(&window, OFF_PANEL);
-    let p2 = read_pixel(&window, OFF_G_BG);
-    let p3 = read_pixel(&window, OFF_G_FG);
+    let p2 = read_pixel(&window, OFF_G_BOX_BG);
+    let p3 = read_pixel(&window, OFF_G_INK);
+    let p4 = read_pixel(&window, OFF_G_EDGE);
     expect(p0 == BG.to_rgb(), b"gpui pixel bg");
     expect(p1 == PANEL.to_rgb(), b"gpui pixel panel");
-    expect(p2 == BG.to_rgb(), b"gpui pixel g bg");
-    expect(p3 == FG.to_rgb(), b"gpui pixel g fg");
+    expect(p2 == BG.to_rgb(), b"gpui pixel g box bg");
+    expect(p3 == FG.to_rgb(), b"gpui pixel g ink");
+    expect(p4 == G_EDGE_PIXEL, b"gpui pixel g edge");
 
     // (5) Present (synchronous; lane timeout is the hang guard). Then destroy.
     if window.present().is_err() {
