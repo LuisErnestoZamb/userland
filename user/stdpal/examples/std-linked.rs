@@ -11,6 +11,10 @@ use std::fmt::Write as _;
 use std::string::String;
 use std::vec::Vec;
 
+thread_local! {
+    static TLS_DTOR: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+}
+
 /// Called directly by the fixture-specific `ENTRY(main)` linker command.
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
@@ -29,21 +33,23 @@ pub extern "C" fn main() -> ! {
     sums.insert("sum", sum);
     let selected = sums.get("sum").copied().unwrap_or(0);
     let rendered = format!("{report}{selected}");
+
+    // The stdio seam (patch 0008): `print!`/`eprintln!` reach the console
+    // through `sys::stdio::reemplazo` and the three-register syscall seam.
+    // A ring-3 run of these lines is the battery's proof; the compile/link
+    // gate is this fixture's.
+    println!("std-linked stdout {rendered}");
+    eprintln!("std-linked stderr {rendered}");
+
+    // Registers the `thread_local!` destructor path (patch 0008's
+    // `run_dtors` walks it at exit through `sys::exit`'s reemplazo arm).
+    TLS_DTOR.with(|slot| slot.borrow_mut().push(7));
+
     exit(if rendered == "3,5,8,13,29" { 0 } else { 1 })
 }
 
+/// The real `std` exit path: `std::process::exit` → `sys::exit::exit`'s
+/// reemplazo arm (TLS-destructor walk, then kernel exit syscall 1).
 fn exit(code: i32) -> ! {
-    // SAFETY: syscall 1 is the established ring-3 exit ABI; rdi carries the
-    // status. No pointers or Rust stack operands cross the privilege boundary.
-    unsafe {
-        core::arch::asm!(
-            "int 0x80",
-            in("rax") 1_u64,
-            in("rdi") code as i64,
-            options(nostack),
-        );
-    }
-    loop {
-        core::hint::spin_loop();
-    }
+    std::process::exit(code)
 }

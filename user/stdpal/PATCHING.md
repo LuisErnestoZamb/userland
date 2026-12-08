@@ -12,6 +12,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0004-std-random-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/random` and its `sys/random/reemplazo.rs` backend — a fail-closed `fill_bytes` and an allocation-free `hashmap_random_keys` (**D3b**) |
 | `patches/0005-std-alloc-reemplazo-s1.patch` | the mapping-backed `sys/alloc/reemplazo` implementation over live `mmap`/`munmap`, with the cfg-gated host syscall seam (**D4**) |
 | `patches/0006-std-time-thread-reemplazo-s1.patch` | the **one shared syscall seam** `sys/reemplazo.rs` (D-23), the `target_os = "reemplazo"` arms of `sys/time` and `sys/thread`, their `Instant`/`SystemTime`/`sleep` backends over clock syscalls 42–44, and D4's alloc backend re-pointed at the shared seam (**D5a**) |
+| `patches/0008-std-stdio-tls-reemplazo-s1.patch` | the seam's **three-register** form `reemplazo_syscall3` (still one `int 0x80`, one harness extern — `write`/`read` carry the length in `rdx`), the `target_os = "reemplazo"` arm and `sys/stdio/reemplazo.rs` backend (S1's console `stdin`/`stdout`/`stderr` over syscalls 0/4), `run_dtors` — the TLS-destructor walk `0003` deferred to UAL-8 — with its `pub(crate)` re-export, and `sys/exit`'s reemplazo arm (the walk's process-exit caller, kernel exit 1) |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
@@ -20,7 +21,16 @@ other upstream file, so the sorted order is required. `0006` re-points the
 re-pointed what `0001` introduced), **creates** `sys/reemplazo.rs`,
 `sys/time/reemplazo.rs` and `sys/thread/reemplazo.rs`, and **edits** the three
 dispatch files `sys/mod.rs`, `sys/time/mod.rs` and `sys/thread/mod.rs` — the
-seven-file boundary of packet `35`'s §6.2. The series grows one
+seven-file boundary of packet `35`'s §6.2. `0008` re-points the seam `0006`
+created (the three-register form joins the same trampoline — D-23's "one
+`int 0x80`" rule holds), re-points `0003`'s key backend and dispatch arm,
+**creates** `sys/stdio/reemplazo.rs`, and **edits** `sys/stdio/mod.rs` and
+`sys/exit.rs` — its upstream file set is exactly those six files, and no
+packet had reserved the number (flagged as a plan-S1 slice, not a packet
+slice). **Packet `41`'s `0007` must reuse `reemplazo_syscall3` for
+`futex_wait`'s third argument instead of adding a second trampoline**; if
+`0007` edits the seam or `sys/thread_local` first, `0008` fails to apply
+loudly at prepare time and is regenerated against it. The series grows one
 patch per `std`-port slice; the preparer itself never changed to accommodate
 it.
 
