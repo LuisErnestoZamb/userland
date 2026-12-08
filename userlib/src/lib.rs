@@ -79,6 +79,8 @@ pub const NR_GFX_WAIT_EVENT: u64 = 41;
 pub const NR_CLOCK_MONOTONIC: u64 = 42;
 pub const NR_CLOCK_REALTIME: u64 = 43;
 pub const NR_CLOCK_SLEEP: u64 = 44;
+// D5b — kernel entropy for std's random backend.
+pub const NR_RANDOM_BYTES: u64 = 45;
 /// Fixed size of one ring-3 keyboard/mouse event record.
 pub const EVENT_RECORD_LEN: usize = 16;
 // Socket syscalls for server mode (ABI 67–72, renumbered to avoid spawn_path 61) — one handle per process.
@@ -226,6 +228,19 @@ pub fn clock_realtime_ns() -> i64 {
 #[inline]
 pub fn clock_sleep_until(deadline_ns: i64) -> i64 {
     arch::syscall1(NR_CLOCK_SLEEP, deadline_ns as u64)
+}
+
+/// Fill `buf` from the kernel's seeded ChaCha12 CSPRNG. Returns the byte count
+/// or a negative errno. Entropy is best-effort boot/network jitter: the target
+/// Core2 Duo has no RDRAND/RDSEED. An empty buffer succeeds without a pointer
+/// access; requests over 64 KiB return [`EINVAL`].
+#[inline]
+pub fn random_bytes(buf: &mut [u8]) -> i64 {
+    arch::syscall2(
+        NR_RANDOM_BYTES,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
 }
 
 // --- Hito 3: console + VGA service ---------------------------------------
