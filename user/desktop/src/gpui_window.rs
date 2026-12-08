@@ -1,4 +1,5 @@
 //! G3 / UAL-10: additive GPUI window proof for the desktop.
+//! G4: editor tab renders through the GPUI API in this same client area.
 //!
 //! Opens a 200x150 GPUI-shaped window at (660, 420) below the console band,
 //! paints the packet §10 fixed scene, presents it, and keeps it live so the
@@ -56,6 +57,19 @@ impl Element for GpuiScene {
     }
 }
 
+/// G4: editor content rendered through the GPUI API in the same client area.
+struct EditorScene;
+
+impl Element for EditorScene {
+    fn id(&self) -> ElementId {
+        ElementId::Named("gpui-editor")
+    }
+
+    fn paint(&self, cx: &mut PaintContext<'_>, bounds: Bounds<Pixels>) {
+        crate::editor::paint_gpui(cx.canvas_mut(), bounds);
+    }
+}
+
 fn write_u64_dec(mut value: u64) {
     let mut buf = [b'0'; 20];
     let mut index = buf.len();
@@ -89,6 +103,28 @@ fn log_refusal(prefix: &[u8], errno: i64) {
     sys::write_str(" errno=");
     write_i64(errno);
     sys::write_str("\n");
+}
+
+fn draw_and_present(window: &mut Window, root: &dyn Element, label: &[u8]) -> bool {
+    if let Err(err) = window.draw(root) {
+        match err {
+            user_gpui::WindowError::Refused(errno) => log_refusal(label, errno),
+            _ => {
+                sys::write_str("gpui: window refused: draw\n");
+            }
+        }
+        return false;
+    }
+    if let Err(err) = window.present() {
+        match err {
+            user_gpui::WindowError::Refused(errno) => log_refusal(label, errno),
+            _ => {
+                sys::write_str("gpui: window refused: present\n");
+            }
+        }
+        return false;
+    }
+    true
 }
 
 /// Open, paint, and present the G3 GPUI scene window. The window is kept
@@ -125,23 +161,7 @@ pub fn present() -> Option<Window> {
         }
     };
 
-    if let Err(err) = window.draw(&GpuiScene) {
-        match err {
-            user_gpui::WindowError::Refused(errno) => log_refusal(b"draw", errno),
-            _ => {
-                sys::write_str("gpui: window refused: draw\n");
-            }
-        }
-        let _ = window.close();
-        return None;
-    }
-    if let Err(err) = window.present() {
-        match err {
-            user_gpui::WindowError::Refused(errno) => log_refusal(b"present", errno),
-            _ => {
-                sys::write_str("gpui: window refused: present\n");
-            }
-        }
+    if !draw_and_present(&mut window, &GpuiScene, b"present") {
         let _ = window.close();
         return None;
     }
@@ -149,4 +169,14 @@ pub fn present() -> Option<Window> {
     // satisfiable; the G3 proof itself is the PPM screendump (packet §10).
     sys::write_str("DESKTOP_WINDOW_OK\n");
     Some(window)
+}
+
+/// G4: repaint the live window with editor content (GPUI API in client area).
+pub fn paint_editor(window: &mut Window) {
+    let _ = draw_and_present(window, &EditorScene, b"editor");
+}
+
+/// G4: repaint the live window with the fixed G3 §10 scene.
+pub fn paint_fixed(window: &mut Window) {
+    let _ = draw_and_present(window, &GpuiScene, b"fixed");
 }

@@ -360,7 +360,8 @@ pub extern "C" fn main() -> ! {
     // packet §10 fixed scene. Kept live on main's stack for the screendump.
     // Refusal is loud (errno-named) and never silent; the desktop continues.
     #[cfg(not(feature = "fixture"))]
-    let _gpui_window = gpui_window::present();
+    #[cfg(not(feature = "fixture"))]
+    let mut gpui_win = gpui_window::present();
 
     let started = sys::time().max(0);
     let mut last_activity = started;
@@ -394,6 +395,13 @@ pub extern "C" fn main() -> ! {
             chrome_dirty = true;
         }
         if dirty {
+            #[cfg(not(feature = "fixture"))]
+            if let Some(ref mut win) = gpui_win {
+                match active {
+                    Tab::Editor => crate::gpui_window::paint_editor(win),
+                    _ => crate::gpui_window::paint_fixed(win),
+                }
+            }
             render(&screen, active, &closed, launcher_open, launcher_selection);
             dirty = false;
             #[cfg(not(feature = "fixture"))]

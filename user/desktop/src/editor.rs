@@ -489,6 +489,127 @@ fn cursor_row(doc: &[u8], count: usize, cursor: usize) -> usize {
     row.min(count - 1)
 }
 
+/// Render the editor content into a GPUI canvas (G4: editor tab uses the
+/// GPUI API in the client area). Pure pixel painting over the editor's own
+/// gap-buffer state; no VGA cell writes.
+pub fn paint_gpui(
+    canvas: &mut user_gpui::Canvas<'_>,
+    bounds: user_gpui::Bounds<user_gpui::Pixels>,
+) {
+    use user_gpui::{Point, Rect, Rgba, Size, px};
+    editor().load();
+    const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
+    const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
+    const HDR_BG: Rgba = Rgba::rgb(0x2E, 0x6D, 0xA4);
+    const CUR_BG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
+    const CUR_FG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
+
+    canvas.fill_rect(bounds, BG);
+    // Header band.
+    canvas.fill_rect(
+        Rect {
+            origin: Point { x: px(0), y: px(0) },
+            size: Size {
+                width: bounds.size.width,
+                height: px(10),
+            },
+        },
+        HDR_BG,
+    );
+    let _ = canvas.draw_text(
+        Point { x: px(2), y: px(1) },
+        "EDITOR /NOTES.TXT",
+        FG,
+        HDR_BG,
+        1,
+    );
+
+    let ed = editor();
+    let doc = scratch();
+    let Some(len) = ed.gap.copy_out(doc) else {
+        return;
+    };
+    let len = len.min(doc.len());
+    let cursor = ed.cursor.min(len);
+    let count = scan_lines(&doc[..len]);
+    let row = cursor_row(&doc[..len], count, cursor);
+    let (line_start, line_end) = line_span(&doc[..len], count, row);
+    let col = cursor.saturating_sub(line_start).min(line_end - line_start);
+
+    // Visible rows (8px per glyph row, header takes 12px).
+    let top_px = 12i32;
+    let line_h = 8i32;
+    let max_rows = ((bounds.size.height.0 - top_px).max(0) / line_h) as usize;
+    let mut top = ed.top;
+    if row < top {
+        top = row;
+    } else if max_rows > 0 && row >= top + max_rows {
+        top = row + 1 - max_rows;
+    }
+
+    for visible in 0..max_rows {
+        let line = top + visible;
+        if line >= count {
+            break;
+        }
+        let (ls, le) = line_span(&doc[..len], count, line);
+        let line_len = le - ls;
+        let y = px(top_px + (visible as i32) * line_h);
+        // Render up to what fits (200px / 8px = 25 chars).
+        let max_chars = (bounds.size.width.0.max(0) / 8) as usize;
+        let take = line_len.min(max_chars);
+        if take > 0 {
+            // draw_text takes &str; the document is ASCII.
+            if let Ok(text) = core::str::from_utf8(&doc[ls..ls + take]) {
+                let _ = canvas.draw_text(Point { x: px(2), y }, text, FG, BG, 1);
+            }
+        }
+        // Cursor on this line.
+        if line == row && col <= take {
+            let glyph = if cursor < le { doc[cursor] } else { b' ' };
+            let mut one = [0u8; 1];
+            one[0] = glyph;
+            if let Ok(s) = core::str::from_utf8(&one) {
+                let _ = canvas.draw_text(
+                    Point {
+                        x: px(2 + (col as i32) * 8),
+                        y,
+                    },
+                    s,
+                    CUR_FG,
+                    CUR_BG,
+                    1,
+                );
+            }
+        }
+    }
+    // Status line at bottom.
+    let status_y = px(bounds.size.height.0 - 8);
+    canvas.fill_rect(
+        Rect {
+            origin: Point {
+                x: px(0),
+                y: status_y,
+            },
+            size: Size {
+                width: bounds.size.width,
+                height: px(8),
+            },
+        },
+        HDR_BG,
+    );
+    let _ = canvas.draw_text(
+        Point {
+            x: px(2),
+            y: status_y,
+        },
+        "Esc guarda",
+        FG,
+        HDR_BG,
+        1,
+    );
+}
+
 pub fn init() {
     editor().load();
 }
