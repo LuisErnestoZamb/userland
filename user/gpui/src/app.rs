@@ -68,22 +68,36 @@ impl Application {
     /// Paint once, repaint after each input event, and yield when no event is
     /// waiting. A syscall refusal terminates loudly through the ring-3 runtime.
     ///
-    /// The `_cx` context parameter is reserved for a future context API and is
-    /// not consumed yet; it is kept so the signature stays upstream-shaped.
-    pub fn run(self, mut window: Window, root: &dyn Element, _cx: &mut App) -> ! {
-        if window.draw(root).is_err() || window.present().is_err() {
-            let _ = window.close();
-            userlib::exit(1);
+    /// The window is registered as the app's first entity, so the passed
+    /// context is part of the run loop's lifecycle rather than an inert
+    /// parameter: the loop drives the window through its `Entity` handle, and
+    /// every exit path closes the window before terminating.
+    pub fn run(self, window: Window, root: &dyn Element, cx: &mut App) -> ! {
+        let slot = core::cell::RefCell::new(window);
+        let window = cx.new(&slot, |_| {});
+        if !paint(&window, root) {
+            shutdown(&window);
         }
         loop {
-            if window.poll_event().is_some() {
-                if window.draw(root).is_err() || window.present().is_err() {
-                    let _ = window.close();
-                    userlib::exit(1);
+            if window.update(|window| window.poll_event().is_some()) {
+                if !paint(&window, root) {
+                    shutdown(&window);
                 }
             } else {
                 let _ = userlib::yield_now();
             }
         }
     }
+}
+
+/// Draw and present one frame through the window entity.
+fn paint(window: &Entity<'_, Window>, root: &dyn Element) -> bool {
+    window.update(|window| window.draw(root).is_ok() && window.present().is_ok())
+}
+
+/// Close the window (best effort; the kernel reclaims a dead owner's
+/// registrations anyway) and terminate the process.
+fn shutdown(window: &Entity<'_, Window>) -> ! {
+    let _ = window.update(|window| window.close());
+    userlib::exit(1)
 }

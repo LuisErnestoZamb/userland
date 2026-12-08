@@ -44,7 +44,7 @@ const MIN_CLIENT: Size<Pixels> = Size {
     width: Pixels(76),
     height: Pixels(34),
 };
-const MAX_SURFACE: Size<Pixels> = Size {
+pub(crate) const MAX_SURFACE: Size<Pixels> = Size {
     width: Pixels(1280),
     height: Pixels(800),
 };
@@ -168,8 +168,8 @@ impl Window {
         classify(userlib::key_read())
     }
 
-    /// Destroy and release independently. If either release fails its result is
-    /// preserved, while the other release is still attempted.
+    /// Destroy and release independently: both releases are always attempted,
+    /// and when both fail the window-destroy errno takes precedence.
     pub fn close(&mut self) -> Result<(), WindowError> {
         let destroyed = if self.id == 0 {
             0
