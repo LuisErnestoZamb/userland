@@ -27,10 +27,15 @@ const CHIP_ACTIVE: u32 = 0x2E_6DA4;
 
 /// Pointer state for the shell-owned row. The VGA attributes keep their
 /// established meaning; these states affect only the presented pixels.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChromeState {
     pub hovered_tab: Option<usize>,
     pub pressed_tab: Option<usize>,
+    pub hovered_close: Option<usize>,
+    pub pressed_close: Option<usize>,
+    pub hovered_launcher: bool,
+    pub pressed_launcher: bool,
+    pub launcher_open: bool,
 }
 
 /// `GlyphCache::new()` is deliberately all-zero. The desktop ELF gate refuses
@@ -62,6 +67,11 @@ impl Presenter {
             state: ChromeState {
                 hovered_tab: None,
                 pressed_tab: None,
+                hovered_close: None,
+                pressed_close: None,
+                hovered_launcher: false,
+                pressed_launcher: false,
+                launcher_open: false,
             },
             cache: CacheStorage {
                 elf_data_sentinel: 0xA5,
@@ -255,9 +265,24 @@ fn tab_at_column(col: usize) -> Option<usize> {
 }
 
 fn chrome_background(col: usize, attr: u8, state: ChromeState) -> Option<u32> {
+    if (54..=63).contains(&col) {
+        let base = if state.launcher_open { CHIP_ACTIVE } else { PANEL };
+        return if state.pressed_launcher {
+            Some(mix(base, 0, 18))
+        } else if state.hovered_launcher || state.launcher_open {
+            Some(mix(base, 0xFF_FFFF, 12))
+        } else {
+            None
+        };
+    }
     let tab = tab_at_column(col)?;
     let (base, _) = colors(attr);
-    if state.pressed_tab == Some(tab) {
+    let close = matches!(col, 8 | 19 | 32);
+    if close && state.pressed_close == Some(tab) {
+        Some(mix(base, 0, 25))
+    } else if close && state.hovered_close == Some(tab) {
+        Some(mix(base, 0xFF_6B6B, 35))
+    } else if state.pressed_tab == Some(tab) {
         Some(mix(base, 0, 18))
     } else if state.hovered_tab == Some(tab) {
         Some(mix(base, 0xFF_FFFF, 12))
@@ -394,4 +419,21 @@ pub fn geometry() -> (i32, i32, i32, i32) {
         (this.width + FRAME_EXTRA_WIDTH) as i32,
         (this.height + FRAME_EXTRA_HEIGHT) as i32,
     )
+}
+
+/// Inverse of the presenter's cell layout, with outer edges included and the
+/// right/bottom surface edge excluded. No pointer coordinate can index a cell
+/// outside the 80x25 model.
+pub fn cell_at(x: i32, y: i32) -> Option<(usize, usize)> {
+    let this = presenter();
+    if x < 0 || y < 0 || x >= this.width as i32 || y >= this.height as i32 {
+        return None;
+    }
+    let col = (x as usize).saturating_mul(COLS) / this.width;
+    let row = if (y as usize) < BAR_HEIGHT {
+        0
+    } else {
+        1 + (y as usize - BAR_HEIGHT).saturating_mul(ROWS - 1) / (this.height - BAR_HEIGHT)
+    };
+    Some((col.min(COLS - 1), row.min(ROWS - 1)))
 }

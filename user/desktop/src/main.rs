@@ -15,6 +15,7 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 mod chat;
 mod editor;
 mod http;
+mod launcher;
 #[cfg(not(feature = "fixture"))]
 mod presenter;
 mod terminal;
@@ -75,25 +76,31 @@ impl Tab {
 /// from the real cursor, which is reported here rather than hidden behind a
 /// made-up absolute-position record. Click/hover do not need window dragging.
 #[cfg(not(feature = "fixture"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarHit {
+    Tab(usize),
+    Close(usize),
+    Launcher,
+}
+
+#[cfg(not(feature = "fixture"))]
 struct Pointer {
     x: i32,
     y: i32,
     max_x: i32,
     max_y: i32,
-    surface_width: i32,
     buttons: u32,
 }
 
 #[cfg(not(feature = "fixture"))]
 impl Pointer {
     fn new() -> Self {
-        let (surface_width, _, framebuffer_width, framebuffer_height) = presenter::geometry();
+        let (_, _, framebuffer_width, framebuffer_height) = presenter::geometry();
         Self {
             x: framebuffer_width / 2,
             y: framebuffer_height / 2,
             max_x: framebuffer_width - 1,
             max_y: framebuffer_height - 1,
-            surface_width,
             buttons: 0,
         }
     }
@@ -108,69 +115,169 @@ impl Pointer {
         (!was_down && is_down, was_down && !is_down)
     }
 
-    fn hovered_tab(&self) -> Option<usize> {
+    fn surface_cell(&self) -> Option<(usize, usize)> {
         let (origin_x, origin_y) = presenter::client_origin();
-        let x = self.x - origin_x;
-        let y = self.y - origin_y;
-        if x < 0 || y < 0 || y >= presenter::bar_height() || self.surface_width <= 0 {
+        presenter::cell_at(self.x - origin_x, self.y - origin_y)
+    }
+
+    fn bar_hit(&self) -> Option<BarHit> {
+        let (col, row) = self.surface_cell()?;
+        if row != 0 {
             return None;
         }
-        let col = (i64::from(x) * 80 / i64::from(self.surface_width)) as usize;
-        match col.min(79) {
-            0..=8 => Some(0),
-            9..=19 => Some(1),
-            20..=32 => Some(2),
+        match col {
+            8 => Some(BarHit::Close(0)),
+            19 => Some(BarHit::Close(1)),
+            32 => Some(BarHit::Close(2)),
+            0..=7 => Some(BarHit::Tab(0)),
+            9..=18 => Some(BarHit::Tab(1)),
+            20..=31 => Some(BarHit::Tab(2)),
+            54..=63 => Some(BarHit::Launcher),
             _ => None,
         }
     }
+
+    fn launcher_entry(&self) -> Option<usize> {
+        let (col, row) = self.surface_cell()?;
+        launcher::entry_at_cell(col, row)
+    }
 }
 
-fn chrome(screen: &Screen, active: Tab) {
+fn chrome(screen: &Screen, active: Tab, closed: &[bool; 3], launcher_open: bool) {
     screen.row(0, ATTR_TITLE);
-    let names = [b"chat".as_slice(), b"editor", b"terminal"];
-    let mut x = 0u16;
-    for (index, name) in names.iter().enumerate() {
+    let starts = [0u16, 9, 20];
+    let closes = [8u16, 19, 32];
+    let labels: [&[u8]; 3] = [b" 1:chat ", b" 2:editor ", b" 3:terminal "];
+    for index in 0..labels.len() {
         let attr = if index == active.index() {
             ATTR_INVERSE
         } else {
             ATTR_TITLE
         };
-        let mut label = [b' '; 20];
-        let mut len = 0usize;
-        let _ = util::append(&mut label, &mut len, b" ");
-        let _ = util::append_u64(&mut label, &mut len, (index + 1) as u64);
-        let _ = util::append(&mut label, &mut len, b":");
-        let _ = util::append(&mut label, &mut len, name);
-        let _ = util::append(&mut label, &mut len, b" ");
-        x = screen.text(x, 0, &label[..len], attr);
-        x = screen.text(x, 0, b" ", ATTR_TITLE);
+        screen.text(starts[index], 0, labels[index], attr);
+        screen.cell(
+            closes[index],
+            0,
+            if closed[index] { b' ' } else { b'x' },
+            attr,
+        );
     }
-    if x < screen.cols {
-        screen.text(x, 0, b"Tab/cycle Esc/chat", ATTR_TITLE);
+    screen.text(34, 0, b"Tab/cycle Esc/chat", ATTR_TITLE);
+    screen.text(
+        54,
+        0,
+        b"[launcher]",
+        if launcher_open {
+            ATTR_INVERSE
+        } else {
+            ATTR_TITLE
+        },
+    );
+    // One bounded uptime field: no date service, allocation or locale. The
+    // cell stream changes once per second, independently of pointer motion.
+    let seconds = (sys::time().max(0) / 1000) as u64 % 10_000;
+    screen.text(72, 0, b"up ", ATTR_TITLE);
+    let mut digits = [b'0'; 4];
+    for index in 0..digits.len() {
+        let shift = 3 - index;
+        digits[index] = b'0' + ((seconds / 10u64.pow(shift as u32)) % 10) as u8;
     }
+    screen.text(76, 0, &digits, ATTR_TITLE);
 }
 
-fn render(screen: &Screen, active: Tab) {
+fn render(
+    screen: &Screen,
+    active: Tab,
+    closed: &[bool; 3],
+    launcher_open: bool,
+    launcher_selection: usize,
+) {
     screen.clear();
-    chrome(screen, active);
+    chrome(screen, active, closed, launcher_open);
     match active {
         Tab::Chat => chat::render(screen),
         Tab::Editor => editor::render(screen),
         Tab::Terminal => terminal::render(screen),
+    }
+    if launcher_open {
+        launcher::render(screen, launcher_selection, closed);
     }
     screen.flush();
     #[cfg(not(feature = "fixture"))]
     presenter::present();
 }
 
-fn switch(active: &mut Tab, next: Tab) {
+fn switch(active: &mut Tab, closed: &[bool; 3], next: Tab) {
+    if closed[next.index()] {
+        return;
+    }
     if *active == Tab::Editor && next != Tab::Editor {
         editor::save();
     }
     *active = next;
 }
 
-fn handle_key(active: &mut Tab, key: i64, started: i64) {
+fn next_open(active: Tab, closed: &[bool; 3]) -> Tab {
+    let mut next = active;
+    for _ in 0..3 {
+        next = next.next();
+        if !closed[next.index()] {
+            return next;
+        }
+    }
+    active
+}
+
+fn close_tab(active: &mut Tab, closed: &mut [bool; 3], index: usize) {
+    if index >= closed.len()
+        || closed[index]
+        || closed.iter().filter(|is_closed| !**is_closed).count() <= 1
+    {
+        return;
+    }
+    if index == Tab::Editor.index() {
+        editor::save();
+    }
+    closed[index] = true;
+    if active.index() == index {
+        *active = next_open(*active, closed);
+    }
+}
+
+fn activate_launcher(
+    active: &mut Tab,
+    closed: &mut [bool; 3],
+    launcher_open: &mut bool,
+    selection: &mut usize,
+    index: usize,
+) {
+    let Some(index) = launcher::activate(index, selection, closed) else {
+        return;
+    };
+    if let Some(next) = Tab::from_index(index) {
+        switch(active, closed, next);
+    }
+    *launcher_open = false;
+}
+
+fn handle_key(
+    active: &mut Tab,
+    closed: &mut [bool; 3],
+    launcher_open: &mut bool,
+    launcher_selection: &mut usize,
+    key: i64,
+    started: i64,
+) {
+    if *launcher_open {
+        if let Some(index) = launcher::key(key, launcher_selection) {
+            if index == usize::MAX {
+                *launcher_open = false;
+            } else {
+                activate_launcher(active, closed, launcher_open, launcher_selection, index);
+            }
+        }
+        return;
+    }
     // Digits are tab shortcuts while the app is not accepting numeric text;
     // once a prompt/document is being edited they remain ordinary input (so
     // `ping 10.0.2.2` and numeric notes are actually possible).
@@ -180,12 +287,12 @@ fn handle_key(active: &mut Tab, key: i64, started: i64) {
         Tab::Terminal => !terminal::has_input(),
     };
     if digit_tabs && let Some(next) = Tab::from_digit(key) {
-        switch(active, next);
+        switch(active, closed, next);
         return;
     }
     if key == sys::KEY_TAB {
-        let next = active.next();
-        switch(active, next);
+        let next = next_open(*active, closed);
+        switch(active, closed, next);
         return;
     }
     if key == sys::KEY_ESC {
@@ -193,9 +300,9 @@ fn handle_key(active: &mut Tab, key: i64, started: i64) {
             Tab::Chat => summary(b"esc", started),
             Tab::Editor => {
                 editor::save();
-                switch(active, Tab::Chat);
+                switch(active, closed, Tab::Chat);
             }
-            Tab::Terminal => switch(active, Tab::Chat),
+            Tab::Terminal => switch(active, closed, Tab::Chat),
         }
         return;
     }
@@ -252,6 +359,9 @@ pub extern "C" fn main() -> ! {
     let mut last_activity = started;
     let mut idle_polls = 0u32;
     let mut active = Tab::Chat;
+    let mut closed = [false; 3];
+    let mut launcher_open = false;
+    let mut launcher_selection = 0usize;
     let mut dirty = true;
     #[cfg(not(feature = "fixture"))]
     let mut pointer = Pointer::new();
@@ -259,6 +369,8 @@ pub extern "C" fn main() -> ! {
     let mut chrome_state = presenter::ChromeState::default();
     #[cfg(not(feature = "fixture"))]
     let mut chrome_dirty = false;
+    #[cfg(not(feature = "fixture"))]
+    let mut clock_second = started / 1000;
     loop {
         let now = sys::time().max(0);
         if now.saturating_sub(last_activity) >= IDLE_MS {
@@ -269,8 +381,19 @@ pub extern "C" fn main() -> ! {
             // always gets the full 240 s rather than a scheduler-speed cap.
             summary(b"clock-stuck", started);
         }
+        #[cfg(not(feature = "fixture"))]
+        if now / 1000 != clock_second {
+            clock_second = now / 1000;
+            chrome_dirty = true;
+        }
         if dirty {
-            render(&screen, active);
+            render(
+                &screen,
+                active,
+                &closed,
+                launcher_open,
+                launcher_selection,
+            );
             dirty = false;
             #[cfg(not(feature = "fixture"))]
             {
@@ -279,7 +402,7 @@ pub extern "C" fn main() -> ! {
         }
         #[cfg(not(feature = "fixture"))]
         if chrome_dirty {
-            chrome(&screen, active);
+            chrome(&screen, active, &closed, launcher_open);
             screen.flush();
             presenter::present_chrome();
             chrome_dirty = false;
@@ -300,33 +423,89 @@ pub extern "C" fn main() -> ! {
                 activity = true;
                 match event.kind {
                     1 => {
-                        handle_key(&mut active, i64::from(event.a), started);
+                        handle_key(
+                            &mut active,
+                            &mut closed,
+                            &mut launcher_open,
+                            &mut launcher_selection,
+                            i64::from(event.a),
+                            started,
+                        );
+                        if chrome_state.launcher_open != launcher_open {
+                            chrome_state.launcher_open = launcher_open;
+                            presenter::set_chrome_state(chrome_state);
+                        }
                         dirty = true;
                     }
                     2 => {
                         let (press, release) = pointer.apply(event.a, event.b, event.c);
-                        let hovered = pointer.hovered_tab();
-                        if chrome_state.hovered_tab != hovered {
-                            chrome_state.hovered_tab = hovered;
-                            chrome_dirty = true;
+                        let hit = pointer.bar_hit();
+                        let entry = if launcher_open {
+                            pointer.launcher_entry()
+                        } else {
+                            None
+                        };
+                        if let Some(entry) = entry
+                            && launcher_selection != entry
+                        {
+                            launcher_selection = entry;
+                            dirty = true;
                         }
+                        let mut next_state = chrome_state;
+                        next_state.hovered_tab = match hit {
+                            Some(BarHit::Tab(index)) => Some(index),
+                            _ => None,
+                        };
+                        next_state.hovered_close = match hit {
+                            Some(BarHit::Close(index)) => Some(index),
+                            _ => None,
+                        };
+                        next_state.hovered_launcher = hit == Some(BarHit::Launcher);
                         if press {
-                            chrome_state.pressed_tab = hovered;
-                            chrome_dirty = true;
-                            if let Some(next) = hovered.and_then(Tab::from_index)
-                                && next != active
-                            {
-                                switch(&mut active, next);
+                            next_state.pressed_tab = next_state.hovered_tab;
+                            next_state.pressed_close = next_state.hovered_close;
+                            next_state.pressed_launcher = next_state.hovered_launcher;
+                            if let Some(entry) = entry {
+                                activate_launcher(
+                                    &mut active,
+                                    &mut closed,
+                                    &mut launcher_open,
+                                    &mut launcher_selection,
+                                    entry,
+                                );
                                 dirty = true;
+                            } else {
+                                match hit {
+                                    Some(BarHit::Tab(index)) => {
+                                        if let Some(next) = Tab::from_index(index) {
+                                            launcher_open = false;
+                                            switch(&mut active, &closed, next);
+                                            dirty = true;
+                                        }
+                                    }
+                                    Some(BarHit::Close(index)) => {
+                                        close_tab(&mut active, &mut closed, index);
+                                        dirty = true;
+                                    }
+                                    Some(BarHit::Launcher) => {
+                                        launcher_open = !launcher_open;
+                                        launcher_selection = active.index();
+                                        dirty = true;
+                                    }
+                                    None => {}
+                                }
                             }
                         }
                         if release {
-                            if chrome_state.pressed_tab.take().is_some() {
-                                chrome_dirty = true;
-                            }
+                            next_state.pressed_tab = None;
+                            next_state.pressed_close = None;
+                            next_state.pressed_launcher = false;
                         }
-                        if chrome_dirty {
+                        next_state.launcher_open = launcher_open;
+                        if next_state != chrome_state {
+                            chrome_state = next_state;
                             presenter::set_chrome_state(chrome_state);
+                            chrome_dirty = true;
                         }
                     }
                     _ => {}
@@ -339,7 +518,19 @@ pub extern "C" fn main() -> ! {
         let key = sys::key_read();
         if key != sys::KEY_NONE {
             activity = true;
-            handle_key(&mut active, key, started);
+            handle_key(
+                &mut active,
+                &mut closed,
+                &mut launcher_open,
+                &mut launcher_selection,
+                key,
+                started,
+            );
+            #[cfg(not(feature = "fixture"))]
+            if chrome_state.launcher_open != launcher_open {
+                chrome_state.launcher_open = launcher_open;
+                presenter::set_chrome_state(chrome_state);
+            }
             dirty = true;
         }
         if activity {
