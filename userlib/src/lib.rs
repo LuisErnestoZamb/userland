@@ -112,6 +112,9 @@ pub const NR_SOCK_SEND2: u64 = 70;
 pub const NR_SOCK_RECV2: u64 = 71;
 /// `sock_close2(fd) -> 0` (72) — server-mode close.
 pub const NR_SOCK_CLOSE2: u64 = 72;
+/// `sock_open() -> fd` (73) — allocate this process's server-mode listening
+/// socket (the handle to pass to `sock_bind`). One listener per process.
+pub const NR_SOCK_OPEN: u64 = 73;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -568,6 +571,14 @@ pub fn sock_close(handle: i64) -> i64 {
     arch::syscall1(NR_SOCK_CLOSE, handle as u64)
 }
 
+/// Allocate this process's server-mode listening socket (`73`) and return its
+/// opaque handle, without binding. Pass it to [`sock_bind`], then
+/// [`sock_listen`]. One listener per process; negative errno on refusal.
+#[inline]
+pub fn sock_open() -> i64 {
+    arch::syscall0(NR_SOCK_OPEN)
+}
+
 /// Bind a server-mode socket to an IP and port. `0` on success, negative errno.
 /// Returns `-11` `EAGAIN` if the socket is in use.
 #[inline]
@@ -855,25 +866,23 @@ pub const IPC_CAP: usize = 4 * 1024;
 pub const IPC_TAG: u64 = 0x5000_0000;
 
 /// Number of low PID bits that carry the slot index (the kernel's
-/// `process::PID_SLOT_BITS`). The generation lives in the upper 24 bits and is
-/// deliberately **not** part of an IPC handle.
+/// `process::PID_SLOT_BITS`). The generation lives in the upper 24 bits.
 pub const PID_SLOT_BITS: u32 = 8;
 
 /// Opaque IPC handle for `pid` (kernel `ipc::handle`). The user only ever
 /// passes this value back; it is not a table index, and no user code can
 /// construct an inbox address from it.
 ///
-/// The handle carries the **slot only** — `IPC_TAG | (pid & 0xff)` — exactly
-/// like the kernel's `ipc::handle`, which decodes `handle - IPC_TAG` as a slot
-/// index in `1..MAX_PROCS`. The generation bits of a recycled PID must never
-/// reach the handle: the kernel would read them as a huge slot index and
-/// refuse every send with `EPERM`. This was a real defect — the tab shell's
-/// first app landed on the slot its boot self-test had just recycled, so
-/// every shell→app key forward failed with `EPERM` while the app→shell
-/// direction (the shell is slot 1, generation 0) worked.
+/// Layout (u64): bits [63:32] = generation, bits [31:8] = IPC_TAG,
+/// bits [7:0] = slot. The handle carries **slot + generation** so a stale
+/// handle cannot alias a recycled slot after the original process exited
+/// (the same invariant as every other per-PID table). The kernel rejects a
+/// handle whose generation does not match the live inbox owner.
 #[inline]
 pub fn ipc_handle(pid: u32) -> u64 {
-    IPC_TAG | u64::from(pid & ((1 << PID_SLOT_BITS) - 1))
+    let slot = u64::from(pid & ((1 << PID_SLOT_BITS) - 1));
+    let generation = u64::from(pid >> PID_SLOT_BITS);
+    IPC_TAG | (generation << 32) | slot
 }
 
 /// Spawn a child process from the kernel's one registered user executable.
@@ -899,6 +908,22 @@ pub fn ipc_handle(pid: u32) -> u64 {
 pub fn spawn(path: &[u8], argv: &[u8]) -> i64 {
     arch::syscall4(
         NR_SPAWN,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        argv.as_ptr() as u64,
+        argv.len() as u64,
+    )
+}
+
+/// Spawn a child process from an ELF image resolved by VFS path.
+///
+/// Same argv contract as [`spawn`], but the executable is read from the
+/// mounted filesystem at `path` (syscall 61, `spawn_path`). Returns the child
+/// pid, or a negative errno.
+#[inline]
+pub fn spawn_path(path: &[u8], argv: &[u8]) -> i64 {
+    arch::syscall4(
+        NR_SPAWN_PATH,
         path.as_ptr() as u64,
         path.len() as u64,
         argv.as_ptr() as u64,
