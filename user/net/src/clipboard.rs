@@ -10,7 +10,8 @@
 //! 2. `clip_set(payload)` followed by `clip_get` is **byte-exact**;
 //! 3. a destination smaller than the selection fails closed with `EINVAL` and
 //!    leaves every byte of the buffer untouched (including a zero-length
-//!    destination);
+//!    destination), while a destination of **exactly** the selection's length
+//!    is accepted — the two edges are distinct cases;
 //! 4. an oversized `clip_set` is `EINVAL` **and leaves the selection intact**;
 //! 5. a second `clip_set` replaces the whole selection (no tail from the
 //!    previous one) — the substrate's "set replaces" rule;
@@ -47,6 +48,28 @@ pub fn prove() {
     let n = sys::clip_get(&mut out);
     expect(n == PAYLOAD.len() as i64, b"clip_get length");
     expect(&out[..PAYLOAD.len()] == PAYLOAD, b"clip_get bytes");
+
+    // (2b) The **exact-size** boundary: a destination of exactly the
+    // selection's length is accepted (`cap == staged` is the inclusive edge,
+    // not a refusal) and copies every byte.
+    let mut exact = [SENTINEL; PAYLOAD.len()];
+    let n = sys::clip_get(&mut exact);
+    expect(n == PAYLOAD.len() as i64, b"exact-size clip_get length");
+    expect(&exact[..] == PAYLOAD, b"exact-size clip_get bytes");
+
+    // (2c) **One byte short** is refused and leaves the buffer untouched. This
+    // is the `cap == staged - 1` edge: the kernel must compare the selection
+    // against the destination exactly, or the copy writes past the validated
+    // window (clippy-free review finding on the first slice).
+    let mut one_short = [SENTINEL; PAYLOAD.len() - 1];
+    expect(
+        sys::clip_get(&mut one_short) == sys::EINVAL,
+        b"one-short clip_get accepted",
+    );
+    expect(
+        one_short == [SENTINEL; PAYLOAD.len() - 1],
+        b"one-short clip_get wrote bytes",
+    );
 
     // (3) A too-small destination is refused before any byte is written.
     expect(
