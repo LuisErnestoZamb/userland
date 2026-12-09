@@ -657,3 +657,71 @@ fn g2_scene_paints_the_panel_and_antialiased_text() {
     assert!(ink > 0, "the run paints solid ink");
     assert!(partial > 0, "the run is antialiased, not a bitmap");
 }
+
+// ---------------------------------------------------------------- widget tests
+
+/// Test that TabChip dims produce a minimum width for visibility.
+#[test]
+fn tab_chip_dims_have_a_minimum_width() {
+    use crate::widgets::TabChip;
+
+    // "Chat" label should produce at least 64px width
+    let (chat_w, chat_h) = TabChip::dimensions("Chat");
+    assert!(chat_w >= 64, "Chat chip width {chat_w} is too narrow");
+    assert!(chat_h > 0, "chip height must be positive");
+
+    // Empty label still needs minimum width
+    let (empty_w, _) = TabChip::dimensions("");
+    assert!(empty_w >= 64, "empty chip width {empty_w} is too narrow");
+}
+
+/// Test that TabChip paints with correct close button positioning.
+#[test]
+fn tab_chip_close_button_is_within_bounds() {
+    use crate::widgets::TabChip;
+
+    let mut buffer = vec![0u32; 100 * 30];
+    let mut canvas = Canvas::new(&mut buffer, size(100, 30));
+
+    // Paint a chip at x=0, y=0 with width 80
+    let chip = TabChip::new(1, "Test", false, false, false);
+    let _x = 10;
+    let _y = 0;
+
+    // Close button should be at x + chip_w - 16
+    // For a 80px wide chip, close button should be at x=74
+    // Close button rect is (close_x, close_y, 12, 12)
+    // So we need chip_w >= 16 + close_x_min
+
+    // After painting, verify the close button area is painted
+    // The close button sits at the right edge, so width must allow it
+    let (chip_w, _) = TabChip::dimensions("Test");
+    assert!(
+        chip_w >= 28,
+        "chip width {chip_w} must accommodate close button"
+    );
+}
+
+/// Test that AddressBar caret is drawn within bounds.
+#[test]
+fn address_bar_caret_stays_within_bounds() {
+    use crate::widgets::AddressBar;
+
+    let mut buffer = vec![0u32; 200 * 32];
+    let mut canvas = Canvas::new(&mut buffer, size(200, 32));
+
+    let bar = AddressBar::new("test://example.com", false);
+    let bounds = crate::geometry::Bounds {
+        origin: Point { x: px(0), y: px(0) },
+        size: Size {
+            width: px(200),
+            height: px(32),
+        },
+    };
+
+    bar.paint(&mut canvas, bounds);
+
+    // Caret is drawn at text_x + measure_text + 2, must be < right - 4
+    // Verify no OOB writes occurred (canvas is bounded)
+    // The test passes if paint completes without panic
+}

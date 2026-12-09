@@ -438,15 +438,21 @@ impl<'a> TabChip<'a> {
     }
 
     /// Calculate chip dimensions based on label width.
-    fn dimensions(label: &str) -> (i32, i32) {
+    /// Minimum width ensures icon, label, and close button are all visible.
+    pub fn dimensions(label: &str) -> (i32, i32) {
         // Chip height is fixed; width depends on label
         let chip_h = 28;
         let pad_x = theme::CHIP_PAD_X as i32;
         let icon_w = 14; // Icon placeholder width
         let label_w = label.len() as i32 * 8; // Approximate char width
         let close_w = 20; // Close button width
-        let chip_w = icon_w + 8 + label_w + 4 + close_w + pad_x;
-        (chip_w.saturating_sub(200), chip_h) // Cap at reasonable max
+        // Base width without label (icon + gap + close + padding)
+        let base_w = icon_w + 8 + close_w + pad_x;
+        let chip_w = base_w + label_w;
+        // Minimum width: icon(14) + gap(8) + label(8 for "Chat") + gap(4) + close(20) + padding(10) = 64
+        // Ensure close button is at least 12px from left edge of chip
+        let chip_w = chip_w.max(64);
+        (chip_w, chip_h)
     }
 
     pub fn paint(&self, canvas: &mut Canvas<'_>, x: i32, y: i32) {
@@ -480,18 +486,19 @@ impl<'a> TabChip<'a> {
         // Paint the icon character
         let mut buf = [0u8; 4];
         let icon_str: &str = icon_char.encode_utf8(&mut buf);
+        // CHIP_ACTIVE is #2266aa (blue) - use white TEXT for 4.5:1 contrast
         canvas.draw_text_sized(
             Point {
                 x: Pixels(icon_x),
                 y: Pixels(icon_y),
             },
             icon_str,
-            if self.active { ACCENT } else { TEXT },
+            TEXT,
             bg,
             text::TITLE_PX,
         );
 
-        // Label text
+        // Label text - use TEXT for both states (TEXT clears 4.5:1 on CHIP_ACTIVE)
         let label_x = x + 28;
         let label_y = y + 11;
         canvas.draw_text_sized(
@@ -500,7 +507,7 @@ impl<'a> TabChip<'a> {
                 y: Pixels(label_y),
             },
             self.label,
-            if self.active { TEXT } else { TEXT },
+            TEXT,
             bg,
             text::CAPTION_PX,
         );
@@ -672,17 +679,25 @@ impl<'a> AddressBar<'a> {
             ADDR_BORDER,
         );
 
-        // Magnifier icon placeholder
+        // Magnifier icon position (16x16 icon within address bar)
         let icon_x = bounds.origin.x.0 + 8;
         let icon_y = y + 8;
-        // Simple circle for magnifier
-        for dy in -6i32..=6i32 {
-            let dx = (36i32 - dy * dy).abs();
-            if dx <= 6 {
-                let px = icon_x + 10 + dx;
-                let py = icon_y + dy;
-                if px >= bounds.origin.x.0 && px < right && py >= y && py < y + h {
-                    // Pixel within bounds - skip for now, simplified rendering
+
+        // Magnifier icon: simple circle using stroke
+        let cx = icon_x + 8;
+        let cy = icon_y + 8;
+        let r: i32 = 8;
+        // Draw circle outline
+        for dy in -r..=r {
+            let dx = (r * r - dy * dy).abs() as i32;
+            if dx <= r {
+                // Fill the circle
+                for ddx in -dx..=dx {
+                    let px = cx + ddx;
+                    let py = cy + dy;
+                    if px >= bounds.origin.x.0 && px < right && py >= y && py < y + h {
+                        canvas.fill_rect(rect(px, py, 1, 1), ADDR_BORDER);
+                    }
                 }
             }
         }
