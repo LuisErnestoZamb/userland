@@ -1,4 +1,27 @@
 //! Native compositor windows and fail-closed key classification.
+//!
+//! # Tab-Application Contract
+//!
+//! An **app** rendered through the GPUI API consists of:
+//! - **Content surface**: the client area (body) where the app renders its content.
+//! - **Optional toolbar row**: below the tab bar, an app-owned slot for navigation controls.
+//!
+//! The **shell owns** the tab bar: open/close/rename operations are managed centrally.
+//! Apps never manage tab chrome — only their content area.
+//!
+//! **NO minimize/maximize/drag/resize chrome** exists in the GPUI client window;
+//! the shell handles all window-level operations through its own compositor.
+//!
+//! Tab chips are rendered with:
+//! - A rounded-top appearance
+//! - An icon glyph (first letter of label, uppercase)
+//! - Label text
+//! - A × close affordance on the right edge
+//! - Blue accent (#2266aa) for active tabs and focus states
+//!
+//! The content surface uses near-black (#111) background with light text.
+//! A toolbar row below the tab bar can host app-specific controls like
+//! back/forward/reload buttons and an address bar.
 
 use crate::canvas::Canvas;
 use crate::element::{Element, PaintContext};

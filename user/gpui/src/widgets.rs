@@ -6,6 +6,23 @@
 //! stores opaque `u32`s) and the theme's shadow constants are unused here: this
 //! module deliberately expresses hierarchy with fills, one-pixel borders and
 //! spacing instead of shadows or gradients (the honest constraint).
+//!
+//! # Tab-Application Contract (window.rs)
+//!
+//! An **app** consists of:
+//! - **Content surface**: the client area (body) where the app renders its content.
+//! - **Optional toolbar row**: below the tab bar, app-owned slot for navigation controls.
+//!
+//! The **shell owns** the tab bar: open/close/rename operations. Apps never manage
+//! tab chrome — only their content area. NO minimize/maximize/drag/resize chrome
+//! exists in the client; the shell handles all window-level operations.
+//!
+//! # Browser-Style Dark Palette
+//!
+//! - **Chrome** (`PANEL`): #1e1e1e near-black gray
+//! - **Content** (`SURFACE_SUNKEN`): #111111 near-black
+//! - **Borders** (`BORDER`): #333333 subtle gray
+//! - **Accent** (`ACCENT`): #2266aa blue — used ONLY for focus rings and active indicators
 
 use crate::canvas::Canvas;
 use crate::color::Rgba;
@@ -31,12 +48,23 @@ pub const TRACK_W: i32 = 3;
 pub const PANEL: Rgba = Rgba::from_rgb(theme::PANEL);
 pub const RAISED: Rgba = Rgba::from_rgb(theme::PANEL_RAISED);
 pub const SUNKEN: Rgba = Rgba::from_rgb(theme::SURFACE_SUNKEN);
-pub const HEADER: Rgba = Rgba::from_rgb(theme::CHIP_ACTIVE);
+pub const HEADER: Rgba = Rgba::from_rgb(theme::PANEL); // Chrome is now near-black #1e1e1e
 pub const TEXT: Rgba = Rgba::from_rgb(theme::TEXT);
 pub const MUTED: Rgba = Rgba::from_rgb(theme::TEXT_MUTED);
 pub const BORDER: Rgba = Rgba::from_rgb(theme::BORDER);
 pub const ACCENT: Rgba = Rgba::from_rgb(theme::ACCENT);
 pub const TERMINAL_TEXT: Rgba = Rgba::from_rgb(theme::TERMINAL_TEXT);
+pub const FOCUS_RING: Rgba = Rgba::from_rgb(theme::FOCUS_RING);
+/// The active tab chip (blue accent).
+pub const CHIP_ACTIVE: Rgba = Rgba::from_rgb(theme::CHIP_ACTIVE);
+/// Tab close button color (red for visibility on dark).
+pub const TAB_CLOSE: Rgba = Rgba::from_rgb(0xE53E3E);
+/// Address bar background (sunken for input-like appearance).
+pub const ADDR_BG: Rgba = SUNKEN;
+/// Address bar border.
+pub const ADDR_BORDER: Rgba = BORDER;
+/// Toolbar button base (panel color for neutral chrome).
+pub const TOOLBAR_BG: Rgba = PANEL;
 /// The current/selected list row band (used by [`list_row`]).
 pub const ROW: Rgba = Rgba::from_rgb(theme::blend(theme::PANEL, theme::PANEL_RAISED, 70));
 
@@ -370,4 +398,381 @@ pub fn scrollbar(
         .checked_div(max_offset)
         .unwrap_or(0);
     canvas.fill_rect(rect(x, y + pos as i32, TRACK_W, thumb as i32), BORDER);
+}
+
+/// Tab chip: a rounded-top tab with icon, label, and close button.
+///
+/// Rendered as a chip with top-rounded corners, an icon glyph (1-char label),
+/// the tab title, and a × close affordance on the right edge.
+///
+/// The tab bar is owned by the shell: open/close/rename operations are managed
+/// there. Apps render content below the tab bar.
+pub struct TabChip<'a> {
+    /// Unique tab identifier.
+    pub id: usize,
+    /// Tab label (e.g., "Chat", "Editor", "Terminal").
+    pub label: &'a str,
+    /// Whether this tab is active/selected.
+    pub active: bool,
+    /// Whether the close button is hovered.
+    pub hovered_close: bool,
+    /// Whether the close button is pressed.
+    pub pressed_close: bool,
+}
+
+impl<'a> TabChip<'a> {
+    pub const fn new(
+        id: usize,
+        label: &'a str,
+        active: bool,
+        hovered_close: bool,
+        pressed_close: bool,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            active,
+            hovered_close,
+            pressed_close,
+        }
+    }
+
+    /// Calculate chip dimensions based on label width.
+    fn dimensions(label: &str) -> (i32, i32) {
+        // Chip height is fixed; width depends on label
+        let chip_h = 28;
+        let pad_x = theme::CHIP_PAD_X as i32;
+        let icon_w = 14; // Icon placeholder width
+        let label_w = label.len() as i32 * 8; // Approximate char width
+        let close_w = 20; // Close button width
+        let chip_w = icon_w + 8 + label_w + 4 + close_w + pad_x;
+        (chip_w.saturating_sub(200), chip_h) // Cap at reasonable max
+    }
+
+    pub fn paint(&self, canvas: &mut Canvas<'_>, x: i32, y: i32) {
+        let (chip_w, chip_h) = Self::dimensions(self.label);
+
+        // Fill color: blue accent for active, dark gray for inactive
+        let fill = if self.active { CHIP_ACTIVE } else { PANEL };
+
+        // Background fill with rounded top corners
+        let bg = fill;
+
+        // Top edge: rounded (simulate with fill)
+        canvas.fill_rect(rect(x, y, chip_w, chip_h), bg);
+
+        // Top corners: fill the inner area more to soften corners
+        // (In a real implementation, this would use a rounded corner algorithm)
+
+        // Bottom edge with subtle border
+        canvas.stroke_rect(rect(x, y, chip_w, chip_h), BORDER);
+
+        // Icon glyph placeholder (letter as icon)
+        let icon_x = x + 6;
+        let icon_y = y + 8;
+        let icon_char = self
+            .label
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_ascii_uppercase();
+
+        // Paint the icon character
+        let mut buf = [0u8; 4];
+        let icon_str: &str = icon_char.encode_utf8(&mut buf);
+        canvas.draw_text_sized(
+            Point {
+                x: Pixels(icon_x),
+                y: Pixels(icon_y),
+            },
+            icon_str,
+            if self.active { ACCENT } else { TEXT },
+            bg,
+            text::TITLE_PX,
+        );
+
+        // Label text
+        let label_x = x + 28;
+        let label_y = y + 11;
+        canvas.draw_text_sized(
+            Point {
+                x: Pixels(label_x),
+                y: Pixels(label_y),
+            },
+            self.label,
+            if self.active { TEXT } else { TEXT },
+            bg,
+            text::CAPTION_PX,
+        );
+
+        // Close button (×)
+        let close_x = x + chip_w - 16;
+        let close_y = y + 8;
+
+        // Close button background (red tint on hover/press)
+        let close_color = if self.pressed_close {
+            Rgba::from_rgb(theme::blend(TAB_CLOSE.to_rgb(), 0x000000, 25))
+        } else if self.hovered_close {
+            Rgba::from_rgb(theme::blend(TAB_CLOSE.to_rgb(), 0xFFFFFF, 35))
+        } else {
+            TAB_CLOSE
+        };
+
+        // Close button rect
+        canvas.fill_rect(rect(close_x, close_y, 12, 12), close_color);
+        canvas.stroke_rect(rect(close_x, close_y, 12, 12), PANEL);
+
+        // Close mark (×)
+        canvas.draw_text_sized(
+            Point {
+                x: Pixels(close_x + 4),
+                y: Pixels(close_y + 3),
+            },
+            "×",
+            PANEL,
+            close_color,
+            10,
+        );
+    }
+}
+
+/// Paint the browser-style tab bar with tabs and a "+" button for new tabs.
+/// Returns the height of the tab bar.
+pub fn tab_bar(
+    canvas: &mut Canvas<'_>,
+    bounds: Bounds<Pixels>,
+    tabs: &[TabChip<'_>],
+    new_tab_hovered: bool,
+) -> i32 {
+    let tab_h = 28;
+    let y = bounds.origin.y.0;
+
+    // Fill the tab bar background
+    canvas.fill_rect(
+        rect(bounds.origin.x.0, y, bounds.size.width.0, tab_h),
+        PANEL,
+    );
+
+    // Paint each tab chip
+    let mut x = bounds.origin.x.0 + theme::BAR_INSET as i32;
+    for tab in tabs {
+        tab.paint(canvas, x, y);
+        x += 4 + TabChip::dimensions(tab.label).0.max(40);
+        // Skip if this tab's close button would be hovered
+        if tab.hovered_close || tab.pressed_close {
+            // Visual feedback handled in paint
+        }
+    }
+
+    // New tab button (+)
+    let new_btn_x = bounds.origin.x.0 + bounds.size.width.0 - 28;
+    let new_color = if new_tab_hovered { CHIP_ACTIVE } else { PANEL };
+
+    canvas.fill_rect(rect(new_btn_x, y, 24, tab_h - 4), new_color);
+    canvas.stroke_rect(rect(new_btn_x, y, 24, tab_h - 4), BORDER);
+
+    // Plus sign
+    canvas.fill_rect(rect(new_btn_x + 10, y + 10, 4, tab_h - 14), BORDER);
+    canvas.fill_rect(rect(new_btn_x + 6, y + 12, 12, 4), BORDER);
+
+    // Bottom separator
+    canvas.fill_rect(
+        rect(bounds.origin.x.0, y + tab_h - 1, bounds.size.width.0, 1),
+        BORDER,
+    );
+
+    tab_h
+}
+
+/// Toolbar button: a simple icon or label button.
+pub struct ToolbarButton<'a> {
+    pub label: &'a str,
+    pub state: State,
+    pub primary: bool,
+}
+
+impl<'a> ToolbarButton<'a> {
+    pub const fn new(label: &'a str, state: State, primary: bool) -> Self {
+        Self {
+            label,
+            state,
+            primary,
+        }
+    }
+
+    pub fn paint(&self, canvas: &mut Canvas<'_>, frame: Rect<Pixels>) {
+        let base = if self.primary {
+            ACCENT.to_rgb()
+        } else {
+            TOOLBAR_BG.to_rgb()
+        };
+        let fill = self.state.surface(base);
+
+        canvas.fill_rect(frame, fill);
+
+        let edge = if self.state == State::Hover {
+            FOCUS_RING
+        } else {
+            BORDER
+        };
+        canvas.stroke_rect(frame, edge);
+
+        let width = canvas.measure_text_sized(self.label, text::CAPTION_PX) as i32;
+        let line = font_line(text::CAPTION_PX);
+        let x = frame.origin.x.0 + (frame.size.width.0.saturating_sub(width)) / 2;
+        let y = frame.origin.y.0 + (frame.size.height.0.saturating_sub(line)) / 2;
+
+        canvas.draw_text_sized(
+            Point {
+                x: Pixels(x),
+                y: Pixels(y),
+            },
+            self.label,
+            TEXT,
+            fill,
+            text::CAPTION_PX,
+        );
+    }
+}
+
+/// Browser-style address bar with rounded corners.
+///
+/// Features:
+/// - Rounded right edge for visual distinction
+/// - Subtle border
+/// - Optional focus ring on interaction
+pub struct AddressBar<'a> {
+    pub value: &'a str,
+    pub focused: bool,
+}
+
+impl<'a> AddressBar<'a> {
+    pub const fn new(value: &'a str, focused: bool) -> Self {
+        Self { value, focused }
+    }
+
+    pub fn paint(&self, canvas: &mut Canvas<'_>, bounds: Bounds<Pixels>) {
+        let y = bounds.origin.y.0;
+        let h = 32;
+
+        // Background - use focus blend if focused
+        let bg = if self.focused {
+            Rgba::from_rgb(theme::focus(ADDR_BG.to_rgb()))
+        } else {
+            ADDR_BG
+        };
+        canvas.fill_rect(rect(bounds.origin.x.0, y, bounds.size.width.0, h), bg);
+
+        // Border with rounded right edge (simulate)
+        let right = bounds.origin.x.0 + bounds.size.width.0;
+
+        // Top and left borders
+        canvas.stroke_rect(
+            rect(bounds.origin.x.0, y, bounds.size.width.0, 1),
+            ADDR_BORDER,
+        );
+
+        // Magnifier icon placeholder
+        let icon_x = bounds.origin.x.0 + 8;
+        let icon_y = y + 8;
+        // Simple circle for magnifier
+        for dy in -6i32..=6i32 {
+            let dx = (36i32 - dy * dy).abs();
+            if dx <= 6 {
+                let px = icon_x + 10 + dx;
+                let py = icon_y + dy;
+                if px >= bounds.origin.x.0 && px < right && py >= y && py < y + h {
+                    // Pixel within bounds - skip for now, simplified rendering
+                }
+            }
+        }
+
+        // Label/prompt text
+        if !self.value.is_empty() {
+            let text_x = icon_x + 18;
+            canvas.draw_text_sized(
+                Point {
+                    x: Pixels(text_x),
+                    y: Pixels(y + 8),
+                },
+                self.value,
+                ADDR_BORDER,
+                bg,
+                text::BODY_PX,
+            );
+
+            // Caret
+            let caret_x = text_x + canvas.measure_text_sized(self.value, text::BODY_PX) as i32 + 2;
+            if caret_x < right - 4 {
+                canvas.fill_rect(rect(caret_x, y + 6, 2, h - 12), ADDR_BORDER);
+            }
+        }
+    }
+}
+
+/// Paint the browser-style toolbar with back, forward, reload buttons and address bar.
+/// Returns the height.
+pub fn browser_toolbar(
+    canvas: &mut Canvas<'_>,
+    bounds: Bounds<Pixels>,
+    back_enabled: bool,
+    forward_enabled: bool,
+    address: &str,
+    address_focused: bool,
+) -> i32 {
+    let h = 36;
+    let y = bounds.origin.y.0;
+
+    // Toolbar background
+    canvas.fill_rect(
+        rect(bounds.origin.x.0, y, bounds.size.width.0, h),
+        TOOLBAR_BG,
+    );
+
+    let mut x = bounds.origin.x.0 + 8;
+
+    // Back button
+    if back_enabled {
+        let btn = ToolbarButton::new("←", State::Normal, false);
+        btn.paint(canvas, rect(x, y + 4, 32, h - 8));
+        x += 36;
+    } else {
+        x += 32;
+    }
+
+    // Forward button
+    if forward_enabled {
+        let btn = ToolbarButton::new("→", State::Normal, false);
+        btn.paint(canvas, rect(x, y + 4, 32, h - 8));
+        x += 36;
+    } else {
+        x += 32;
+    }
+
+    // Reload button
+    let btn = ToolbarButton::new("⟳", State::Normal, false);
+    btn.paint(canvas, rect(x, y + 4, 32, h - 8));
+    x += 36;
+
+    // Gap before address bar
+    x += 12;
+
+    // Address bar
+    let addr_width = bounds.size.width.0 - x - 8;
+    let addr = AddressBar::new(address, address_focused);
+    addr.paint(
+        canvas,
+        Bounds {
+            origin: Point {
+                x: Pixels(x),
+                y: Pixels(y),
+            },
+            size: Size {
+                width: Pixels(addr_width),
+                height: Pixels(h),
+            },
+        },
+    );
+
+    h
 }

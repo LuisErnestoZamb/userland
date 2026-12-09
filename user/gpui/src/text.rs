@@ -2,12 +2,14 @@
 //! ratified theme (`mmpolicy/src/theme.rs`) instead of scattered magic
 //! numbers. `draw_text`'s historical `scale` argument maps onto this scale.
 
-pub use mmpolicy::theme::{CAPTION_TEXT_SIZE, UI_TEXT_SIZE};
+pub use mmpolicy::theme::{CAPTION_TEXT_SIZE, TITLE_TEXT_SIZE, UI_TEXT_SIZE};
 
 /// Body/UI text size in pixels (the desktop's chat, editor and terminal).
 pub const BODY_PX: u8 = UI_TEXT_SIZE;
 /// Caption text size (button labels, chips, hints).
 pub const CAPTION_PX: u8 = CAPTION_TEXT_SIZE;
+/// Title text size (window titles, tab labels).
+pub const TITLE_PX: u8 = TITLE_TEXT_SIZE;
 
 /// Leading added below the ascent+descent line box.
 pub const LEADING: i32 = 2;
