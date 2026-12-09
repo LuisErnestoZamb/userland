@@ -28,15 +28,18 @@ pub fn sanitize<'a>(bytes: &[u8], buf: &'a mut [u8]) -> &'a str {
     core::str::from_utf8(&buf[..n]).unwrap_or("?")
 }
 
-/// Fill from the kernel's seeded CSPRNG (syscall 45). A short fill is a
-/// caller bug, never a silent zero key.
-pub fn fill_random(buf: &mut [u8]) {
+/// Fill from the kernel's seeded CSPRNG (syscall 45).
+///
+/// A short fill is a refusal, never a silent zero (or partially random)
+/// secret: the returned error must reach the session's drop path, so the
+/// connection is torn down instead of keyed from a buffer the kernel did
+/// not write. `Result` is `#[must_use]`, so a caller cannot forget it.
+pub fn fill_random(buf: &mut [u8]) -> Result<(), &'static str> {
     let n = sys::random_bytes(buf);
     if n != buf.len() as i64 {
-        // Fail-closed: the caller drops the connection when it sees this
-        // refusal through the wire result. Zero-fill would be worse.
-        buf.fill(0);
+        return Err("kernel CSPRNG returned a short fill");
     }
+    Ok(())
 }
 
 /// Feed `bytes` into the exchange hash as an RFC4251 `string`.

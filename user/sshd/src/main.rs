@@ -125,14 +125,32 @@ fn say_str(s: &str) {
     say(s.as_bytes());
 }
 
+/// Adapt the fallible kernel CSPRNG to `ssh-wire`'s infallible padding
+/// filler. A refusal sets the flag; the caller checks it and drops the
+/// connection, so a short read can never ship a packet built on it.
+fn pad_filler(ok: &mut bool) -> impl FnMut(&mut [u8]) + '_ {
+    move |pad| {
+        if crypto::fill_random(pad).is_err() {
+            *ok = false;
+        }
+    }
+}
+
 /// Frame one plaintext packet and send it.
 fn send_plain(tcp: &Tcp, payload: &[u8]) -> Wire {
     let mut buf = [0u8; 512];
-    let Some(n) =
-        ssh_wire::encode_packet(payload, ssh_wire::BLOCK_SIZE, crypto::fill_random, &mut buf)
-    else {
+    let mut pad_ok = true;
+    let Some(n) = ssh_wire::encode_packet(
+        payload,
+        ssh_wire::BLOCK_SIZE,
+        pad_filler(&mut pad_ok),
+        &mut buf,
+    ) else {
         return Err("outgoing packet does not fit");
     };
+    if !pad_ok {
+        return Err("kernel CSPRNG returned a short fill");
+    }
     tcp.send_all(&buf[..n])
 }
 
@@ -237,15 +255,19 @@ struct Conn<'a, 'b> {
 impl Conn<'_, '_> {
     fn send(&mut self, payload: &[u8]) -> Wire {
         let mut buf = [0u8; 512];
+        let mut pad_ok = true;
         let Some(n) = ssh_wire::seal_packet(
             payload,
-            crypto::fill_random,
+            pad_filler(&mut pad_ok),
             self.tx_dir,
             *self.seq_tx,
             &mut buf,
         ) else {
             return Err("sealed outgoing packet does not fit");
         };
+        if !pad_ok {
+            return Err("kernel CSPRNG returned a short fill");
+        }
         self.tcp.send_all(&buf[..n])?;
         *self.seq_tx += 1;
         Ok(())
@@ -581,9 +603,7 @@ fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<boo
 
     tcp.send_all(ssh_wire::OUR_BANNER)?;
     let mut cookie = [0u8; 16];
-    for word in cookie.chunks_mut(4) {
-        crypto::fill_random(word);
-    }
+    crypto::fill_random(&mut cookie)?;
     let mut kexinit_wire = [0u8; ssh_wire::KEXINIT_WIRE_MAX];
     let kexinit_len = match ssh_wire::encode_kexinit_server(&cookie, &mut kexinit_wire) {
         Some(n) => n,
@@ -644,7 +664,7 @@ fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<boo
         };
         let e_pub = ssh_wire::parse_kexdh_init(payload).map_err(|_| "malformed KEXDH_INIT")?;
         let mut priv_bytes = [0u8; 32];
-        crypto::fill_random(&mut priv_bytes);
+        crypto::fill_random(&mut priv_bytes)?;
         let secret = StaticSecret::from(priv_bytes);
         priv_bytes.fill(0);
         let f = *PublicKey::from(&secret).as_bytes();
@@ -821,6 +841,27 @@ fn serve(fd: i64, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<bool, &
     session(&tcp, host_seed, client_key)
 }
 
+/// Open, bind and listen on this process's one server socket. Every
+/// failure is fatal for the service: a listener that half-came-up cannot
+/// serve, and a silent retry would hide the broken syscall.
+fn listen_once() -> i64 {
+    let handle = sys::sock_open();
+    if handle < 0 {
+        say(b"SSHD_RING3_OPEN_FAIL\n");
+        sys::exit(4);
+    }
+    let ipv4 = [0u8; 4];
+    if sys::sock_bind(handle, &ipv4, LISTEN_PORT) != 0 {
+        say(b"SSHD_RING3_BIND_FAIL\n");
+        sys::exit(5);
+    }
+    if sys::sock_listen(handle, 1) != 0 {
+        say(b"SSHD_RING3_LISTEN_FAIL\n");
+        sys::exit(6);
+    }
+    handle
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
     // SAFETY: single-threaded CPL3 entry; the static is read once at start.
@@ -840,28 +881,32 @@ pub extern "C" fn main() -> ! {
     host_seed.copy_from_slice(&stage[..32]);
     client_key.copy_from_slice(&stage[32..64]);
 
-    let handle = sys::sock_open();
-    if handle < 0 {
-        say(b"SSHD_RING3_OPEN_FAIL\n");
-        sys::exit(4);
-    }
-    let ipv4 = [0u8; 4];
-    if sys::sock_bind(handle, &ipv4, LISTEN_PORT) != 0 {
-        say(b"SSHD_RING3_BIND_FAIL\n");
-        sys::exit(5);
-    }
-    if sys::sock_listen(handle, 1) != 0 {
-        say(b"SSHD_RING3_LISTEN_FAIL\n");
-        sys::exit(6);
-    }
-    say(b"SSHD_RING3_LISTEN_OK\n");
-
+    // One listener lifetime per connection. `sock_accept` hands back the
+    // listener handle and `sock_close2` retires that handle's slot (it
+    // clears `used` and bumps the generation), so the handle is dead after
+    // a session: re-arming it would fail and exit. Re-opening instead gives
+    // the next connection a fresh, owned listener.
+    let mut announced = false;
     loop {
-        let conn = sys::sock_accept(handle);
-        if conn < 0 {
-            sys::yield_now();
-            continue;
+        let handle = listen_once();
+        if !announced {
+            say(b"SSHD_RING3_LISTEN_OK\n");
+            announced = true;
         }
+        let conn = loop {
+            let conn = sys::sock_accept(handle);
+            if conn >= 0 {
+                break conn;
+            }
+            // Only EAGAIN is "no connection yet". Anything else means the
+            // handle is no longer valid, and spinning on it would serve
+            // nobody while reporting healthy.
+            if conn != sys::EAGAIN {
+                say(b"SSHD_RING3_ACCEPT_FAIL\n");
+                sys::exit(8);
+            }
+            sys::yield_now();
+        };
         match serve(conn, &host_seed, &client_key) {
             Ok(interop) => {
                 if interop {
@@ -877,11 +922,6 @@ pub extern "C" fn main() -> ! {
             }
         }
         sys::sock_close2(conn);
-        // Re-arm: the accept path hands back the same listener handle.
-        if sys::sock_listen(handle, 1) != 0 {
-            say(b"SSHD_RING3_RELISTEN_FAIL\n");
-            sys::exit(7);
-        }
     }
 }
 
