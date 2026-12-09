@@ -115,6 +115,14 @@ pub const NR_SOCK_CLOSE2: u64 = 72;
 /// `sock_open() -> fd` (73) — allocate this process's server-mode listening
 /// socket (the handle to pass to `sock_bind`). One listener per process.
 pub const NR_SOCK_OPEN: u64 = 73;
+/// `clip_set(buf, len) -> 0` (74) — replace the global clipboard selection.
+/// Any process may call it (operator decision, issue #14): no owner, no EPERM.
+pub const NR_CLIP_SET: u64 = 74;
+/// `clip_get(buf, len) -> bytes` (75) — copy the selection out; a too-small
+/// buffer is `EINVAL` and is left untouched.
+pub const NR_CLIP_GET: u64 = 75;
+/// `clip_clear() -> 0` (76) — empty the selection.
+pub const NR_CLIP_CLEAR: u64 = 76;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -634,6 +642,30 @@ pub fn sock_recv2(handle: i64, buf: &mut [u8]) -> i64 {
 #[inline]
 pub fn sock_close2(handle: i64) -> i64 {
     arch::syscall1(NR_SOCK_CLOSE2, handle as u64)
+}
+
+/// Replace the global clipboard selection with `bytes` (`74`). Returns `0` on
+/// success, `-1` `EINVAL` when the payload is larger than the 4 KiB cap (the
+/// previous selection is unchanged), or `-2` `EFAULT` for a bad buffer. Access
+/// is global: any process may call it, and there is no `EPERM`.
+#[inline]
+pub fn clip_set(bytes: &[u8]) -> i64 {
+    arch::syscall2(NR_CLIP_SET, bytes.as_ptr() as u64, bytes.len() as u64)
+}
+
+/// Copy the clipboard selection into `buf` (`75`). Returns the byte count (`0`
+/// when the selection is empty), `-1` `EINVAL` when `buf` is smaller than the
+/// selection — in which case `buf` is left byte-for-byte untouched — or `-2`
+/// `EFAULT` for a bad buffer.
+#[inline]
+pub fn clip_get(buf: &mut [u8]) -> i64 {
+    arch::syscall2(NR_CLIP_GET, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// Empty the clipboard selection (`76`). Always returns `0`.
+#[inline]
+pub fn clip_clear() -> i64 {
+    arch::syscall0(NR_CLIP_CLEAR)
 }
 
 /// Upgrade a connected plain handle to TLS for `host`. The kernel checks
