@@ -45,6 +45,15 @@ Load-bearing facts (do not remove):
   by the S0 preparer (see `PATCHING.md`); editing the installed toolchain in
   place is not a reproducible port (D-23's seam rule applies to the patched
   tree).
+- **No SSE in ring 3 (for now):** the target's `features` disable
+  `mmx/sse/sse2`. The kernel never sets `CR4.OSFXSR` (its own
+  `x86_64-unknown-none` spec leaves SSE off — see the root
+  `.cargo/config.toml` note that SSE-for-userland belongs to a later
+  milestone), so any ring-3 SSE instruction faults with `#UD`. The
+  previous `+mmx,+sse,+sse2` spelling killed the std consumer at its
+  first `movups` (issue #17: `FATAL: exception 6 … rip=0x800000887e`).
+  Re-enabling requires the kernel milestone (OSFXSR **and** XMM
+  save/restore in the ISR stubs) — never just the flag.
 - The single syscall seam is `library/std/src/sys/reemplazo.rs` (**D-23**).
 
 ## 3. Proven vs not proven

@@ -6,7 +6,7 @@
   "dynamic-linking": false,
   "eh-frame-header": false,
   "executables": true,
-  "features": "+mmx,+sse,+sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-sse4a,-popcnt,-avx,-avx2,-avx512f",
+  "features": "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-sse4a,-popcnt,-avx,-avx2,-avx512f,+soft-float",
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
   "llvm-target": "x86_64-unknown-none-elf",
@@ -16,6 +16,7 @@
   "plt-by-default": false,
   "position-independent-executables": false,
   "relocation-model": "static",
+  "rustc-abi": "softfloat",
   "stack-probes": {
     "kind": "inline"
   },
