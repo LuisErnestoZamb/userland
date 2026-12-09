@@ -8,13 +8,17 @@
 //! proof that the dalek + RustCrypto dependency set links into a ring-3
 //! ELF.
 //!
-//! **Increment 1 scope (honest):** the service owns the listener and the
-//! protocol engine (banner → KEXINIT → KEXDH → NEWKEYS → userauth →
-//! session channel → one `exec`). The kernel does **not** spawn it yet and
-//! still mints the `SSHD_*` markers from ring 0, so `cargo xtask
-//! smoke-ssh` is untouched. The host-key/client-key material is staged by
-//! the kernel at spawn (increment 2); an all-zero stage is a loud refusal,
-//! never a zero key.
+//! **Increment 2 (this change):** the kernel spawns it. A dedicated `sshd3`
+//! boot captures `user/sshd` as a multiboot2 module, stages the key block
+//! (`host_seed ‖ authorized key`) and copies it into this process through ABI
+//! 77 (`sshd_keys`) — one-shot, only for this PID. The ring-0 sshd is *not*
+//! armed on that boot, so the service owns the stack's one server socket and
+//! the proven `:2222` ring-0 lane is untouched. Markers this crate mints:
+//! `SSHD_RING3_LISTEN_OK` after `sock_open`+`bind`+`listen`, and
+//! `SSHD_RING3_ACCEPT_OK` after `sock_accept` completed a handshake. A boot
+//! with no `/HOST.BIN` still listens (that is the proof) but refuses every
+//! session: an all-zero key stage is a loud `SSHD_RING3_NO_KEYS`, never a
+//! zero host key.
 //!
 //! ## Fail-closed
 //!
@@ -37,7 +41,9 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod crypto;
 
-/// Guest-side listener port (the smoke harness forwards `:2222`).
+/// Guest-side listener port. The lane publishes this on a **different** host
+/// port (`:2223` on the container loopback) than the ring-0 sshd's `:2222`, so
+/// the two proofs can never be confused even though they run in separate VMs.
 const LISTEN_PORT: u16 = 2222;
 /// Per-receive budget inside a session.
 const STEP_DEADLINE_MS: i64 = 5_000;
@@ -60,11 +66,6 @@ const SERVER_USERS: [&[u8]; 3] = [b"git", INTEROP_USER, b"luis"];
 
 /// One wire failure reason — ours, static, safe to log.
 type Wire = Result<(), &'static str>;
-
-/// Key material staged by the kernel at spawn (increment 2). Zero means
-/// "not staged": the service refuses to listen rather than serving with a
-/// predictable zero host key.
-static mut KEY_STAGE: [u8; 64] = [0; 64];
 
 /// What one bounded read attempt saw.
 enum Chunk {
@@ -649,8 +650,10 @@ fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<boo
         say(b" / ");
         say_str(enc);
         say(b"\n");
-        // machine-checked by `cargo xtask smoke-ssh` once the kernel spawns
-        // this service (increment 2); harmless, bounded line today
+        // The session's own KEXINIT marker: a real client (the lane's
+        // OpenSSH attempt) getting this far proves the CPL3 wire path. The
+        // lane's blocking assertion is still LISTEN/ACCEPT: a session needs
+        // staged keys, the listener does not.
         say(b"SSHD_KEXINIT_OK\n");
         negotiated
     };
@@ -864,17 +867,18 @@ fn listen_once() -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
-    // SAFETY: single-threaded CPL3 entry; the static is read once at start.
-    // The read is **volatile** on purpose: the kernel writes this region
-    // before it enters ring 3, so the compiler must not assume the
-    // in-crate all-zero initializer is still what is there (a plain read
-    // let rustc fold the check to `true` and elide the whole service).
-    let stage: [u8; 64] = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(KEY_STAGE)) };
-    if stage.iter().all(|&b| b == 0) {
-        // No staged host/client keys: refuse loudly instead of serving with
-        // a predictable zero host key. Increment 2 stages them at spawn.
+    // D-57 increment 2: the key block arrives through ABI 77 (`sshd_keys`)
+    // from the kernel's staged `ServerConfig`. A syscall cannot be folded away
+    // by the optimizer the way a plain read of an in-crate zeroed static was,
+    // so the service cannot be elided (the increment-1 lesson).
+    let mut stage = [0u8; 64];
+    let staged = sys::sshd_keys(&mut stage);
+    let have_keys = staged == stage.len() as i64 && stage.iter().any(|&b| b != 0);
+    if !have_keys {
+        // No staged host/client keys: the listener still comes up (that is
+        // this increment's proof), but every accepted session is refused
+        // rather than served with a predictable zero host key.
         say(b"SSHD_RING3_NO_KEYS\n");
-        sys::exit(3);
     }
     let mut host_seed = [0u8; 32];
     let mut client_key = [0u8; 32];
@@ -907,6 +911,15 @@ pub extern "C" fn main() -> ! {
             }
             sys::yield_now();
         };
+        // Minted by the CPL3 path itself, after the TCP handshake completed:
+        // `cargo xtask smoke-ssh` keys the ring-3 proof on this line.
+        say(b"SSHD_RING3_ACCEPT_OK\n");
+        if !have_keys {
+            // Fail closed: the listener and the accept are proven, but a
+            // session without key material would serve a zero host key.
+            sys::sock_close2(conn);
+            continue;
+        }
         match serve(conn, &host_seed, &client_key) {
             Ok(interop) => {
                 if interop {

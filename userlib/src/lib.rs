@@ -123,6 +123,11 @@ pub const NR_CLIP_SET: u64 = 74;
 pub const NR_CLIP_GET: u64 = 75;
 /// `clip_clear() -> 0` (76) — empty the selection.
 pub const NR_CLIP_CLEAR: u64 = 76;
+/// `sshd_keys(out, len) -> bytes` (77) — copy the boot's staged sshd key block
+/// (`host_seed ‖ authorized ed25519 public key`, exactly 64 bytes) into `out`.
+/// One-shot, and only for the PID the `sshd3` boot spawned: every other
+/// caller, and a boot that staged no keys, get `EPERM`.
+pub const NR_SSHD_KEYS: u64 = 77;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -642,6 +647,16 @@ pub fn sock_recv2(handle: i64, buf: &mut [u8]) -> i64 {
 #[inline]
 pub fn sock_close2(handle: i64) -> i64 {
     arch::syscall1(NR_SOCK_CLOSE2, handle as u64)
+}
+
+/// Copy the boot's staged sshd key block into `out` (`77`). `out` must be
+/// exactly 64 bytes (`host_seed ‖ authorized ed25519 public key`). Returns `64`
+/// on success; `-13` `EPERM` when the caller is not the spawned ring-3 sshd,
+/// the block was already taken, or this boot staged no keys; `-1` `EINVAL` for
+/// a wrong length; `-2` `EFAULT` for a bad buffer.
+#[inline]
+pub fn sshd_keys(out: &mut [u8]) -> i64 {
+    arch::syscall2(NR_SSHD_KEYS, out.as_mut_ptr() as u64, out.len() as u64)
 }
 
 /// Replace the global clipboard selection with `bytes` (`74`). Returns `0` on
