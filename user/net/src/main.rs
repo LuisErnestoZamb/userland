@@ -16,6 +16,8 @@
 //! The hito-3 console and hito-4 FS/editor proofs run first (see `legacy`)
 //! because the U1 loader has a single capture slot. UAL-4b's shared-surface
 //! proof then emits `USER_SURFACE_OK` before this process's `USER_NET_OK`.
+//! ABI 74–76's clipboard round-trip proof emits `CLIPBOARD_OK` right after the
+//! GPUI proof and before the network exchange.
 //! S3's pipe proof follows: a second ring-3 process spawned from this same
 //! module writes to an inherited pipe end and the parent reads it to EOF
 //! (`USER_PIPE_OK`), before the event/waiting tail.
@@ -27,6 +29,7 @@ use userlib as sys;
 
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
+mod clipboard;
 mod events;
 mod gpui;
 mod legacy;
@@ -106,6 +109,7 @@ pub extern "C" fn main() -> ! {
     surface::prove();
     window::prove();
     gpui::prove();
+    clipboard::prove();
     net_proof();
     pipe::prove();
     threads::prove();
