@@ -21,10 +21,14 @@ const TITLE: &str = "gpui";
 
 // Window frame geometry (borrowed from kernel's mmpolicy::WINDOW_BORDER and TITLE_HEIGHT)
 // Frame = border (2px) + client + border (2px) + title (28px)
+#[allow(dead_code)] // Public API for window geometry queries
 pub const FRAME_LEFT: i32 = WINDOW_X;
+#[allow(dead_code)]
 pub const FRAME_TOP: i32 = WINDOW_Y;
-pub const FRAME_WIDTH: i32 = WIDTH + 4;  // 200 + 2*2 border
-pub const FRAME_HEIGHT: i32 = HEIGHT + 32;  // 150 + 2*2 border + 28 title
+#[allow(dead_code)]
+pub const FRAME_WIDTH: i32 = WIDTH + 4; // 200 + 2*2 border
+#[allow(dead_code)]
+pub const FRAME_HEIGHT: i32 = HEIGHT + 32; // 150 + 2*2 border + 28 title
 pub const BORDER: i32 = 2;
 pub const TITLE_HEIGHT: i32 = 28;
 
@@ -36,10 +40,7 @@ pub const CLIENT_HEIGHT: i32 = HEIGHT;
 
 /// Check if screen coordinates (x, y) are inside the GPUI window's client rect.
 pub const fn client_contains(x: i32, y: i32) -> bool {
-    x >= CLIENT_X
-        && x < CLIENT_X + CLIENT_WIDTH
-        && y >= CLIENT_Y
-        && y < CLIENT_Y + CLIENT_HEIGHT
+    x >= CLIENT_X && x < CLIENT_X + CLIENT_WIDTH && y >= CLIENT_Y && y < CLIENT_Y + CLIENT_HEIGHT
 }
 
 const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);

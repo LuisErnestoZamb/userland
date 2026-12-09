@@ -97,25 +97,25 @@ impl GpuiPointerState {
     }
 
     /// Update hover state based on cursor position.
+    /// Uses client_contains to determine if cursor is in GPUI window client rect.
     /// Returns true if hover state changed.
     fn update_hover(&mut self, cursor_x: i32, cursor_y: i32) -> bool {
-        // GPUI window client rect: (662, 450) to (860, 590)
-        let in_window = cursor_x >= crate::gpui_window::CLIENT_X
-            && cursor_x < crate::gpui_window::CLIENT_X + crate::gpui_window::CLIENT_WIDTH
-            && cursor_y >= crate::gpui_window::CLIENT_Y
-            && cursor_y < crate::gpui_window::CLIENT_Y + crate::gpui_window::CLIENT_HEIGHT;
-
-        // Simple hit test for demo: check if over any widget area
-        // For now, just track if we're in the window
-        let new_hovered = if in_window {
-            // Simplified: no specific widget hit-testing yet
-            // In a full implementation, would check button rects, etc.
-            None
+        let new_hovered = if crate::gpui_window::client_contains(cursor_x, cursor_y) {
+            // Cursor is in GPUI window client rect - hover over window content
+            Some(0) // Button placeholder: hover over window content
         } else {
             None
         };
 
         let changed = self.hovered_button != new_hovered;
+        if changed {
+            sys::write_str("GPUI_HOVER:");
+            if new_hovered.is_some() {
+                sys::write_str("IN\n");
+            } else {
+                sys::write_str("OUT\n");
+            }
+        }
         self.prev_hovered = self.hovered_button;
         self.hovered_button = new_hovered;
         changed
@@ -134,6 +134,7 @@ impl GpuiPointerState {
     }
 
     /// Get button state for rendering
+    #[allow(dead_code)] // Wired for future widget rendering; currently tracking for demo
     fn button_state(&self, button: usize) -> user_gpui::widgets::State {
         if self.pressed_button == Some(button) {
             user_gpui::widgets::State::Pressed
@@ -522,18 +523,16 @@ pub extern "C" fn main() -> ! {
                         dirty = true;
                     }
                     2 => {
-                        // First, check if we're over the GPUI window's client rect
+                        // Apply pointer changes FIRST to get updated position
+                        let (press, release) = pointer.apply(event.a, event.b, event.c);
+
+                        // Then check if we're over the GPUI window's client rect
+                        // using client_contains with the updated position after apply()
                         let in_gpui_window = {
                             let x = pointer.x;
                             let y = pointer.y;
-                            // GPUI window client rect: (662, 450) to (860, 590)
-                            x >= crate::gpui_window::CLIENT_X
-                                && x < crate::gpui_window::CLIENT_X + crate::gpui_window::CLIENT_WIDTH
-                                && y >= crate::gpui_window::CLIENT_Y
-                                && y < crate::gpui_window::CLIENT_Y + crate::gpui_window::CLIENT_HEIGHT
+                            crate::gpui_window::client_contains(x, y)
                         };
-
-                        let (press, release) = pointer.apply(event.a, event.b, event.c);
 
                         // Update GPUI pointer state if cursor is in GPUI window
                         #[cfg(not(feature = "fixture"))]
