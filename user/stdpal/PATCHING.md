@@ -127,6 +127,48 @@ CARGO_TARGET_DIR=target/stdpal/after-target
 to the build's environment. `STD-BUILD-LOG.md` records the real before/after
 commands, exit codes, and diagnostics.
 
+## The link gate (issue #11)
+
+Nothing else in the workspace decides whether a linked `std` image is
+real. The `std-linked` example is rooted **only** by the overlay script
+`examples/std-linked.ld` (its later `ENTRY(main)` overrides the package
+default `user.ld`'s `ENTRY(_start)`); a link *without* that overlay
+silently produces a **1 080-byte husk with `e_entry = 0`** plus rust-lld's
+`cannot find entry symbol _start` — a fail-open way to "pass" with zero
+code rooted. The gate lives in exactly one place,
+`link-harness/gate.py` (imported by `link-harness/run.py`, and shelled by
+the xtask `smoke-user` std step through `run.py --emit`), and accepts an
+image only when **all three** hold:
+
+1. the link selected exactly `-C link-arg=-T<abs>/examples/std-linked.ld`
+   — that path is the only accepted selection;
+2. `e_entry != 0`;
+3. the image is at least 64 KiB (the real image is 125 560 B, the husk
+   1 080 B, so neither side of the gap can cross the floor).
+
+The working invocation (exactly what the gate runs, from this directory):
+
+```sh
+RUST_SRC=$(./prepare-sysroot.sh)
+env __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC" \
+  cargo +nightly-2026-11-20 -Zjson-target-spec rustc --release \
+  -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
+  --example std-linked --target targets/x86_64-reemplazo-user.json \
+  -- -C link-arg=-T$PWD/examples/std-linked.ld
+```
+
+Run the whole gate — positive link accepted, the no-`-T` link **rejected**
+(the negative test is asserted red on purpose), then the ISA scan:
+
+```sh
+python3 link-harness/run.py
+```
+
+`python3 link-harness/run.py --emit <path> [--example std-smoke]` runs
+the same prepare + link + gate + ISA scan for one example and copies the
+gated ELF to `<path>`; the xtask `smoke-user` std step (issue #17) uses
+it and never links anything itself, so the gate stays in one place.
+
 ## How this Cargo finds the patched sources
 
 `RUST_SRC_PATH` is **not** a `build-std` override in the pinned Cargo. This was

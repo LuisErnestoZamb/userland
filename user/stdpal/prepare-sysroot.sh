@@ -89,7 +89,26 @@ case "$WORK_PARENT_REAL" in
         ;;
 esac
 
+# One preparer at a time: two concurrent runs interleave rm/copy/apply and
+# produce exactly the "forward check passed, apply found the file gone"
+# failure (issue #11's suite hit that once on 2026-12-08). `mkdir` is
+# atomic, so the lock is too; a lock held past the deadline is a crashed
+# preparer's leftover and fails closed with instructions instead of
+# silently breaking somebody else's run.
 mkdir -p "$SCRIPT_DIR/target/stdpal"
+LOCK="$SCRIPT_DIR/target/stdpal/prepare.lock"
+ACQUIRED=0
+DEADLINE=$(( $(date +%s) + 900 ))
+while ! mkdir "$LOCK" 2>/dev/null; do
+    if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+        echo "error: another preparer holds $LOCK for over 900 s; remove it only if no prepare is running" >&2
+        exit 1
+    fi
+    sleep 2
+done
+ACQUIRED=1
+trap '[ "$ACQUIRED" -eq 0 ] || rmdir "$LOCK"' EXIT HUP INT TERM
+
 rm -rf "$WORK"
 mkdir -p "$WORK"
 cp -R "$SOURCE_LIBRARY" "$WORK/library"
