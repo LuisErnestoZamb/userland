@@ -116,12 +116,13 @@ pub extern "C" fn main() -> ! {
     for _ in 0..256 {
         text.push_str("std-smoke ");
     }
-    must(text.len() == 256 * 11, "string growth");
+    must(text.len() == 256 * "std-smoke ".len(), "string growth");
     let vec_bytes = values.len() * core::mem::size_of::<u64>();
+    let string_bytes = text.len();
     drop(values);
     drop(map);
     drop(text);
-    println!("STD_LINKED_ALLOC_OK vec_bytes={vec_bytes} string_bytes=2816");
+    println!("STD_LINKED_ALLOC_OK vec_bytes={vec_bytes} string_bytes={string_bytes}");
 
     // 3. fs — byte-exact write → close → reopen → read round-trip
     //    through the kernel FS, then std::fs's own (fail-closed, D5b)
