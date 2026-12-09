@@ -74,6 +74,77 @@ impl Tab {
     }
 }
 
+/// Pointer state for the embedded GPUI window's widgets.
+/// Tracks hover and press state for buttons and other interactive elements.
+#[cfg(not(feature = "fixture"))]
+struct GpuiPointerState {
+    /// Button index under pointer (None = no button hovered)
+    hovered_button: Option<usize>,
+    /// Button currently being pressed
+    pressed_button: Option<usize>,
+    /// Previous hover state for dirty detection
+    prev_hovered: Option<usize>,
+}
+
+#[cfg(not(feature = "fixture"))]
+impl GpuiPointerState {
+    fn new() -> Self {
+        Self {
+            hovered_button: None,
+            pressed_button: None,
+            prev_hovered: None,
+        }
+    }
+
+    /// Update hover state based on cursor position.
+    /// Returns true if hover state changed.
+    fn update_hover(&mut self, cursor_x: i32, cursor_y: i32) -> bool {
+        // GPUI window client rect: (662, 450) to (860, 590)
+        let in_window = cursor_x >= crate::gpui_window::CLIENT_X
+            && cursor_x < crate::gpui_window::CLIENT_X + crate::gpui_window::CLIENT_WIDTH
+            && cursor_y >= crate::gpui_window::CLIENT_Y
+            && cursor_y < crate::gpui_window::CLIENT_Y + crate::gpui_window::CLIENT_HEIGHT;
+
+        // Simple hit test for demo: check if over any widget area
+        // For now, just track if we're in the window
+        let new_hovered = if in_window {
+            // Simplified: no specific widget hit-testing yet
+            // In a full implementation, would check button rects, etc.
+            None
+        } else {
+            None
+        };
+
+        let changed = self.hovered_button != new_hovered;
+        self.prev_hovered = self.hovered_button;
+        self.hovered_button = new_hovered;
+        changed
+    }
+
+    /// Handle button press event
+    fn handle_press(&mut self, pressed: bool) {
+        if pressed {
+            self.pressed_button = self.hovered_button;
+        } else if let Some(btn) = self.pressed_button {
+            if Some(btn) == self.hovered_button {
+                // Button click completed - would dispatch action here
+            }
+            self.pressed_button = None;
+        }
+    }
+
+    /// Get button state for rendering
+    fn button_state(&self, button: usize) -> user_gpui::widgets::State {
+        if self.pressed_button == Some(button) {
+            user_gpui::widgets::State::Pressed
+        } else if self.hovered_button == Some(button) {
+            user_gpui::widgets::State::Hover
+        } else {
+            user_gpui::widgets::State::Normal
+        }
+    }
+}
+
 /// Shell-side mirror of the kernel cursor. The 40/41 ABI deliberately carries
 /// relative deltas only: clamping at a panel edge can make this shadow drift
 /// from the real cursor, which is reported here rather than hidden behind a
@@ -362,7 +433,6 @@ pub extern "C" fn main() -> ! {
     // packet §10 fixed scene. Kept live on main's stack for the screendump.
     // Refusal is loud (errno-named) and never silent; the desktop continues.
     #[cfg(not(feature = "fixture"))]
-    #[cfg(not(feature = "fixture"))]
     let mut gpui_win = gpui_window::present();
 
     let started = sys::time().max(0);
@@ -375,6 +445,8 @@ pub extern "C" fn main() -> ! {
     let mut dirty = true;
     #[cfg(not(feature = "fixture"))]
     let mut pointer = Pointer::new();
+    #[cfg(not(feature = "fixture"))]
+    let mut gpui_pointer = GpuiPointerState::new();
     #[cfg(not(feature = "fixture"))]
     let mut chrome_state = presenter::ChromeState::default();
     #[cfg(not(feature = "fixture"))]
@@ -450,7 +522,32 @@ pub extern "C" fn main() -> ! {
                         dirty = true;
                     }
                     2 => {
+                        // First, check if we're over the GPUI window's client rect
+                        let in_gpui_window = {
+                            let x = pointer.x;
+                            let y = pointer.y;
+                            // GPUI window client rect: (662, 450) to (860, 590)
+                            x >= crate::gpui_window::CLIENT_X
+                                && x < crate::gpui_window::CLIENT_X + crate::gpui_window::CLIENT_WIDTH
+                                && y >= crate::gpui_window::CLIENT_Y
+                                && y < crate::gpui_window::CLIENT_Y + crate::gpui_window::CLIENT_HEIGHT
+                        };
+
                         let (press, release) = pointer.apply(event.a, event.b, event.c);
+
+                        // Update GPUI pointer state if cursor is in GPUI window
+                        #[cfg(not(feature = "fixture"))]
+                        if in_gpui_window {
+                            if gpui_pointer.update_hover(pointer.x, pointer.y) {
+                                // Hover state changed - mark dirty for repaint
+                                dirty = true;
+                            }
+                            if press || release {
+                                gpui_pointer.handle_press(press);
+                            }
+                        }
+
+                        // Chrome hit-testing
                         let hit = pointer.bar_hit();
                         let entry = if launcher_open {
                             pointer.launcher_entry()
