@@ -52,6 +52,7 @@ name = "user-desktop"
 version = "0.1.0"
 dependencies = [
  "fontkit",
+ "mmpolicy",
  "user-gpui",
  "userlib",
 ]

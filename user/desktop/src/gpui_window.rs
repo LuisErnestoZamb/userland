@@ -8,6 +8,7 @@
 //! tabs and their VGA cell assertions are untouched (additive). On refusal
 //! a loud serial diagnostic names the errno; never a silent skip.
 
+use mmpolicy::theme;
 use user_gpui::{
     Bounds, Canvas, Element, ElementId, PaintContext, Pixels, Point, Rect, Rgba, Size, Window, px,
 };
@@ -43,9 +44,14 @@ pub const fn client_contains(x: i32, y: i32) -> bool {
     x >= CLIENT_X && x < CLIENT_X + CLIENT_WIDTH && y >= CLIENT_Y && y < CLIENT_Y + CLIENT_HEIGHT
 }
 
-const BG: Rgba = Rgba::rgb(0x1E, 0x24, 0x30);
-const FG: Rgba = Rgba::rgb(0xF4, 0xF7, 0xFA);
-const PANEL: Rgba = Rgba::rgb(0x40, 0xC0, 0xFF);
+// The paint roles are the theme's — no local palette. The client background is
+// the chrome surface, text is the theme's primary text role, and the scene's
+// panel is the theme's ACCENT: blue stays ONLY the accent indicator, never a
+// bright chrome fill (the old `0x40C0FF` look died here). `Rgba::from_rgb` is
+// const, so these stay compile-time constants like the literals they replace.
+const BG: Rgba = Rgba::from_rgb(theme::PANEL);
+const FG: Rgba = Rgba::from_rgb(theme::TEXT);
+const ACCENT: Rgba = Rgba::from_rgb(theme::ACCENT);
 
 /// The packet §10 scene: whole-client background, a 184x40 accent panel at
 /// (8, 8), and the text run "GPUI" at (12, 56) scale 1 (fg on bg).
@@ -67,7 +73,7 @@ impl Element for GpuiScene {
                     height: px(40),
                 },
             },
-            PANEL,
+            ACCENT,
         );
         let _advance = canvas.draw_text(
             Point {

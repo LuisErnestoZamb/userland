@@ -8,6 +8,7 @@
 //! Row zero is the shell's bar, rows 1..24 share every remaining pixel row.
 
 use fontkit::{Font, GlyphCache};
+use mmpolicy::theme;
 use userlib as sys;
 
 use crate::util::{ATTR_INVERSE, ATTR_TITLE};
@@ -20,10 +21,16 @@ const FRAME_CLIENT_TOP: i32 = 24;
 const FRAME_EXTRA_WIDTH: usize = 4;
 const FRAME_EXTRA_HEIGHT: usize = 26;
 
-const DESKTOP_TEXT: u32 = 0xF4_F7FA;
-const PANEL: u32 = 0x1B_2430;
-const SUNKEN: u32 = 0x08_0D12;
-const CHIP_ACTIVE: u32 = 0x2E_6DA4;
+// The chrome palette is the theme's, not a local one: the tab row is the
+// chrome surface (PANEL), the active tab chip is the accent (CHIP_ACTIVE —
+// blue only as the active indicator), body cells sit on the sunken content
+// surface, and every glyph is the theme's primary text role. The EGA cell
+// attributes keep their established *meaning* (inverse = active tab, title =
+// title band, 0x07 = body); only the presented pixels are theme-driven.
+const DESKTOP_TEXT: u32 = theme::TEXT;
+const PANEL: u32 = theme::PANEL;
+const SUNKEN: u32 = theme::SURFACE_SUNKEN;
+const CHIP_ACTIVE: u32 = theme::CHIP_ACTIVE;
 
 /// Pointer state for the shell-owned row. The VGA attributes keep their
 /// established meaning; these states affect only the presented pixels.
@@ -250,17 +257,6 @@ fn colors(attr: u8) -> (u32, u32) {
     }
 }
 
-fn mix(color: u32, target: u32, percent: u32) -> u32 {
-    fn channel(color: u32, target: u32, shift: u32, percent: u32) -> u32 {
-        let from = (color >> shift) & 0xFF;
-        let to = (target >> shift) & 0xFF;
-        (from * (100 - percent) + to * percent + 50) / 100
-    }
-    (channel(color, target, 16, percent) << 16)
-        | (channel(color, target, 8, percent) << 8)
-        | channel(color, target, 0, percent)
-}
-
 fn tab_at_column(col: usize) -> Option<usize> {
     match col {
         0..=8 => Some(0),
@@ -278,9 +274,9 @@ fn chrome_background(col: usize, attr: u8, state: ChromeState) -> Option<u32> {
             PANEL
         };
         return if state.pressed_launcher {
-            Some(mix(base, 0, 18))
+            Some(theme::darken(base, 18))
         } else if state.hovered_launcher || state.launcher_open {
-            Some(mix(base, 0xFF_FFFF, 12))
+            Some(theme::hover(base))
         } else {
             None
         };
@@ -289,13 +285,15 @@ fn chrome_background(col: usize, attr: u8, state: ChromeState) -> Option<u32> {
     let (base, _) = colors(attr);
     let close = matches!(col, 8 | 19 | 32);
     if close && state.pressed_close == Some(tab) {
-        Some(mix(base, 0, 25))
+        Some(theme::darken(base, 25))
     } else if close && state.hovered_close == Some(tab) {
-        Some(mix(base, 0xFF_6B6B, 35))
+        // The destructive affordance leans red, not white — that mix keeps its
+        // target but runs through the theme's blender.
+        Some(theme::blend(base, 0xFF_6B6B, 35))
     } else if state.pressed_tab == Some(tab) {
-        Some(mix(base, 0, 18))
+        Some(theme::darken(base, 18))
     } else if state.hovered_tab == Some(tab) {
-        Some(mix(base, 0xFF_FFFF, 12))
+        Some(theme::hover(base))
     } else {
         None
     }
