@@ -14,6 +14,7 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod chat;
 mod dialog;
+mod drivers;
 mod editor;
 #[cfg(not(feature = "fixture"))]
 mod gpui_window;
@@ -33,6 +34,7 @@ const IDLE_POLL_FALLBACK: u32 = 20_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Drivers,
     Chat,
     Editor,
     Terminal,
@@ -41,34 +43,38 @@ enum Tab {
 impl Tab {
     fn index(self) -> usize {
         match self {
-            Self::Chat => 0,
-            Self::Editor => 1,
-            Self::Terminal => 2,
+            Self::Drivers => 0,
+            Self::Chat => 1,
+            Self::Editor => 2,
+            Self::Terminal => 3,
         }
     }
 
     fn next(self) -> Self {
         match self {
+            Self::Drivers => Self::Chat,
             Self::Chat => Self::Editor,
             Self::Editor => Self::Terminal,
-            Self::Terminal => Self::Chat,
+            Self::Terminal => Self::Drivers,
         }
     }
 
     fn from_digit(key: i64) -> Option<Self> {
         match key {
-            k if k == b'1' as i64 => Some(Self::Chat),
-            k if k == b'2' as i64 => Some(Self::Editor),
-            k if k == b'3' as i64 => Some(Self::Terminal),
+            k if k == b'1' as i64 => Some(Self::Drivers),
+            k if k == b'2' as i64 => Some(Self::Chat),
+            k if k == b'3' as i64 => Some(Self::Editor),
+            k if k == b'4' as i64 => Some(Self::Terminal),
             _ => None,
         }
     }
 
     fn from_index(index: usize) -> Option<Self> {
         match index {
-            0 => Some(Self::Chat),
-            1 => Some(Self::Editor),
-            2 => Some(Self::Terminal),
+            0 => Some(Self::Drivers),
+            1 => Some(Self::Chat),
+            2 => Some(Self::Editor),
+            3 => Some(Self::Terminal),
             _ => None,
         }
     }
@@ -204,9 +210,11 @@ impl Pointer {
             8 => Some(BarHit::Close(0)),
             19 => Some(BarHit::Close(1)),
             32 => Some(BarHit::Close(2)),
+            42 => Some(BarHit::Close(3)),
             0..=7 => Some(BarHit::Tab(0)),
             9..=18 => Some(BarHit::Tab(1)),
             20..=31 => Some(BarHit::Tab(2)),
+            33..=41 => Some(BarHit::Tab(3)),
             54..=63 => Some(BarHit::Launcher),
             _ => None,
         }
@@ -218,11 +226,11 @@ impl Pointer {
     }
 }
 
-fn chrome(screen: &Screen, active: Tab, closed: &[bool; 3], launcher_open: bool) {
+fn chrome(screen: &Screen, active: Tab, closed: &[bool; 4], launcher_open: bool) {
     screen.row(0, ATTR_TITLE);
-    let starts = [0u16, 9, 20];
-    let closes = [8u16, 19, 32];
-    let labels: [&[u8]; 3] = [b" 1:chat ", b" 2:editor ", b" 3:terminal "];
+    let starts = [0u16, 9, 20, 33];
+    let closes = [8u16, 19, 32, 42];
+    let labels: [&[u8]; 4] = [b" 1:drivers ", b" 2:chat ", b" 3:editor ", b" 4:terminal "];
     for index in 0..labels.len() {
         let attr = if index == active.index() {
             ATTR_INVERSE
@@ -237,7 +245,7 @@ fn chrome(screen: &Screen, active: Tab, closed: &[bool; 3], launcher_open: bool)
             attr,
         );
     }
-    screen.text(34, 0, b"Tab/cycle Esc/chat", ATTR_TITLE);
+    screen.text(44, 0, b"Tab/cycle Esc/chat", ATTR_TITLE);
     screen.text(
         54,
         0,
@@ -263,13 +271,14 @@ fn chrome(screen: &Screen, active: Tab, closed: &[bool; 3], launcher_open: bool)
 fn render(
     screen: &Screen,
     active: Tab,
-    closed: &[bool; 3],
+    closed: &[bool; 4],
     launcher_open: bool,
     launcher_selection: usize,
 ) {
     screen.clear();
     chrome(screen, active, closed, launcher_open);
     match active {
+        Tab::Drivers => drivers::render(screen),
         Tab::Chat => chat::render(screen),
         Tab::Editor => editor::render(screen),
         Tab::Terminal => terminal::render(screen),
@@ -282,7 +291,7 @@ fn render(
     presenter::present();
 }
 
-fn switch(active: &mut Tab, closed: &[bool; 3], next: Tab) {
+fn switch(active: &mut Tab, closed: &[bool; 4], next: Tab) {
     if closed[next.index()] {
         return;
     }
@@ -292,9 +301,9 @@ fn switch(active: &mut Tab, closed: &[bool; 3], next: Tab) {
     *active = next;
 }
 
-fn next_open(active: Tab, closed: &[bool; 3]) -> Tab {
+fn next_open(active: Tab, closed: &[bool; 4]) -> Tab {
     let mut next = active;
-    for _ in 0..3 {
+    for _ in 0..4 {
         next = next.next();
         if !closed[next.index()] {
             return next;
@@ -303,7 +312,7 @@ fn next_open(active: Tab, closed: &[bool; 3]) -> Tab {
     active
 }
 
-fn close_tab(active: &mut Tab, closed: &mut [bool; 3], index: usize) {
+fn close_tab(active: &mut Tab, closed: &mut [bool; 4], index: usize) {
     if index >= closed.len()
         || closed[index]
         || closed.iter().filter(|is_closed| !**is_closed).count() <= 1
@@ -321,7 +330,7 @@ fn close_tab(active: &mut Tab, closed: &mut [bool; 3], index: usize) {
 
 fn activate_launcher(
     active: &mut Tab,
-    closed: &mut [bool; 3],
+    closed: &mut [bool; 4],
     launcher_open: &mut bool,
     selection: &mut usize,
     index: usize,
@@ -337,7 +346,7 @@ fn activate_launcher(
 
 fn handle_key(
     active: &mut Tab,
-    closed: &mut [bool; 3],
+    closed: &mut [bool; 4],
     launcher_open: &mut bool,
     launcher_selection: &mut usize,
     key: i64,
@@ -357,6 +366,7 @@ fn handle_key(
     // once a prompt/document is being edited they remain ordinary input (so
     // `ping 10.0.2.2` and numeric notes are actually possible).
     let digit_tabs = match *active {
+        Tab::Drivers => true, // Drivers tab has no input
         Tab::Chat => !chat::has_input(),
         Tab::Editor => editor::tab_digits(),
         Tab::Terminal => !terminal::has_input(),
@@ -372,6 +382,7 @@ fn handle_key(
     }
     if key == sys::KEY_ESC {
         match *active {
+            Tab::Drivers => summary(b"esc", started),
             Tab::Chat => summary(b"esc", started),
             Tab::Editor if editor::is_modal() => editor::handle_key(key),
             Tab::Editor => {
@@ -383,6 +394,7 @@ fn handle_key(
         return;
     }
     match *active {
+        Tab::Drivers => drivers::handle_key(key),
         Tab::Chat => chat::key(key),
         Tab::Editor => editor::handle_key(key),
         Tab::Terminal => terminal::key(key),
@@ -423,6 +435,7 @@ pub extern "C" fn main() -> ! {
     chat::init();
     editor::init();
     terminal::init();
+    drivers::init();
     // Production owns the complete client area from its first frame. The
     // compile-time fixture build keeps B4's exact yellow window for its own
     // short desktoptest run; the two modes can never leak into one another.
@@ -439,8 +452,8 @@ pub extern "C" fn main() -> ! {
     let started = sys::time().max(0);
     let mut last_activity = started;
     let mut idle_polls = 0u32;
-    let mut active = Tab::Chat;
-    let mut closed = [false; 3];
+    let mut active = Tab::Drivers;
+    let mut closed = [false; 4];
     let mut launcher_open = false;
     let mut launcher_selection = 0usize;
     let mut dirty = true;
@@ -473,6 +486,7 @@ pub extern "C" fn main() -> ! {
             #[cfg(not(feature = "fixture"))]
             if let Some(ref mut win) = gpui_win {
                 match active {
+                    Tab::Drivers => crate::gpui_window::paint_drivers(win),
                     Tab::Editor => crate::gpui_window::paint_editor(win),
                     Tab::Chat => crate::gpui_window::paint_chat(win),
                     Tab::Terminal => crate::gpui_window::paint_terminal(win),
@@ -610,6 +624,13 @@ pub extern "C" fn main() -> ! {
                             next_state.pressed_launcher = false;
                         }
                         next_state.launcher_open = launcher_open;
+                        // Update driver count in chrome state from drivers tab
+                        if active == Tab::Drivers {
+                            let driver_count = crate::drivers::get_count();
+                            if next_state.driver_count != driver_count {
+                                next_state.driver_count = driver_count;
+                            }
+                        }
                         if next_state != chrome_state {
                             chrome_state = next_state;
                             presenter::set_chrome_state(chrome_state);

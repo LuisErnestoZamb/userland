@@ -128,6 +128,13 @@ pub const NR_CLIP_CLEAR: u64 = 76;
 /// One-shot, and only for the PID the `sshd3` boot spawned: every other
 /// caller, and a boot that staged no keys, get `EPERM`.
 pub const NR_SSHD_KEYS: u64 = 77;
+/// `driver_info(out: *mut u8, len: u64, count_out: *mut u64) -> i64` (78) —
+/// copy the kernel's detected driver table into `out`. Returns the number of
+/// bytes written, or a negative errno. `count_out` receives the number of
+/// entries. Each entry is 80 bytes.
+pub const NR_DRIVER_INFO: u64 = 78;
+/// Size of one driver info entry in bytes (must match kernel).
+pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
 // and kernel/src/userland/ipc.rs).
 /// `Spawn(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
@@ -657,6 +664,59 @@ pub fn sock_close2(handle: i64) -> i64 {
 #[inline]
 pub fn sshd_keys(out: &mut [u8]) -> i64 {
     arch::syscall2(NR_SSHD_KEYS, out.as_mut_ptr() as u64, out.len() as u64)
+}
+
+/// Driver state as reported by the kernel.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DriverState {
+    /// Device detected but no driver attached.
+    Detected = 0,
+    /// Driver initialized but device not fully operational.
+    DriverLoaded = 1,
+    /// Driver initialized and device operational.
+    Ok = 2,
+}
+
+/// Packed driver info entry (80 bytes), matching the kernel layout.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+pub struct DriverInfoEntry {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    _reserved0: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub revision: u8,
+    pub state: u8,
+    pub name: [u8; 64],
+    _reserved1: [u8; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<DriverInfoEntry>() == DRIVER_INFO_ENTRY_SIZE);
+
+/// Query the kernel's driver table. `out` must be a multiple of
+/// `DRIVER_INFO_ENTRY_SIZE`. Returns the number of bytes written on success,
+/// or a negative errno. `count_out` receives the number of entries.
+#[inline]
+pub fn driver_info(out: &mut [u8], count_out: &mut u64) -> i64 {
+    if out.len() % DRIVER_INFO_ENTRY_SIZE != 0 {
+        return EINVAL;
+    }
+    let ret = arch::syscall3(
+        NR_DRIVER_INFO,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+        count_out as *mut u64 as u64,
+    );
+    if ret >= 0 {
+        *count_out = (ret as usize / DRIVER_INFO_ENTRY_SIZE) as u64;
+    }
+    ret
 }
 
 /// Replace the global clipboard selection with `bytes` (`74`). Returns `0` on

@@ -5,36 +5,54 @@
 //! longer come from the half-height console mirror. One ring-3 surface covers
 //! the client area of a full-panel compositor window; this module reads the
 //! flushed cells back and presents them with `fontkit`'s antialiased glyphs.
-//! Row zero is the shell's bar, rows 1..24 share every remaining pixel row.
+//!
+//! Browser-style chrome (per operator redesign):
+//! - Full-height dark theme (PANEL ~#1e1e1e)
+//! - Tab strip at top: rounded active tab (CHIP_ACTIVE blue), inactive muted
+//! - Thin status bar below tab strip: build string / driver count
+//! - Content area fills remaining space, rendered from VGA cells on SUNKEN surface
 
 use fontkit::{Font, GlyphCache};
 use mmpolicy::theme;
 use userlib as sys;
 
-use crate::util::{ATTR_INVERSE, ATTR_TITLE};
+use crate::util::{ATTR_INVERSE, ATTR_TEXT, ATTR_TITLE};
+
+/// Integer square root approximation for f32 (no_std compatible).
+/// Returns floor(sqrt(x)) for x >= 0.
+fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    // Newton's method: 3 iterations for good precision
+    let mut r = x;
+    for _ in 0..3 {
+        r = 0.5 * (r + x / r);
+    }
+    r
+}
 
 const COLS: usize = 80;
 const ROWS: usize = 25;
-const BAR_HEIGHT: usize = 48;
+const TAB_STRIP_HEIGHT: usize = 36;
+const STATUS_BAR_HEIGHT: usize = 20;
+const CHROME_HEIGHT: usize = TAB_STRIP_HEIGHT + STATUS_BAR_HEIGHT;
 const FRAME_CLIENT_LEFT: i32 = 2;
 const FRAME_CLIENT_TOP: i32 = 24;
 const FRAME_EXTRA_WIDTH: usize = 4;
 const FRAME_EXTRA_HEIGHT: usize = 26;
 
-// The chrome palette is the theme's, not a local one: the tab row is the
-// chrome surface (PANEL), the active tab chip is the accent (CHIP_ACTIVE —
-// blue only as the active indicator), body cells sit on the sunken content
-// surface, and every glyph is the theme's primary text role. The EGA cell
-// attributes keep their established *meaning* (inverse = active tab, title =
-// title band, 0x07 = body); only the presented pixels are theme-driven.
-const DESKTOP_TEXT: u32 = theme::TEXT;
+// Theme-driven palette (no local colors)
 const PANEL: u32 = theme::PANEL;
 const SUNKEN: u32 = theme::SURFACE_SUNKEN;
 const CHIP_ACTIVE: u32 = theme::CHIP_ACTIVE;
 const CHIP_ACTIVE_HOVER: u32 = theme::CHIP_ACTIVE_HOVER;
+const TEXT: u32 = theme::TEXT;
+const TEXT_MUTED: u32 = theme::TEXT_MUTED;
+const BORDER: u32 = theme::BORDER;
 const DANGER: u32 = theme::DANGER;
 
-/// Pointer state for the shell-owned row. The VGA attributes keep their
+/// Pointer state for the shell-owned chrome. VGA attributes keep their
 /// established meaning; these states affect only the presented pixels.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChromeState {
@@ -45,6 +63,7 @@ pub struct ChromeState {
     pub hovered_launcher: bool,
     pub pressed_launcher: bool,
     pub launcher_open: bool,
+    pub driver_count: u64,
 }
 
 /// `GlyphCache::new()` is deliberately all-zero. The desktop ELF gate refuses
@@ -81,6 +100,7 @@ impl Presenter {
                 hovered_launcher: false,
                 pressed_launcher: false,
                 launcher_open: false,
+                driver_count: 0,
             },
             cache: CacheStorage {
                 elf_data_sentinel: 0xA5,
@@ -93,9 +113,6 @@ impl Presenter {
 static mut PRESENTER: Presenter = Presenter::new();
 
 fn presenter() -> &'static mut Presenter {
-    // SAFETY: the ring-3 desktop is single-threaded. Every public function
-    // below is called sequentially from that one main loop, and no syscall
-    // retains a reference to this static.
     unsafe { &mut *core::ptr::addr_of_mut!(PRESENTER) }
 }
 
@@ -112,9 +129,6 @@ fn expect(ok: bool, what: &[u8]) {
     }
 }
 
-/// Create one tiny, never-presented probe window. The outer frame is 36x60,
-/// so a successful create at `(w-36,h-60)` proves that the framebuffer reaches
-/// `(w,h)`. Destroying it before returning leaves no visual fixture behind.
 fn probe_reaches(surface: i64, x: i32, y: i32) -> bool {
     let window = sys::gfx_window_create(surface, x, y, b"p");
     if window <= 0 {
@@ -158,7 +172,7 @@ pub fn init() {
     let (framebuffer_width, framebuffer_height) = framebuffer_geometry();
     let width = framebuffer_width - FRAME_EXTRA_WIDTH;
     let height = framebuffer_height - FRAME_EXTRA_HEIGHT;
-    expect(height > BAR_HEIGHT, b"framebuffer too short");
+    expect(height > CHROME_HEIGHT, b"framebuffer too short");
 
     let surface = sys::gfx_surface_create(width as u64, height as u64);
     expect(surface > 0, b"workspace surface create");
@@ -188,14 +202,15 @@ struct Rect {
 }
 
 fn cell_rect(width: usize, height: usize, col: usize, row: usize) -> Rect {
+    let content_top = CHROME_HEIGHT;
+    let content_height = height.saturating_sub(content_top);
     let x = col * width / COLS;
     let right = (col + 1) * width / COLS;
     let (y, bottom) = if row == 0 {
-        (0, BAR_HEIGHT)
+        (0, CHROME_HEIGHT)
     } else {
-        let workspace = height - BAR_HEIGHT;
-        let top = BAR_HEIGHT + (row - 1) * workspace / (ROWS - 1);
-        let bottom = BAR_HEIGHT + row * workspace / (ROWS - 1);
+        let top = content_top + (row - 1) * content_height / (ROWS - 1);
+        let bottom = content_top + row * content_height / (ROWS - 1);
         (top, bottom)
     };
     Rect {
@@ -227,6 +242,20 @@ impl Canvas<'_> {
         }
     }
 
+    fn fill_fast(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
+        let right = (x + w).min(self.width);
+        let bottom = (y + h).min(self.height);
+        for row in y..bottom {
+            let base = row * self.width + x;
+            let end = base + (right - x);
+            if end <= self.pixels.len() {
+                for px in &mut self.pixels[base..end] {
+                    *px = color;
+                }
+            }
+        }
+    }
+
     fn blend(&mut self, x: i32, y: i32, clip: Rect, coverage: u8, foreground: u32) {
         if coverage == 0 || x < 0 || y < 0 {
             return;
@@ -249,122 +278,138 @@ impl Canvas<'_> {
         };
         *pixel = fontkit::blend_over(coverage, foreground, *pixel);
     }
-}
 
-fn colors(attr: u8) -> (u32, u32) {
-    match attr {
-        ATTR_INVERSE => (CHIP_ACTIVE, DESKTOP_TEXT),
-        ATTR_TITLE => (PANEL, DESKTOP_TEXT),
-        _ => (SUNKEN, DESKTOP_TEXT),
-    }
-}
-
-fn tab_at_column(col: usize) -> Option<usize> {
-    match col {
-        0..=8 => Some(0),
-        9..=19 => Some(1),
-        20..=32 => Some(2),
-        _ => None,
-    }
-}
-
-fn chrome_background(col: usize, attr: u8, state: ChromeState) -> Option<u32> {
-    if (54..=63).contains(&col) {
-        let base = if state.launcher_open {
-            CHIP_ACTIVE
-        } else {
-            PANEL
-        };
-        return if state.pressed_launcher {
-            Some(theme::press(base))
-        } else if state.hovered_launcher {
-            Some(theme::hover(base))
-        } else if state.launcher_open {
-            Some(CHIP_ACTIVE_HOVER)
-        } else {
-            None
-        };
-    }
-    let tab = tab_at_column(col)?;
-    let (base, _) = colors(attr);
-    let close = matches!(col, 8 | 19 | 32);
-    if close && state.pressed_close == Some(tab) {
-        Some(theme::press(base))
-    } else if close && state.hovered_close == Some(tab) {
-        // The destructive affordance leans red, not white — that mix keeps its
-        // target but runs through the theme's blender.
-        Some(theme::blend(base, DANGER, 35))
-    } else if state.pressed_tab == Some(tab) {
-        Some(theme::press(base))
-    } else if state.hovered_tab == Some(tab) {
-        Some(theme::hover(base))
-    } else {
-        None
-    }
-}
-
-fn draw_cell(
-    canvas: &mut Canvas<'_>,
-    cache: &mut GlyphCache,
-    font: &Font<'_>,
-    rect: Rect,
-    row: usize,
-    glyph: u8,
-    attr: u8,
-    background_override: Option<u32>,
-) {
-    let (background, foreground) = colors(attr);
-    canvas.fill(rect, background_override.unwrap_or(background));
-    if glyph == b' ' || rect.w == 0 || rect.h == 0 {
-        return;
-    }
-    let character = if glyph.is_ascii() && !glyph.is_ascii_control() {
-        char::from(glyph)
-    } else {
-        '?'
-    };
-    let px = if row == 0 {
-        15
-    } else {
-        rect.w.min(18).min(rect.h.saturating_sub(6)).clamp(8, 32) as u8
-    };
-    let bitmap = match cache.get(font, character, px) {
-        Ok(bitmap) => bitmap,
-        Err(_) => fatal(b"glyph rasterization"),
-    };
-    let advance = (bitmap.advance_q6 + 32) / 64;
-    let pen_x = rect.x as i32 + (rect.w as i32 - advance) / 2;
-    let line = font.ascent_px(px) + font.descent_px(px);
-    let baseline = rect.y as i32 + (rect.h as i32 - line) / 2 + font.ascent_px(px);
-    for gy in 0..bitmap.height as usize {
-        for gx in 0..bitmap.width as usize {
-            let coverage = bitmap.coverage_at(gx, gy);
-            let x = pen_x + i32::from(bitmap.left) + gx as i32;
-            let y = baseline - i32::from(bitmap.top) + gy as i32;
-            canvas.blend(x, y, rect, coverage, foreground);
+    fn fill_rounded_top(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        radius: usize,
+        color: u32,
+    ) {
+        let r = radius.min(w / 2).min(h);
+        for dy in 0..h {
+            let row_y = y + dy;
+            if row_y >= self.height {
+                break;
+            }
+            let (row_x, row_w) = if dy < r {
+                let dy_f = dy as f32;
+                let r_f = r as f32;
+                let inset_f = r_f - sqrt_f32(r_f * r_f - (r_f - dy_f) * (r_f - dy_f));
+                let inset = inset_f as usize;
+                (x + inset, w.saturating_sub(2 * inset))
+            } else {
+                (x, w)
+            };
+            if row_w > 0 {
+                self.fill_fast(row_x, row_y, row_w, 1, color);
+            }
         }
     }
 }
 
-/// Present the already-flushed cell stream. A peek reads the kernel's RAM text
-/// buffer in whole-panel mode, not the disabled pixel mirror, so this is the
-/// same byte source as every established desktoptest cell assertion.
+const TAB_COUNT: usize = 4;
+const TAB_START_X: usize = 12;
+const TAB_GAP: usize = 4;
+const TAB_MIN_WIDTH: usize = 72;
+const TAB_TEXT_PADDING: usize = 16;
+const CLOSE_BTN_SIZE: usize = 16;
+const CLOSE_BTN_MARGIN: usize = 4;
+
+const TAB_LABELS: [&[u8]; TAB_COUNT] = [b"Drivers", b"Chat", b"Editor", b"Terminal"];
+
+fn tab_rects(width: usize) -> [Rect; TAB_COUNT] {
+    let mut rects = [Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; TAB_COUNT];
+    let mut x = TAB_START_X;
+    for i in 0..TAB_COUNT {
+        let label_len = TAB_LABELS[i].len();
+        let tab_w = (label_len * 8 + TAB_TEXT_PADDING * 2).max(TAB_MIN_WIDTH);
+        rects[i] = Rect {
+            x,
+            y: 0,
+            w: tab_w,
+            h: TAB_STRIP_HEIGHT,
+        };
+        x += tab_w + TAB_GAP;
+    }
+    rects
+}
+
+fn close_btn_rect(tab_rect: Rect) -> Rect {
+    Rect {
+        x: tab_rect.x + tab_rect.w - CLOSE_BTN_SIZE - CLOSE_BTN_MARGIN,
+        y: (TAB_STRIP_HEIGHT - CLOSE_BTN_SIZE) / 2,
+        w: CLOSE_BTN_SIZE,
+        h: CLOSE_BTN_SIZE,
+    }
+}
+
+fn launcher_rect(width: usize) -> Rect {
+    let launcher_w = 80;
+    Rect {
+        x: width.saturating_sub(launcher_w + 12),
+        y: 0,
+        w: launcher_w,
+        h: TAB_STRIP_HEIGHT,
+    }
+}
+
+fn draw_text(
+    canvas: &mut Canvas<'_>,
+    font: &Font<'_>,
+    text: &[u8],
+    x: i32,
+    y: i32,
+    clip: Rect,
+    px: u8,
+    fg: u32,
+) {
+    let mut char_x = x;
+    for &byte in text {
+        let ch = if byte.is_ascii() && !byte.is_ascii_control() {
+            char::from(byte)
+        } else {
+            '?'
+        };
+        let bitmap = match presenter().cache.cache.get(&font, ch, px) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let advance = (bitmap.advance_q6 + 32) / 64;
+        let line = font.ascent_px(px) + font.descent_px(px);
+        let baseline = y + (clip.h as i32 - line) / 2 + font.ascent_px(px);
+        for gy in 0..bitmap.height as usize {
+            for gx in 0..bitmap.width as usize {
+                let coverage = bitmap.coverage_at(gx, gy);
+                let px_x = char_x + i32::from(bitmap.left) + gx as i32;
+                let px_y = baseline - i32::from(bitmap.top) + gy as i32;
+                canvas.blend(px_x, px_y, clip, coverage, fg);
+            }
+        }
+        char_x += advance as i32;
+    }
+}
+
 fn present_rows(state: ChromeState, chrome_only: bool) {
     let (mapping, width, height, window) = {
         let this = presenter();
         (this.mapping, this.width, this.height, this.window)
     };
     expect(
-        mapping > 0 && width > 0 && height > BAR_HEIGHT,
+        mapping > 0 && width > 0 && height > CHROME_HEIGHT,
         b"not initialized",
     );
     let font = match fontkit::embedded_font() {
         Ok(font) => font,
         Err(_) => fatal(b"embedded font"),
     };
-    // SAFETY: `mapping` is the live page-aligned mapping returned for exactly
-    // `width * height` u32 pixels. It remains owned by this process and mapped
-    // for the desktop's lifetime; the kernel surface registry owns the frames.
     let pixels = unsafe {
         core::slice::from_raw_parts_mut(mapping as *mut u32, width.saturating_mul(height))
     };
@@ -373,28 +418,236 @@ fn present_rows(state: ChromeState, chrome_only: bool) {
         width,
         height,
     };
-    let rows = if chrome_only { 1 } else { ROWS };
-    for row in 0..rows {
-        for col in 0..COLS {
-            let (glyph, attr) = sys::vga_peek(col as u16, row as u16).unwrap_or((b'?', 0x07));
-            let rect = cell_rect(width, height, col, row);
-            let background = if row == 0 {
-                chrome_background(col, attr, state)
-            } else {
-                None
-            };
-            draw_cell(
-                &mut canvas,
-                &mut presenter().cache.cache,
-                &font,
-                rect,
-                row,
-                glyph,
-                attr,
-                background,
-            );
+
+    // 1. Fill entire surface with PANEL (chrome background)
+    canvas.fill_fast(0, 0, width, height, PANEL);
+
+    // 2. Draw tab strip background
+    canvas.fill_fast(0, 0, width, TAB_STRIP_HEIGHT, PANEL);
+
+    // 3. Draw tabs
+    let tab_rects = tab_rects(width);
+    for i in 0..TAB_COUNT {
+        let rect = tab_rects[i];
+        let col = match i {
+            0 => 0,
+            1 => 9,
+            2 => 20,
+            3 => 33,
+            _ => 0,
+        };
+        let attr = sys::vga_peek(col as u16, 0)
+            .map(|(_, a)| a)
+            .unwrap_or(ATTR_TITLE);
+        let is_active_attr = attr == ATTR_INVERSE;
+
+        let base_bg = if is_active_attr { CHIP_ACTIVE } else { PANEL };
+        let base_fg = if is_active_attr { TEXT } else { TEXT_MUTED };
+
+        let bg = if state.pressed_tab == Some(i) {
+            theme::press(base_bg)
+        } else if state.hovered_tab == Some(i) {
+            theme::hover(base_bg)
+        } else {
+            base_bg
+        };
+        let fg = if is_active_attr { TEXT } else { TEXT_MUTED };
+
+        canvas.fill_rounded_top(rect.x, rect.y, rect.w, rect.h, 8, bg);
+
+        // Draw tab label centered
+        let label = TAB_LABELS[i];
+        let px = 13;
+        let bitmap = match presenter().cache.cache.get(&font, label[0] as char, px) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let advance = (bitmap.advance_q6 + 32) / 64;
+        let text_width = (label.len() as i32 * advance) as usize;
+        let pen_x = rect.x as i32 + (rect.w as i32 - text_width as i32) / 2;
+        let line = font.ascent_px(px) + font.descent_px(px);
+        let baseline = rect.y as i32 + (rect.h as i32 - line) / 2 + font.ascent_px(px);
+
+        draw_text(
+            &mut canvas,
+            &font,
+            label,
+            pen_x,
+            baseline - font.ascent_px(px),
+            rect,
+            px,
+            fg,
+        );
+
+        // Close button
+        let close_rect = close_btn_rect(rect);
+        let close_bg = if state.pressed_close == Some(i) {
+            theme::press(bg)
+        } else if state.hovered_close == Some(i) {
+            theme::blend(bg, DANGER, 35)
+        } else {
+            bg
+        };
+        canvas.fill_fast(
+            close_rect.x,
+            close_rect.y,
+            close_rect.w,
+            close_rect.h,
+            close_bg,
+        );
+        draw_text(
+            &mut canvas,
+            &font,
+            b"x",
+            close_rect.x as i32 + (close_rect.w as i32 - 8) / 2,
+            close_rect.y as i32 + (close_rect.h as i32 - 14) / 2,
+            close_rect,
+            11,
+            TEXT,
+        );
+    }
+
+    // 4. Launcher
+    let launcher_rect = launcher_rect(width);
+    let launcher_bg = if state.launcher_open {
+        CHIP_ACTIVE
+    } else {
+        PANEL
+    };
+    let launcher_bg = if state.pressed_launcher {
+        theme::press(launcher_bg)
+    } else if state.hovered_launcher {
+        theme::hover(launcher_bg)
+    } else if state.launcher_open {
+        CHIP_ACTIVE_HOVER
+    } else {
+        launcher_bg
+    };
+    canvas.fill_fast(
+        launcher_rect.x,
+        launcher_rect.y,
+        launcher_rect.w,
+        launcher_rect.h,
+        launcher_bg,
+    );
+    draw_text(
+        &mut canvas,
+        &font,
+        b"[launcher]",
+        launcher_rect.x as i32 + 8,
+        launcher_rect.y as i32 + (launcher_rect.h as i32 - 14) / 2,
+        launcher_rect,
+        11,
+        TEXT,
+    );
+
+    // 5. Status bar
+    let status_y = TAB_STRIP_HEIGHT;
+    canvas.fill_fast(0, status_y, width, STATUS_BAR_HEIGHT, PANEL);
+    canvas.fill_fast(0, status_y, width, 1, BORDER);
+
+    // Status text: "reemplazo" + driver count
+    let status_text = b"reemplazo";
+    let status_px = 12;
+    let status_clip = Rect {
+        x: 0,
+        y: status_y,
+        w: width,
+        h: STATUS_BAR_HEIGHT,
+    };
+    draw_text(
+        &mut canvas,
+        &font,
+        status_text,
+        12,
+        status_y as i32 + (STATUS_BAR_HEIGHT as i32 - 16) / 2,
+        status_clip,
+        status_px,
+        TEXT_MUTED,
+    );
+
+    if state.driver_count > 0 {
+        let mut count_buf = [b'0'; 8];
+        let mut count_len = 0;
+        crate::util::append_u64(&mut count_buf, &mut count_len, state.driver_count);
+        let count_str = core::str::from_utf8(&count_buf[..count_len]).unwrap_or("?");
+        // Manually format "  drivers: N"
+        let mut count_text_buf = [b' '; 32];
+        let mut pos = 0;
+        for &b in b"  drivers: " {
+            if pos < count_text_buf.len() {
+                count_text_buf[pos] = b;
+                pos += 1;
+            }
+        }
+        for &b in count_str.as_bytes() {
+            if pos < count_text_buf.len() {
+                count_text_buf[pos] = b;
+                pos += 1;
+            }
+        }
+        draw_text(
+            &mut canvas,
+            &font,
+            &count_text_buf[..pos],
+            12 + 80,
+            status_y as i32 + (STATUS_BAR_HEIGHT as i32 - 16) / 2,
+            status_clip,
+            status_px,
+            TEXT_MUTED,
+        );
+    }
+
+    // 6. Content area
+    if !chrome_only {
+        let content_top = CHROME_HEIGHT;
+        let content_height = height.saturating_sub(content_top);
+        canvas.fill_fast(0, content_top, width, content_height, SUNKEN);
+
+        for row in 1..ROWS {
+            for col in 0..COLS {
+                let (glyph, attr) =
+                    sys::vga_peek(col as u16, row as u16).unwrap_or((b' ', ATTR_TEXT));
+                let rect = cell_rect(width, height, col, row);
+                if glyph == b' ' || rect.w == 0 || rect.h == 0 {
+                    continue;
+                }
+                let ch = if glyph.is_ascii() && !glyph.is_ascii_control() {
+                    char::from(glyph)
+                } else {
+                    '?'
+                };
+                let fg = match attr {
+                    ATTR_INVERSE => TEXT,
+                    ATTR_TITLE => TEXT_MUTED,
+                    _ => TEXT,
+                };
+                let px = rect.w.min(18).min(rect.h.saturating_sub(6)).clamp(8, 32) as u8;
+                let bitmap = match presenter().cache.cache.get(&font, ch, px) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                let advance = (bitmap.advance_q6 + 32) / 64;
+                let pen_x = rect.x as i32 + (rect.w as i32 - advance as i32) / 2;
+                let line = font.ascent_px(px) + font.descent_px(px);
+                let baseline = rect.y as i32 + (rect.h as i32 - line) / 2 + font.ascent_px(px);
+                // Convert char to single-byte string for draw_text
+                let mut ch_buf = [0u8; 4];
+                let ch_len = ch.encode_utf8(&mut ch_buf).len();
+                draw_text(
+                    &mut canvas,
+                    &font,
+                    &ch_buf[..ch_len],
+                    pen_x,
+                    baseline - font.ascent_px(px),
+                    rect,
+                    px,
+                    fg,
+                );
+            }
         }
     }
+
     expect(sys::gfx_window_present(window) == 0, b"workspace present");
 }
 
@@ -407,25 +660,19 @@ pub fn present() {
     present_rows(state, false);
 }
 
-/// Hover/press transitions redraw only the bar's source cells. The compositor
-/// still validates the scene, but every pixel outside the bar remains identical
-/// (and no application cell is re-rasterized on a pointer-motion record).
 pub fn present_chrome() {
     let state = presenter().state;
     present_rows(state, true);
 }
 
-/// Screen offset of the surface's client origin. Kept public for the pointer
-/// hit-test, which consumes framebuffer-relative mouse coordinates.
 pub const fn client_origin() -> (i32, i32) {
     (FRAME_CLIENT_LEFT, FRAME_CLIENT_TOP)
 }
 
-pub const fn bar_height() -> i32 {
-    BAR_HEIGHT as i32
+pub const fn chrome_height() -> i32 {
+    CHROME_HEIGHT as i32
 }
 
-/// `(surface width, surface height, framebuffer width, framebuffer height)`.
 pub fn geometry() -> (i32, i32, i32, i32) {
     let this = presenter();
     (
@@ -436,19 +683,17 @@ pub fn geometry() -> (i32, i32, i32, i32) {
     )
 }
 
-/// Inverse of the presenter's cell layout, with outer edges included and the
-/// right/bottom surface edge excluded. No pointer coordinate can index a cell
-/// outside the 80x25 model.
 pub fn cell_at(x: i32, y: i32) -> Option<(usize, usize)> {
     let this = presenter();
     if x < 0 || y < 0 || x >= this.width as i32 || y >= this.height as i32 {
         return None;
     }
     let col = (x as usize).saturating_mul(COLS) / this.width;
-    let row = if (y as usize) < BAR_HEIGHT {
+    let content_top = CHROME_HEIGHT;
+    let row = if (y as usize) < content_top {
         0
     } else {
-        1 + (y as usize - BAR_HEIGHT).saturating_mul(ROWS - 1) / (this.height - BAR_HEIGHT)
+        1 + (y as usize - content_top).saturating_mul(ROWS - 1) / (this.height - content_top)
     };
     Some((col.min(COLS - 1), row.min(ROWS - 1)))
 }

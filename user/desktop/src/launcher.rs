@@ -10,7 +10,7 @@ const FIRST_COL: usize = 8;
 const LAST_COL: usize = 48;
 const ENTRY_COL_FIRST: usize = 10;
 const ENTRY_COL_LAST: usize = 42;
-const ENTRY_ROWS: [usize; 3] = [5, 7, 9];
+const ENTRY_ROWS: [usize; 4] = [5, 7, 9, 11];
 
 pub fn entry_at_cell(col: usize, row: usize) -> Option<usize> {
     if !(ENTRY_COL_FIRST..=ENTRY_COL_LAST).contains(&col) {
@@ -19,10 +19,10 @@ pub fn entry_at_cell(col: usize, row: usize) -> Option<usize> {
     ENTRY_ROWS.iter().position(|candidate| *candidate == row)
 }
 
-pub fn render(screen: &Screen, active: usize, closed: &[bool; 3]) {
-    for row in 3..=11 {
+pub fn render(screen: &Screen, active: usize, closed: &[bool; 4]) {
+    for row in 3..=13 {
         for col in FIRST_COL..=LAST_COL {
-            let attr = if row == 3 || row == 11 {
+            let attr = if row == 3 || row == 13 {
                 ATTR_TITLE
             } else {
                 ATTR_TEXT
@@ -31,7 +31,12 @@ pub fn render(screen: &Screen, active: usize, closed: &[bool; 3]) {
         }
     }
     screen.text(FIRST_COL as u16, 3, b" reemplazo launcher", ATTR_TITLE);
-    let names = [b"1  chat".as_slice(), b"2  editor", b"3  terminal"];
+    let names = [
+        b"1  drivers",
+        b"2  chat".as_slice(),
+        b"3  editor",
+        b"4  terminal",
+    ];
     for (index, name) in names.iter().enumerate() {
         let row = ENTRY_ROWS[index] as u16;
         let attr = if index == active {
@@ -53,13 +58,13 @@ pub fn render(screen: &Screen, active: usize, closed: &[bool; 3]) {
     }
     screen.text(
         FIRST_COL as u16,
-        11,
+        13,
         b" Enter/open  Up/Down/select  Esc/close ",
         ATTR_TITLE,
     );
 }
 
-pub fn activate(index: usize, active: &mut usize, closed: &mut [bool; 3]) -> Option<usize> {
+pub fn activate(index: usize, active: &mut usize, closed: &mut [bool; 4]) -> Option<usize> {
     if index >= closed.len() {
         return None;
     }

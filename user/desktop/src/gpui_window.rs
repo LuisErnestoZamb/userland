@@ -124,6 +124,17 @@ impl Element for TerminalScene {
     }
 }
 
+/// G5: drivers tab content rendered through the GPUI API.
+struct DriversScene;
+impl Element for DriversScene {
+    fn id(&self) -> ElementId {
+        ElementId::Named("gpui-drivers")
+    }
+    fn paint(&self, cx: &mut PaintContext<'_>, bounds: Bounds<Pixels>) {
+        crate::drivers::paint_gpui(cx.canvas_mut(), bounds);
+    }
+}
+
 fn write_u64_dec(mut value: u64) {
     let mut buf = [b'0'; 20];
     let mut index = buf.len();
@@ -238,6 +249,11 @@ pub fn paint_chat(window: &mut Window) {
 /// G5: repaint the live window with terminal content.
 pub fn paint_terminal(window: &mut Window) {
     let _ = draw_and_present(window, &TerminalScene, b"terminal");
+}
+
+/// G5: repaint the live window with drivers tab content.
+pub fn paint_drivers(window: &mut Window) {
+    let _ = draw_and_present(window, &DriversScene, b"drivers");
 }
 
 /// G4: repaint the live window with the fixed G3 §10 scene.
