@@ -439,6 +439,7 @@ pub extern "C" fn main() -> ! {
     #[cfg(not(feature = "fixture"))]
     {
         let (content_x, content_y) = presenter::client_origin();
+        let content_y = content_y + presenter::chrome_height();
         let (_, _, fb_width, fb_height) = presenter::geometry();
         let content_width = fb_width - content_x;
         let content_height = fb_height - content_y;
