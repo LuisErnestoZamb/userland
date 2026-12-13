@@ -1,12 +1,8 @@
-//! G3 / UAL-10: additive GPUI window proof for the desktop.
-//! G4: editor tab renders through the GPUI API in this same client area.
-//! G5: chat and terminal tabs render through the GPUI API too.
-//!
-//! Opens a 200x150 GPUI-shaped window at (660, 420) below the console band,
-//! paints the packet §10 fixed scene, presents it, and keeps it live so the
-//! desktoptest PPM screendump can assert the four screen pixels. The text
-//! tabs and their VGA cell assertions are untouched (additive). On refusal
-//! a loud serial diagnostic names the errno; never a silent skip.
+//! Full-screen GPUI content area under the presenter's tab strip.
+//! The presenter owns the tab strip (y=0..35); this module provides a
+//! full-width, full-height client area at y=CHROME_HEIGHT..framebuffer_height
+//! for Chat, Editor, and Terminal tabs. Drivers tab renders directly in the
+//! presenter (no GPUI window).
 
 use mmpolicy::theme;
 use user_gpui::{
@@ -14,35 +10,67 @@ use user_gpui::{
 };
 use userlib as sys;
 
-const WIDTH: i32 = 200;
-const HEIGHT: i32 = 150;
-const WINDOW_X: i32 = 660;
-const WINDOW_Y: i32 = 420;
-const TITLE: &str = "gpui";
+/// The GPUI content area is full-framebuffer width, starting below the tab strip.
+/// These constants are set at runtime in `init()` based on actual framebuffer geometry.
+static mut CONTENT_X: i32 = 0;
+static mut CONTENT_Y: i32 = 0;
+static mut CONTENT_WIDTH: i32 = 0;
+static mut CONTENT_HEIGHT: i32 = 0;
+static mut INITIALIZED: bool = false;
 
-// Window frame geometry (borrowed from kernel's mmpolicy::WINDOW_BORDER and TITLE_HEIGHT)
-// Frame = border (2px) + client + border (2px) + title (28px)
-#[allow(dead_code)] // Public API for window geometry queries
-pub const FRAME_LEFT: i32 = WINDOW_X;
-#[allow(dead_code)]
-pub const FRAME_TOP: i32 = WINDOW_Y;
-#[allow(dead_code)]
-pub const FRAME_WIDTH: i32 = WIDTH + 4; // 200 + 2*2 border
-#[allow(dead_code)]
-pub const FRAME_HEIGHT: i32 = HEIGHT + 32; // 150 + 2*2 border + 28 title
-pub const BORDER: i32 = 2;
-pub const TITLE_HEIGHT: i32 = 28;
-
-// Client rect: frame inset by border, then title area removed
-pub const CLIENT_X: i32 = WINDOW_X + BORDER;
-pub const CLIENT_Y: i32 = WINDOW_Y + BORDER + TITLE_HEIGHT;
-pub const CLIENT_WIDTH: i32 = WIDTH;
-pub const CLIENT_HEIGHT: i32 = HEIGHT;
-
-/// Check if screen coordinates (x, y) are inside the GPUI window's client rect.
-pub const fn client_contains(x: i32, y: i32) -> bool {
-    x >= CLIENT_X && x < CLIENT_X + CLIENT_WIDTH && y >= CLIENT_Y && y < CLIENT_Y + CLIENT_HEIGHT
+/// Initialize the content area geometry. Must be called after presenter::init().
+pub fn init(content_x: i32, content_y: i32, content_width: i32, content_height: i32) {
+    unsafe {
+        CONTENT_X = content_x;
+        CONTENT_Y = content_y;
+        CONTENT_WIDTH = content_width;
+        CONTENT_HEIGHT = content_height;
+        INITIALIZED = true;
+    }
 }
+
+/// Get the content area origin (top-left in framebuffer coordinates).
+pub fn content_origin() -> (i32, i32) {
+    unsafe { (CONTENT_X, CONTENT_Y) }
+}
+
+/// Get the content area size.
+pub fn content_size() -> (i32, i32) {
+    unsafe { (CONTENT_WIDTH, CONTENT_HEIGHT) }
+}
+
+/// Check if screen coordinates (x, y) are inside the GPUI content area.
+pub fn client_contains(x: i32, y: i32) -> bool {
+    unsafe {
+        if !INITIALIZED {
+            return false;
+        }
+        x >= CONTENT_X
+            && x < CONTENT_X + CONTENT_WIDTH
+            && y >= CONTENT_Y
+            && y < CONTENT_Y + CONTENT_HEIGHT
+    }
+}
+
+// Window frame geometry (no window frame - content area is borderless)
+pub const BORDER: i32 = 0;
+pub const TITLE_HEIGHT: i32 = 0;
+
+/// Frame geometry for compatibility with existing tests (all zero - no frame).
+#[allow(dead_code)]
+pub const FRAME_LEFT: i32 = 0;
+#[allow(dead_code)]
+pub const FRAME_TOP: i32 = 0;
+#[allow(dead_code)]
+pub const FRAME_WIDTH: i32 = 0;
+#[allow(dead_code)]
+pub const FRAME_HEIGHT: i32 = 0;
+
+// Client rect = content area (no border, no title)
+pub const CLIENT_X: i32 = 0;
+pub const CLIENT_Y: i32 = 0;
+pub const CLIENT_WIDTH: i32 = 0;
+pub const CLIENT_HEIGHT: i32 = 0;
 
 // The paint roles are the theme's — no local palette. The client background is
 // the chrome surface, text is the theme's primary text role. The G3 fixed scene
@@ -192,20 +220,26 @@ fn draw_and_present(window: &mut Window, root: &dyn Element, label: &[u8]) -> bo
     true
 }
 
-/// Open, paint, and present the G3 GPUI scene window. The window is kept
-/// live (not closed) so the pixels remain on screen for the screendump.
+/// Open a full-screen GPUI window for the content area (below tab strip).
 /// Returns the live window on success; on refusal it logs a loud diagnostic
-/// and returns `None` (the desktop continues — the pixel assertions fail
-/// loudly as detection, this line is the diagnosis).
+/// and returns `None`.
 pub fn present() -> Option<Window> {
+    let (content_x, content_y) = content_origin();
+    let (content_width, content_height) = content_size();
+
+    if content_width <= 0 || content_height <= 0 {
+        sys::write_str("gpui: content area not initialized\n");
+        return None;
+    }
+
     let mut window = match Window::open(
-        px(WINDOW_X),
-        px(WINDOW_Y),
+        px(content_x),
+        px(content_y),
         Size {
-            width: px(WIDTH),
-            height: px(HEIGHT),
+            width: px(content_width),
+            height: px(content_height),
         },
-        TITLE,
+        "", // No title - borderless content area
     ) {
         Ok(window) => window,
         Err(user_gpui::WindowError::Refused(errno)) => {
@@ -226,37 +260,37 @@ pub fn present() -> Option<Window> {
         }
     };
 
-    if !draw_and_present(&mut window, &GpuiScene, b"present") {
+    // Paint initial content (Chat scene as default)
+    if !draw_and_present(&mut window, &ChatScene, b"present") {
         let _ = window.close();
         return None;
     }
-    // Keep the existing B4 window marker so desktoptest's serial gate stays
-    // satisfiable; the G3 proof itself is the PPM screendump (packet §10).
     sys::write_str("DESKTOP_WINDOW_OK\n");
     Some(window)
 }
 
-/// G4: repaint the live window with editor content (GPUI API in client area).
+/// Repaint the live window with editor content (GPUI API in client area).
 pub fn paint_editor(window: &mut Window) {
     let _ = draw_and_present(window, &EditorScene, b"editor");
 }
 
-/// G5: repaint the live window with chat content.
+/// Repaint the live window with chat content.
 pub fn paint_chat(window: &mut Window) {
     let _ = draw_and_present(window, &ChatScene, b"chat");
 }
 
-/// G5: repaint the live window with terminal content.
+/// Repaint the live window with terminal content.
 pub fn paint_terminal(window: &mut Window) {
     let _ = draw_and_present(window, &TerminalScene, b"terminal");
 }
 
-/// G5: repaint the live window with drivers tab content.
-pub fn paint_drivers(window: &mut Window) {
-    let _ = draw_and_present(window, &DriversScene, b"drivers");
+/// Drivers tab no longer uses GPUI - renders directly in presenter.
+/// This function is kept for compatibility but does nothing.
+pub fn paint_drivers(_window: &mut Window) {
+    // Drivers content is rendered by presenter::present_drivers_content()
 }
 
-/// G4: repaint the live window with the fixed G3 §10 scene.
+/// Repaint the live window with the fixed G3 §10 scene.
 #[allow(dead_code)]
 pub fn paint_fixed(window: &mut Window) {
     let _ = draw_and_present(window, &GpuiScene, b"fixed");

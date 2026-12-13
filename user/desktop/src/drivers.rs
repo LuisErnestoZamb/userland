@@ -12,20 +12,20 @@ const ENTRY_SIZE: usize = sys::DRIVER_INFO_ENTRY_SIZE;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-struct DriverEntry {
-    bus: u8,
-    device: u8,
-    function: u8,
-    _reserved0: u8,
-    vendor_id: u16,
-    device_id: u16,
-    class: u8,
-    subclass: u8,
-    prog_if: u8,
-    revision: u8,
-    state: u8,
-    name: [u8; 64],
-    _reserved1: [u8; 3],
+pub struct DriverEntry {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub _reserved0: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub revision: u8,
+    pub state: u8,
+    pub name: [u8; 64],
+    pub _reserved1: [u8; 3],
 }
 
 const _: () = assert!(core::mem::size_of::<DriverEntry>() == ENTRY_SIZE);
@@ -434,4 +434,34 @@ pub fn paint_gpui(
 
 pub fn get_count() -> u64 {
     drivers_tab().get_count()
+}
+
+/// Load driver data for painting (called from presenter).
+pub fn load_for_paint() {
+    drivers_tab().load();
+}
+
+/// Get driver count for painting.
+pub fn get_count_for_paint() -> u64 {
+    drivers_tab().get_count()
+}
+
+/// Get scroll position for painting.
+pub fn get_scroll_for_paint() -> usize {
+    drivers_tab().scroll
+}
+
+/// Get driver entries for painting.
+pub fn get_entries_for_paint() -> &'static [DriverEntry; MAX_ENTRIES] {
+    &drivers_tab().entries
+}
+
+/// Get class string for painting.
+pub fn class_str_for_paint(class: u8, subclass: u8, prog_if: u8) -> &'static [u8] {
+    DriversTab::class_str(class, subclass, prog_if)
+}
+
+/// Get state string for painting.
+pub fn state_str_for_paint(state: u8) -> &'static [u8] {
+    DriversTab::state_str(state)
 }

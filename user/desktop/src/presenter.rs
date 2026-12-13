@@ -35,8 +35,7 @@ fn sqrt_f32(x: f32) -> f32 {
 const COLS: usize = 80;
 const ROWS: usize = 25;
 const TAB_STRIP_HEIGHT: usize = 36;
-const STATUS_BAR_HEIGHT: usize = 20;
-const CHROME_HEIGHT: usize = TAB_STRIP_HEIGHT + STATUS_BAR_HEIGHT;
+const CHROME_HEIGHT: usize = TAB_STRIP_HEIGHT;
 const FRAME_CLIENT_LEFT: i32 = 2;
 const FRAME_CLIENT_TOP: i32 = 24;
 const FRAME_EXTRA_WIDTH: usize = 4;
@@ -320,7 +319,7 @@ const CLOSE_BTN_MARGIN: usize = 4;
 
 const TAB_LABELS: [&[u8]; TAB_COUNT] = [b"Drivers", b"Chat", b"Editor", b"Terminal"];
 
-fn tab_rects(width: usize) -> [Rect; TAB_COUNT] {
+fn tab_rects(_width: usize) -> [Rect; TAB_COUNT] {
     let mut rects = [Rect {
         x: 0,
         y: 0,
@@ -442,7 +441,7 @@ fn present_rows(state: ChromeState, chrome_only: bool) {
         let is_active_attr = attr == ATTR_INVERSE;
 
         let base_bg = if is_active_attr { CHIP_ACTIVE } else { PANEL };
-        let base_fg = if is_active_attr { TEXT } else { TEXT_MUTED };
+        let _base_fg = if is_active_attr { TEXT } else { TEXT_MUTED };
 
         let bg = if state.pressed_tab == Some(i) {
             theme::press(base_bg)
@@ -541,64 +540,7 @@ fn present_rows(state: ChromeState, chrome_only: bool) {
         TEXT,
     );
 
-    // 5. Status bar
-    let status_y = TAB_STRIP_HEIGHT;
-    canvas.fill_fast(0, status_y, width, STATUS_BAR_HEIGHT, PANEL);
-    canvas.fill_fast(0, status_y, width, 1, BORDER);
-
-    // Status text: "reemplazo" + driver count
-    let status_text = b"reemplazo";
-    let status_px = 12;
-    let status_clip = Rect {
-        x: 0,
-        y: status_y,
-        w: width,
-        h: STATUS_BAR_HEIGHT,
-    };
-    draw_text(
-        &mut canvas,
-        &font,
-        status_text,
-        12,
-        status_y as i32 + (STATUS_BAR_HEIGHT as i32 - 16) / 2,
-        status_clip,
-        status_px,
-        TEXT_MUTED,
-    );
-
-    if state.driver_count > 0 {
-        let mut count_buf = [b'0'; 8];
-        let mut count_len = 0;
-        crate::util::append_u64(&mut count_buf, &mut count_len, state.driver_count);
-        let count_str = core::str::from_utf8(&count_buf[..count_len]).unwrap_or("?");
-        // Manually format "  drivers: N"
-        let mut count_text_buf = [b' '; 32];
-        let mut pos = 0;
-        for &b in b"  drivers: " {
-            if pos < count_text_buf.len() {
-                count_text_buf[pos] = b;
-                pos += 1;
-            }
-        }
-        for &b in count_str.as_bytes() {
-            if pos < count_text_buf.len() {
-                count_text_buf[pos] = b;
-                pos += 1;
-            }
-        }
-        draw_text(
-            &mut canvas,
-            &font,
-            &count_text_buf[..pos],
-            12 + 80,
-            status_y as i32 + (STATUS_BAR_HEIGHT as i32 - 16) / 2,
-            status_clip,
-            status_px,
-            TEXT_MUTED,
-        );
-    }
-
-    // 6. Content area
+    // 5. Content area (directly below tab strip, no status bar)
     if !chrome_only {
         let content_top = CHROME_HEIGHT;
         let content_height = height.saturating_sub(content_top);
@@ -696,4 +638,243 @@ pub fn cell_at(x: i32, y: i32) -> Option<(usize, usize)> {
         1 + (y as usize - content_top).saturating_mul(ROWS - 1) / (this.height - content_top)
     };
     Some((col.min(COLS - 1), row.min(ROWS - 1)))
+}
+
+/// Hit-test a tab at the given framebuffer coordinates.
+/// Returns the tab index if a tab was hit, or None.
+pub fn hit_test_tab(x: i32, y: i32) -> Option<usize> {
+    let this = presenter();
+    if x < 0 || y < 0 || x >= this.width as i32 || y >= this.height as i32 {
+        return None;
+    }
+    if y >= TAB_STRIP_HEIGHT as i32 {
+        return None;
+    }
+    let tab_rects = tab_rects(this.width);
+    for (i, rect) in tab_rects.iter().enumerate() {
+        if x >= rect.x as i32 && x < (rect.x + rect.w) as i32 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Hit-test a close button at the given framebuffer coordinates.
+/// Returns the tab index if a close button was hit, or None.
+pub fn hit_test_close(x: i32, y: i32) -> Option<usize> {
+    let this = presenter();
+    if x < 0 || y < 0 || x >= this.width as i32 || y >= this.height as i32 {
+        return None;
+    }
+    if y >= TAB_STRIP_HEIGHT as i32 {
+        return None;
+    }
+    let tab_rects = tab_rects(this.width);
+    for (i, rect) in tab_rects.iter().enumerate() {
+        let close_rect = close_btn_rect(*rect);
+        if x >= close_rect.x as i32
+            && x < (close_rect.x + close_rect.w) as i32
+            && y >= close_rect.y as i32
+            && y < (close_rect.y + close_rect.h) as i32
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Hit-test the launcher at the given framebuffer coordinates.
+pub fn hit_test_launcher(x: i32, y: i32) -> bool {
+    let this = presenter();
+    if x < 0 || y < 0 || x >= this.width as i32 || y >= this.height as i32 {
+        return false;
+    }
+    if y >= TAB_STRIP_HEIGHT as i32 {
+        return false;
+    }
+    let launcher_rect = launcher_rect(this.width);
+    x >= launcher_rect.x as i32 && x < (launcher_rect.x + launcher_rect.w) as i32
+}
+
+/// Render the drivers table directly into the presenter's content area (no GPUI).
+/// This replaces the floating GPUI window for the Drivers tab.
+pub fn present_drivers_content() {
+    let (mapping, width, height, window) = {
+        let this = presenter();
+        (this.mapping, this.width, this.height, this.window)
+    };
+    expect(
+        mapping > 0 && width > 0 && height > CHROME_HEIGHT,
+        b"not initialized",
+    );
+    let font = match fontkit::embedded_font() {
+        Ok(font) => font,
+        Err(_) => fatal(b"embedded font"),
+    };
+    let pixels = unsafe {
+        core::slice::from_raw_parts_mut(mapping as *mut u32, width.saturating_mul(height))
+    };
+    let mut canvas = Canvas {
+        pixels,
+        width,
+        height,
+    };
+
+    let content_top = CHROME_HEIGHT;
+    let content_height = height.saturating_sub(content_top);
+    canvas.fill_fast(0, content_top, width, content_height, SUNKEN);
+
+    // Load driver data
+    crate::drivers::load_for_paint();
+    let count = crate::drivers::get_count_for_paint();
+    let entries = crate::drivers::get_entries_for_paint();
+
+    // Header row
+    let header = "PCI location  Vendor:Device  Class        Name                          State";
+    let header_y = content_top + 4;
+    let header_clip = Rect {
+        x: 8,
+        y: header_y,
+        w: width.saturating_sub(16),
+        h: 20,
+    };
+    draw_text(
+        &mut canvas,
+        &font,
+        header.as_bytes(),
+        8,
+        (header_y + 14) as i32,
+        header_clip,
+        12,
+        TEXT_MUTED,
+    );
+
+    // List rows
+    let row_h = 18;
+    let max_rows = content_height.saturating_sub(30) / row_h;
+    let total = count as usize;
+    let scroll = crate::drivers::get_scroll_for_paint();
+    let scroll = scroll.min(total.saturating_sub(max_rows));
+    let first = total
+        .saturating_sub(max_rows)
+        .saturating_sub(scroll)
+        .min(total.saturating_sub(1));
+
+    for visible in 0..max_rows {
+        let idx = first + visible;
+        if idx >= total {
+            break;
+        }
+        let entry = &entries[idx];
+        let y = header_y + 20 + (visible * row_h);
+
+        // PCI location: BB:DD.F
+        let mut loc = [b' '; 16];
+        let mut pos = 0;
+        fn hex_byte(buf: &mut [u8], pos: &mut usize, v: u8) {
+            let hi = (v >> 4) & 0xF;
+            let lo = v & 0xF;
+            buf[*pos] = if hi < 10 { b'0' + hi } else { b'A' + hi - 10 };
+            *pos += 1;
+            buf[*pos] = if lo < 10 { b'0' + lo } else { b'A' + lo - 10 };
+            *pos += 1;
+        }
+        hex_byte(&mut loc, &mut pos, entry.bus);
+        loc[pos] = b':';
+        pos += 1;
+        hex_byte(&mut loc, &mut pos, entry.device);
+        loc[pos] = b'.';
+        pos += 1;
+        hex_byte(&mut loc, &mut pos, entry.function);
+        let loc_str = core::str::from_utf8(&loc[..pos]).unwrap_or("?");
+
+        // Vendor:Device
+        let mut vd = [b' '; 16];
+        pos = 0;
+        hex_byte(&mut vd, &mut pos, (entry.vendor_id >> 8) as u8);
+        hex_byte(&mut vd, &mut pos, entry.vendor_id as u8);
+        vd[pos] = b':';
+        pos += 1;
+        hex_byte(&mut vd, &mut pos, (entry.device_id >> 8) as u8);
+        hex_byte(&mut vd, &mut pos, entry.device_id as u8);
+        let vd_str = core::str::from_utf8(&vd[..pos]).unwrap_or("?");
+
+        // Class
+        let class_str =
+            crate::drivers::class_str_for_paint(entry.class, entry.subclass, entry.prog_if);
+        let class_str = core::str::from_utf8(class_str).unwrap_or("?");
+
+        // Name
+        let name_len = entry.name.iter().position(|&b| b == 0).unwrap_or(64);
+        let name = core::str::from_utf8(&entry.name[..name_len]).unwrap_or("?");
+
+        // State
+        let state_str = crate::drivers::state_str_for_paint(entry.state);
+        let state_str = core::str::from_utf8(state_str).unwrap_or("?");
+
+        // Build line
+        let mut line_buf = [b' '; 120];
+        let mut line_len = 0usize;
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], loc_str.as_bytes());
+        line_len += loc_str.len();
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], b"  ");
+        line_len += 2;
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], vd_str.as_bytes());
+        line_len += vd_str.len();
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], b"  ");
+        line_len += 2;
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], class_str.as_bytes());
+        line_len += class_str.len();
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], b"  ");
+        line_len += 2;
+        // Pad name to 30 chars
+        let name_bytes = name.as_bytes();
+        let name_display_len = name_bytes.len().min(30);
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], &name_bytes[..name_display_len]);
+        line_len += name_display_len;
+        for _ in name_display_len..30 {
+            if line_len < line_buf.len() {
+                line_buf[line_len] = b' ';
+                line_len += 1;
+            }
+        }
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], b"  ");
+        line_len += 2;
+        let _ = crate::util::copy_bytes(&mut line_buf[line_len..], state_str.as_bytes());
+        line_len += state_str.len();
+        let line = core::str::from_utf8(&line_buf[..line_len]).unwrap_or("?");
+
+        let fg = if entry.state == 2 { TEXT } else { TEXT_MUTED };
+        let row_clip = Rect {
+            x: 8,
+            y,
+            w: width.saturating_sub(16),
+            h: row_h,
+        };
+        draw_text(
+            &mut canvas,
+            &font,
+            line.as_bytes(),
+            8,
+            (y + 14) as i32,
+            row_clip,
+            12,
+            fg,
+        );
+    }
+
+    // Scrollbar indicator (simple)
+    if total > max_rows {
+        let bar_x = width - 10;
+        let bar_y = content_top + 30;
+        let bar_h = content_height - 30;
+        let thumb_h = ((max_rows as f32 / total as f32) * bar_h as f32) as usize;
+        let thumb_y = bar_y
+            + ((scroll as f32 / total.saturating_sub(max_rows) as f32) * (bar_h - thumb_h) as f32)
+                as usize;
+        canvas.fill_fast(bar_x, bar_y, 6, bar_h, BORDER);
+        canvas.fill_fast(bar_x, thumb_y, 6, thumb_h.max(10), CHIP_ACTIVE);
+    }
+
+    expect(sys::gfx_window_present(window) == 0, b"workspace present");
 }

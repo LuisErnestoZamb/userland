@@ -196,33 +196,24 @@ impl Pointer {
         (!was_down && is_down, was_down && !is_down)
     }
 
-    fn surface_cell(&self) -> Option<(usize, usize)> {
-        let (origin_x, origin_y) = presenter::client_origin();
-        presenter::cell_at(self.x - origin_x, self.y - origin_y)
-    }
-
     fn bar_hit(&self) -> Option<BarHit> {
-        let (col, row) = self.surface_cell()?;
-        if row != 0 {
-            return None;
+        // Use presenter's pixel-based hit testing for tabs and close buttons
+        if let Some(tab) = presenter::hit_test_tab(self.x, self.y) {
+            return Some(BarHit::Tab(tab));
         }
-        match col {
-            8 => Some(BarHit::Close(0)),
-            19 => Some(BarHit::Close(1)),
-            32 => Some(BarHit::Close(2)),
-            42 => Some(BarHit::Close(3)),
-            0..=7 => Some(BarHit::Tab(0)),
-            9..=18 => Some(BarHit::Tab(1)),
-            20..=31 => Some(BarHit::Tab(2)),
-            33..=41 => Some(BarHit::Tab(3)),
-            54..=63 => Some(BarHit::Launcher),
-            _ => None,
+        if let Some(close) = presenter::hit_test_close(self.x, self.y) {
+            return Some(BarHit::Close(close));
         }
+        if presenter::hit_test_launcher(self.x, self.y) {
+            return Some(BarHit::Launcher);
+        }
+        None
     }
 
     fn launcher_entry(&self) -> Option<usize> {
-        let (col, row) = self.surface_cell()?;
-        launcher::entry_at_cell(col, row)
+        let (origin_x, origin_y) = presenter::client_origin();
+        presenter::cell_at(self.x - origin_x, self.y - origin_y)
+            .and_then(|(col, row)| launcher::entry_at_cell(col, row))
     }
 }
 
@@ -443,11 +434,20 @@ pub extern "C" fn main() -> ! {
     presenter::init();
     #[cfg(feature = "fixture")]
     window::present();
-    // G3 / UAL-10: additive GPUI window below the console band, painting the
-    // packet §10 fixed scene. Kept live on main's stack for the screendump.
-    // Refusal is loud (errno-named) and never silent; the desktop continues.
+
+    // Initialize GPUI content area (full-screen below tab strip)
     #[cfg(not(feature = "fixture"))]
-    let mut gpui_win = gpui_window::present();
+    {
+        let (content_x, content_y) = presenter::client_origin();
+        let (_, _, fb_width, fb_height) = presenter::geometry();
+        let content_width = fb_width - content_x;
+        let content_height = fb_height - content_y;
+        gpui_window::init(content_x, content_y, content_width, content_height);
+    }
+
+    // GPUI window is created lazily when a non-Drivers tab is activated
+    #[cfg(not(feature = "fixture"))]
+    let mut gpui_win: Option<user_gpui::Window> = None;
 
     let started = sys::time().max(0);
     let mut last_activity = started;
@@ -484,12 +484,40 @@ pub extern "C" fn main() -> ! {
         }
         if dirty {
             #[cfg(not(feature = "fixture"))]
-            if let Some(ref mut win) = gpui_win {
+            {
                 match active {
-                    Tab::Drivers => crate::gpui_window::paint_drivers(win),
-                    Tab::Editor => crate::gpui_window::paint_editor(win),
-                    Tab::Chat => crate::gpui_window::paint_chat(win),
-                    Tab::Terminal => crate::gpui_window::paint_terminal(win),
+                    Tab::Drivers => {
+                        // Drivers renders directly in presenter, no GPUI window
+                        presenter::present_drivers_content();
+                        // Close GPUI window if it exists
+                        if let Some(mut win) = gpui_win.take() {
+                            let _ = win.close();
+                        }
+                    }
+                    Tab::Editor => {
+                        if gpui_win.is_none() {
+                            gpui_win = gpui_window::present();
+                        }
+                        if let Some(ref mut win) = gpui_win {
+                            crate::gpui_window::paint_editor(win);
+                        }
+                    }
+                    Tab::Chat => {
+                        if gpui_win.is_none() {
+                            gpui_win = gpui_window::present();
+                        }
+                        if let Some(ref mut win) = gpui_win {
+                            crate::gpui_window::paint_chat(win);
+                        }
+                    }
+                    Tab::Terminal => {
+                        if gpui_win.is_none() {
+                            gpui_win = gpui_window::present();
+                        }
+                        if let Some(ref mut win) = gpui_win {
+                            crate::gpui_window::paint_terminal(win);
+                        }
+                    }
                 }
             }
             render(&screen, active, &closed, launcher_open, launcher_selection);
