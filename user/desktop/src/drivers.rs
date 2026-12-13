@@ -5,7 +5,7 @@
 
 use userlib as sys;
 
-use crate::util::{ATTR_INVERSE, ATTR_TEXT, ATTR_TITLE, Screen, append, append_u64, copy_bytes};
+use crate::util::{ATTR_INVERSE, ATTR_TEXT, ATTR_TITLE, Screen, append, append_u64};
 
 const MAX_ENTRIES: usize = 64;
 const ENTRY_SIZE: usize = sys::DRIVER_INFO_ENTRY_SIZE;
@@ -267,43 +267,120 @@ pub fn render(screen: &Screen) {
     drivers_tab().render(screen);
 }
 
-/// G4: render the drivers tab into a GPUI canvas (no VGA cells).
+/// Render the drivers tab into a GPUI canvas (no VGA cells).
+/// Professional aligned-column table with header row, no inner toolbar.
 pub fn paint_gpui(
     canvas: &mut user_gpui::Canvas<'_>,
     bounds: user_gpui::Bounds<user_gpui::Pixels>,
 ) {
-    use user_gpui::{Point, Rect, Size, px, text, widgets};
+    use mmpolicy::theme;
+    use user_gpui::{Point, Rect, Rgba, Size, px, text, widgets};
     drivers_tab().load();
     let this = drivers_tab();
 
+    // Fill content area with sunken surface
     canvas.fill_rect(bounds, widgets::SUNKEN);
-    let body_top = widgets::title_bar(
-        canvas,
-        bounds,
-        widgets::Icon::Terminal,
-        "Drivers",
-        "READONLY",
+
+    // Column positions (in pixels from content left edge)
+    const COL_LOC_X: i32 = widgets::PAD;
+    const COL_VD_X: i32 = COL_LOC_X + 120; // PCI location ~120px
+    const COL_CLASS_X: i32 = COL_VD_X + 130; // Vendor:Device ~130px
+    const COL_NAME_X: i32 = COL_CLASS_X + 110; // Class ~110px
+    const COL_STATE_X: i32 = COL_NAME_X + 320; // Name ~320px
+
+    let x0 = bounds.origin.x.0;
+    let y0 = bounds.origin.y.0;
+    let width = bounds.size.width.0;
+    let height = bounds.size.height.0;
+
+    // Header row
+    let header_y = y0 + widgets::PAD;
+    let header_bg = widgets::PANEL;
+    canvas.fill_rect(
+        Rect {
+            origin: Point {
+                x: px(x0),
+                y: px(header_y),
+            },
+            size: Size {
+                width: px(width),
+                height: px(text::LINE_HEIGHT),
+            },
+        },
+        header_bg,
+    );
+    // Hairline bottom border on header
+    canvas.fill_rect(
+        Rect {
+            origin: Point {
+                x: px(x0),
+                y: px(header_y + text::LINE_HEIGHT - 1),
+            },
+            size: Size {
+                width: px(width),
+                height: px(1),
+            },
+        },
+        widgets::BORDER,
     );
 
-    // Header row under toolbar
-    let header_y = body_top + widgets::PAD + 2;
-    let header = "PCI location  Vendor:Device  Class        Name                          State";
+    // Header labels
     canvas.draw_text_sized(
         Point {
-            x: px(bounds.origin.x.0 + widgets::PAD),
-            y: px(header_y),
+            x: px(x0 + COL_LOC_X),
+            y: px(header_y + 2),
         },
-        header,
+        "PCI location",
         widgets::MUTED,
-        widgets::SUNKEN,
+        header_bg,
+        text::CAPTION_PX,
+    );
+    canvas.draw_text_sized(
+        Point {
+            x: px(x0 + COL_VD_X),
+            y: px(header_y + 2),
+        },
+        "Vendor:Device",
+        widgets::MUTED,
+        header_bg,
+        text::CAPTION_PX,
+    );
+    canvas.draw_text_sized(
+        Point {
+            x: px(x0 + COL_CLASS_X),
+            y: px(header_y + 2),
+        },
+        "Class",
+        widgets::MUTED,
+        header_bg,
+        text::CAPTION_PX,
+    );
+    canvas.draw_text_sized(
+        Point {
+            x: px(x0 + COL_NAME_X),
+            y: px(header_y + 2),
+        },
+        "Name",
+        widgets::MUTED,
+        header_bg,
+        text::CAPTION_PX,
+    );
+    canvas.draw_text_sized(
+        Point {
+            x: px(x0 + COL_STATE_X),
+            y: px(header_y + 2),
+        },
+        "State",
+        widgets::MUTED,
+        header_bg,
         text::CAPTION_PX,
     );
 
     // List rows
     let row_h = text::LINE_HEIGHT;
-    let top_px = header_y + 20;
-    let max_rows =
-        ((bounds.size.height.0 - top_px - widgets::BAR_H - widgets::GAP) / row_h).max(0) as usize;
+    let top_px = header_y + text::LINE_HEIGHT + 2;
+    let available_height = height - (top_px - y0) - widgets::BAR_H - widgets::GAP;
+    let max_rows = (available_height / row_h).max(0) as usize;
 
     let total = this.count;
     let mut scroll = this.scroll;
@@ -315,6 +392,15 @@ pub fn paint_gpui(
         .saturating_sub(scroll)
         .min(total.saturating_sub(1));
 
+    fn hex_byte(buf: &mut [u8], pos: &mut usize, v: u8) {
+        let hi = (v >> 4) & 0xF;
+        let lo = v & 0xF;
+        buf[*pos] = if hi < 10 { b'0' + hi } else { b'A' + hi - 10 };
+        *pos += 1;
+        buf[*pos] = if lo < 10 { b'0' + lo } else { b'A' + lo - 10 };
+        *pos += 1;
+    }
+
     for visible in 0..max_rows {
         let idx = first + visible;
         if idx >= total {
@@ -323,17 +409,33 @@ pub fn paint_gpui(
         let entry = &this.entries[idx];
         let y = top_px + (visible as i32) * row_h;
 
-        // PCI location
+        // Alternating row background (subtle)
+        let row_bg = if visible % 2 == 0 {
+            widgets::SUNKEN
+        } else {
+            Rgba::from_rgb(theme::blend(
+                widgets::SUNKEN.to_rgb(),
+                widgets::PANEL.to_rgb(),
+                10,
+            ))
+        };
+        canvas.fill_rect(
+            Rect {
+                origin: Point {
+                    x: px(x0),
+                    y: px(y),
+                },
+                size: Size {
+                    width: px(width),
+                    height: px(row_h),
+                },
+            },
+            row_bg,
+        );
+
+        // PCI location: BB:DD.F
         let mut loc = [0u8; 16];
         let mut pos = 0;
-        fn hex_byte(buf: &mut [u8], pos: &mut usize, v: u8) {
-            let hi = (v >> 4) & 0xF;
-            let lo = v & 0xF;
-            buf[*pos] = if hi < 10 { b'0' + hi } else { b'A' + hi - 10 };
-            *pos += 1;
-            buf[*pos] = if lo < 10 { b'0' + lo } else { b'A' + lo - 10 };
-            *pos += 1;
-        }
         hex_byte(&mut loc, &mut pos, entry.bus);
         loc[pos] = b':';
         pos += 1;
@@ -358,57 +460,68 @@ pub fn paint_gpui(
         let class_str = DriversTab::class_str(entry.class, entry.subclass, entry.prog_if);
         let class_str = core::str::from_utf8(class_str).unwrap_or("?");
 
-        // Name
+        // Name (trim to fit column)
         let name_len = entry.name.iter().position(|&b| b == 0).unwrap_or(64);
         let name = core::str::from_utf8(&entry.name[..name_len]).unwrap_or("?");
 
         // State
         let state_str = core::str::from_utf8(DriversTab::state_str(entry.state)).unwrap_or("?");
 
-        // Build line manually without alloc
-        let mut line_buf = [b' '; 120];
-        let mut line_len = 0usize;
-        let _ = copy_bytes(&mut line_buf[line_len..], loc_str.as_bytes());
-        line_len += loc_str.len();
-        let _ = copy_bytes(&mut line_buf[line_len..], b"  ");
-        line_len += 2;
-        let _ = copy_bytes(&mut line_buf[line_len..], vd_str.as_bytes());
-        line_len += vd_str.len();
-        let _ = copy_bytes(&mut line_buf[line_len..], b"  ");
-        line_len += 2;
-        let _ = copy_bytes(&mut line_buf[line_len..], class_str.as_bytes());
-        line_len += class_str.len();
-        let _ = copy_bytes(&mut line_buf[line_len..], b"  ");
-        line_len += 2;
-        // Pad name to 30 chars
-        let name_bytes = name.as_bytes();
-        let name_display_len = name_bytes.len().min(30);
-        let _ = copy_bytes(&mut line_buf[line_len..], &name_bytes[..name_display_len]);
-        line_len += name_display_len;
-        for _ in name_display_len..30 {
-            if line_len < line_buf.len() {
-                line_buf[line_len] = b' ';
-                line_len += 1;
-            }
-        }
-        let _ = copy_bytes(&mut line_buf[line_len..], b"  ");
-        line_len += 2;
-        let _ = copy_bytes(&mut line_buf[line_len..], state_str.as_bytes());
-        line_len += state_str.len();
-        let line = core::str::from_utf8(&line_buf[..line_len]).unwrap_or("?");
+        // Column text color
         let fg = if entry.state == 2 {
             widgets::TEXT
         } else {
             widgets::MUTED
         };
+
         canvas.draw_text_sized(
             Point {
-                x: px(bounds.origin.x.0 + widgets::PAD),
-                y: px(y),
+                x: px(x0 + COL_LOC_X),
+                y: px(y + 2),
             },
-            line,
+            loc_str,
             fg,
-            widgets::SUNKEN,
+            row_bg,
+            text::BODY_PX,
+        );
+        canvas.draw_text_sized(
+            Point {
+                x: px(x0 + COL_VD_X),
+                y: px(y + 2),
+            },
+            vd_str,
+            fg,
+            row_bg,
+            text::BODY_PX,
+        );
+        canvas.draw_text_sized(
+            Point {
+                x: px(x0 + COL_CLASS_X),
+                y: px(y + 2),
+            },
+            class_str,
+            fg,
+            row_bg,
+            text::BODY_PX,
+        );
+        canvas.draw_text_sized(
+            Point {
+                x: px(x0 + COL_NAME_X),
+                y: px(y + 2),
+            },
+            name,
+            fg,
+            row_bg,
+            text::BODY_PX,
+        );
+        canvas.draw_text_sized(
+            Point {
+                x: px(x0 + COL_STATE_X),
+                y: px(y + 2),
+            },
+            state_str,
+            fg,
+            row_bg,
             text::BODY_PX,
         );
     }
@@ -423,7 +536,7 @@ pub fn paint_gpui(
             },
             size: Size {
                 width: bounds.size.width,
-                height: px(bounds.size.height.0 - header_y - widgets::BAR_H),
+                height: px(height - (header_y - y0) - widgets::BAR_H),
             },
         },
         total.max(1),

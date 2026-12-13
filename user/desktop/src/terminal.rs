@@ -305,8 +305,9 @@ pub fn render(screen: &Screen) {
     }
 }
 
-/// G5: render the terminal into a GPUI canvas (no VGA cells). Pure pixel
+/// Render the terminal into a GPUI canvas (no VGA cells). Pure pixel
 /// painting over the terminal's own output/input state.
+/// Content area only - chrome (tab strip + status bar) is handled by gpui_app.
 pub fn paint_gpui(
     canvas: &mut user_gpui::Canvas<'_>,
     bounds: user_gpui::Bounds<user_gpui::Pixels>,
@@ -315,14 +316,32 @@ pub fn paint_gpui(
     init();
 
     canvas.fill_rect(bounds, widgets::SUNKEN);
-    let body_top = widgets::title_bar(canvas, bounds, widgets::Icon::Terminal, "Terminal", "READY");
+
+    let x0 = bounds.origin.x.0;
+    let y0 = bounds.origin.y.0;
+    let width = bounds.size.width.0;
+    let height = bounds.size.height.0;
+
+    // Title caption at top
+    let title_y = y0 + widgets::PAD;
+    canvas.draw_text_sized(
+        Point {
+            x: px(x0 + widgets::PAD),
+            y: px(title_y),
+        },
+        "Terminal",
+        widgets::MUTED,
+        widgets::SUNKEN,
+        text::CAPTION_PX,
+    );
+
     let this = terminal();
 
     // Output: simple byte wrapping at the measured average column width.
-    let scroll_top = body_top + widgets::PAD;
-    let body_bottom = bounds.size.height.0 - widgets::BAR_H - widgets::GAP;
+    let scroll_top = title_y + 18; // CAPTION_PX line height + small gap
+    let body_bottom = height - widgets::BAR_H - widgets::GAP;
     let max_lines = ((body_bottom - scroll_top) / text::LINE_HEIGHT).max(1) as usize;
-    let max_cols = ((bounds.size.width.0 - 2 * widgets::PAD - 6) / 7).max(8) as usize;
+    let max_cols = ((width - 2 * widgets::PAD - 6) / 7).max(8) as usize;
 
     let mut ring: [[u8; 96]; 24] = [[b' '; 96]; 24];
     let mut ring_len: [usize; 24] = [0; 24];
@@ -382,8 +401,8 @@ pub fn paint_gpui(
         if let Ok(s) = core::str::from_utf8(&ring[idx][..len]) {
             canvas.draw_text_sized(
                 Point {
-                    x: px(bounds.origin.x.0 + widgets::PAD),
-                    y: px(bounds.origin.y.0 + scroll_top + (i as i32) * text::LINE_HEIGHT),
+                    x: px(x0 + widgets::PAD),
+                    y: px(scroll_top + (i as i32) * text::LINE_HEIGHT),
                 },
                 s,
                 widgets::TERMINAL_TEXT,
@@ -397,11 +416,11 @@ pub fn paint_gpui(
         Rect {
             origin: Point {
                 x: bounds.origin.x,
-                y: px(bounds.origin.y.0 + body_top),
+                y: px(scroll_top),
             },
             size: Size {
                 width: bounds.size.width,
-                height: px(bounds.size.height.0 - body_top - widgets::BAR_H),
+                height: px(height - (scroll_top - y0) - widgets::BAR_H),
             },
         },
         total,

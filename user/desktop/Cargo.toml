@@ -29,3 +29,9 @@ user-gpui = { path = "../gpui" }
 # The desktoptest fixture build: the yellow `ring3` window replaces the
 # workspace presenter so one run cannot assert both (packet 52 I1(iii)).
 fixture = []
+
+[profile.release]
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

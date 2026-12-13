@@ -966,14 +966,8 @@ fn valid_path(path: &[u8]) -> bool {
     true
 }
 
-/// Render the editor content into a GPUI canvas (G4: editor tab uses the
-/// GPUI API in the client area). Pure pixel painting over the editor's own
-/// gap-buffer state; no VGA cell writes.
-///
-/// Visual modernization: antialiased text through `fontkit`, a toolbar with
-/// an icon and a mode chip, a selection band on the cursor line, a proportional
-/// scrollbar and a status bar. The editor's I4 open/save semantics and its
-/// cursor/scroll state are unchanged.
+/// Render the editor content into a GPUI canvas.
+/// Content area only - chrome (tab strip + status bar) is handled by gpui_app.
 pub fn paint_gpui(
     canvas: &mut user_gpui::Canvas<'_>,
     bounds: user_gpui::Bounds<user_gpui::Pixels>,
@@ -983,13 +977,29 @@ pub fn paint_gpui(
     ed.load();
 
     canvas.fill_rect(bounds, widgets::SUNKEN);
+
+    let x0 = bounds.origin.x.0;
+    let y0 = bounds.origin.y.0;
+    let width = bounds.size.width.0;
+    let height = bounds.size.height.0;
+
+    // Mode caption at top
     let mode = match ed.mode {
         Mode::Edit => "EDIT",
         Mode::Open => "OPEN",
         Mode::SaveAs => "SAVE AS",
     };
-    let body_top = widgets::title_bar(canvas, bounds, widgets::Icon::Editor, "Editor", mode);
-    let status_top = widgets::status_bar(canvas, bounds, "Esc: guarda", "I4 open/save");
+    let mode_y = y0 + widgets::PAD;
+    canvas.draw_text_sized(
+        Point {
+            x: px(x0 + widgets::PAD),
+            y: px(mode_y),
+        },
+        mode,
+        widgets::MUTED,
+        widgets::SUNKEN,
+        text::CAPTION_PX,
+    );
 
     let doc = scratch();
     let Some(len) = ed.gap.copy_out(doc) else {
@@ -1001,8 +1011,9 @@ pub fn paint_gpui(
     let row = cursor_row(&doc[..len], count, cursor);
 
     let line_h = text::LINE_HEIGHT;
-    let top_px = body_top + widgets::PAD;
-    let max_rows = ((status_top - top_px) / line_h).max(0) as usize;
+    let top_px = mode_y + 18; // CAPTION_PX line height + small gap
+    let max_rows =
+        ((height - (top_px - y0) - widgets::BAR_H - widgets::GAP) / line_h).max(0) as usize;
     let mut top = ed.top;
     if row < top {
         top = row;
@@ -1010,9 +1021,7 @@ pub fn paint_gpui(
         top = row + 1 - max_rows;
     }
 
-    let x0 = bounds.origin.x.0;
     let text_x = x0 + widgets::PAD;
-    let width = bounds.size.width.0;
     for visible in 0..max_rows {
         let line = top + visible;
         if line >= count {
@@ -1043,7 +1052,6 @@ pub fn paint_gpui(
         } else {
             widgets::SUNKEN
         };
-        // draw_text takes &str; the document is ASCII.
         if let Ok(document) = core::str::from_utf8(&doc[ls..ls + line_len]) {
             canvas.draw_text_sized(
                 Point {
@@ -1101,11 +1109,11 @@ pub fn paint_gpui(
         Rect {
             origin: Point {
                 x: bounds.origin.x,
-                y: px(body_top),
+                y: px(top_px),
             },
             size: Size {
                 width: bounds.size.width,
-                height: px(status_top - body_top),
+                height: px(height - (top_px - y0) - widgets::BAR_H),
             },
         },
         count.max(1),

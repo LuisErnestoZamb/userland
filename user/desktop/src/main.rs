@@ -10,22 +10,18 @@
 
 use userlib as sys;
 
+#[cfg(target_os = "none")]
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod chat;
 mod dialog;
 mod drivers;
 mod editor;
-#[cfg(not(feature = "fixture"))]
-mod gpui_window;
+mod gpui_app;
 mod http;
 mod launcher;
-#[cfg(not(feature = "fixture"))]
-mod presenter;
 mod terminal;
 mod util;
-#[cfg(feature = "fixture")]
-mod window;
 
 use util::{ATTR_INVERSE, ATTR_TITLE, Screen};
 
@@ -80,89 +76,12 @@ impl Tab {
     }
 }
 
-/// Pointer state for the embedded GPUI window's widgets.
-/// Tracks hover and press state for buttons and other interactive elements.
-#[cfg(not(feature = "fixture"))]
-struct GpuiPointerState {
-    /// Button index under pointer (None = no button hovered)
-    hovered_button: Option<usize>,
-    /// Button currently being pressed
-    pressed_button: Option<usize>,
-    /// Previous hover state for dirty detection
-    prev_hovered: Option<usize>,
-}
-
-#[cfg(not(feature = "fixture"))]
-impl GpuiPointerState {
-    fn new() -> Self {
-        Self {
-            hovered_button: None,
-            pressed_button: None,
-            prev_hovered: None,
-        }
-    }
-
-    /// Update hover state based on cursor position.
-    /// Uses client_contains to determine if cursor is in GPUI window client rect.
-    /// Returns true if hover state changed.
-    fn update_hover(&mut self, cursor_x: i32, cursor_y: i32) -> bool {
-        let new_hovered = if crate::gpui_window::client_contains(cursor_x, cursor_y) {
-            // Cursor is in GPUI window client rect - hover over window content
-            Some(0) // Button placeholder: hover over window content
-        } else {
-            None
-        };
-
-        let changed = self.hovered_button != new_hovered;
-        if changed {
-            sys::write_str("GPUI_HOVER:");
-            if new_hovered.is_some() {
-                sys::write_str("IN\n");
-            } else {
-                sys::write_str("OUT\n");
-            }
-        }
-        self.prev_hovered = self.hovered_button;
-        self.hovered_button = new_hovered;
-        changed
-    }
-
-    /// Handle button press event
-    fn handle_press(&mut self, pressed: bool) {
-        if pressed {
-            self.pressed_button = self.hovered_button;
-        } else if let Some(btn) = self.pressed_button {
-            if Some(btn) == self.hovered_button {
-                // Button click completed - would dispatch action here
-            }
-            self.pressed_button = None;
-        }
-    }
-
-    /// Get button state for rendering
-    #[allow(dead_code)] // Wired for future widget rendering; currently tracking for demo
-    fn button_state(&self, button: usize) -> user_gpui::widgets::State {
-        if self.pressed_button == Some(button) {
-            user_gpui::widgets::State::Pressed
-        } else if self.hovered_button == Some(button) {
-            user_gpui::widgets::State::Hover
-        } else {
-            user_gpui::widgets::State::Normal
-        }
-    }
-}
-
 /// Shell-side mirror of the kernel cursor. The 40/41 ABI deliberately carries
 /// relative deltas only: clamping at a panel edge can make this shadow drift
 /// from the real cursor, which is reported here rather than hidden behind a
 /// made-up absolute-position record. Click/hover do not need window dragging.
 #[cfg(not(feature = "fixture"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BarHit {
-    Tab(usize),
-    Close(usize),
-    Launcher,
-}
+use crate::gpui_app::BarHit;
 
 #[cfg(not(feature = "fixture"))]
 struct Pointer {
@@ -175,13 +94,12 @@ struct Pointer {
 
 #[cfg(not(feature = "fixture"))]
 impl Pointer {
-    fn new() -> Self {
-        let (_, _, framebuffer_width, framebuffer_height) = presenter::geometry();
+    fn new(fb_width: i32, fb_height: i32) -> Self {
         Self {
-            x: framebuffer_width / 2,
-            y: framebuffer_height / 2,
-            max_x: framebuffer_width - 1,
-            max_y: framebuffer_height - 1,
+            x: fb_width / 2,
+            y: fb_height / 2,
+            max_x: fb_width - 1,
+            max_y: fb_height - 1,
             buttons: 0,
         }
     }
@@ -194,26 +112,6 @@ impl Pointer {
         let is_down = buttons & 1 != 0;
         self.buttons = buttons;
         (!was_down && is_down, was_down && !is_down)
-    }
-
-    fn bar_hit(&self) -> Option<BarHit> {
-        // Use presenter's pixel-based hit testing for tabs and close buttons
-        if let Some(tab) = presenter::hit_test_tab(self.x, self.y) {
-            return Some(BarHit::Tab(tab));
-        }
-        if let Some(close) = presenter::hit_test_close(self.x, self.y) {
-            return Some(BarHit::Close(close));
-        }
-        if presenter::hit_test_launcher(self.x, self.y) {
-            return Some(BarHit::Launcher);
-        }
-        None
-    }
-
-    fn launcher_entry(&self) -> Option<usize> {
-        let (origin_x, origin_y) = presenter::client_origin();
-        presenter::cell_at(self.x - origin_x, self.y - origin_y)
-            .and_then(|(col, row)| launcher::entry_at_cell(col, row))
     }
 }
 
@@ -279,7 +177,7 @@ fn render(
     }
     screen.flush();
     #[cfg(not(feature = "fixture"))]
-    presenter::present();
+    gpui_app::present();
 }
 
 fn switch(active: &mut Tab, closed: &[bool; 4], next: Tab) {
@@ -427,28 +325,12 @@ pub extern "C" fn main() -> ! {
     editor::init();
     terminal::init();
     drivers::init();
-    // Production owns the complete client area from its first frame. The
-    // compile-time fixture build keeps B4's exact yellow window for its own
-    // short desktoptest run; the two modes can never leak into one another.
-    #[cfg(not(feature = "fixture"))]
-    presenter::init();
-    #[cfg(feature = "fixture")]
-    window::present();
 
-    // Initialize GPUI content area (full-screen below tab strip)
     #[cfg(not(feature = "fixture"))]
     {
-        let (content_x, content_y) = presenter::client_origin();
-        let content_y = content_y + presenter::chrome_height();
-        let (_, _, fb_width, fb_height) = presenter::geometry();
-        let content_width = fb_width - content_x;
-        let content_height = fb_height - content_y;
-        gpui_window::init(content_x, content_y, content_width, content_height);
+        let (fb_width, fb_height) = gpui_app::init();
+        gpui_app::init_framebuffer_size(fb_width, fb_height);
     }
-
-    // GPUI window is created lazily when a non-Drivers tab is activated
-    #[cfg(not(feature = "fixture"))]
-    let mut gpui_win: Option<user_gpui::Window> = None;
 
     let started = sys::time().max(0);
     let mut last_activity = started;
@@ -459,14 +341,7 @@ pub extern "C" fn main() -> ! {
     let mut launcher_selection = 0usize;
     let mut dirty = true;
     #[cfg(not(feature = "fixture"))]
-    let mut pointer = Pointer::new();
-    #[cfg(not(feature = "fixture"))]
-    let mut gpui_pointer = GpuiPointerState::new();
-    #[cfg(not(feature = "fixture"))]
-    let mut chrome_state = presenter::ChromeState::default();
-    #[cfg(not(feature = "fixture"))]
-    let mut chrome_dirty = false;
-    #[cfg(not(feature = "fixture"))]
+    let mut pointer = Pointer::new(0, 0); // Will be updated after gpui_app init
     let mut clock_second = started / 1000;
     loop {
         let now = sys::time().max(0);
@@ -481,59 +356,11 @@ pub extern "C" fn main() -> ! {
         #[cfg(not(feature = "fixture"))]
         if now / 1000 != clock_second {
             clock_second = now / 1000;
-            chrome_dirty = true;
+            dirty = true; // Uptime change triggers chrome repaint
         }
         if dirty {
-            #[cfg(not(feature = "fixture"))]
-            {
-                match active {
-                    Tab::Drivers => {
-                        // Drivers renders directly in presenter, no GPUI window
-                        presenter::present_drivers_content();
-                        // Close GPUI window if it exists
-                        if let Some(mut win) = gpui_win.take() {
-                            let _ = win.close();
-                        }
-                    }
-                    Tab::Editor => {
-                        if gpui_win.is_none() {
-                            gpui_win = gpui_window::present();
-                        }
-                        if let Some(ref mut win) = gpui_win {
-                            crate::gpui_window::paint_editor(win);
-                        }
-                    }
-                    Tab::Chat => {
-                        if gpui_win.is_none() {
-                            gpui_win = gpui_window::present();
-                        }
-                        if let Some(ref mut win) = gpui_win {
-                            crate::gpui_window::paint_chat(win);
-                        }
-                    }
-                    Tab::Terminal => {
-                        if gpui_win.is_none() {
-                            gpui_win = gpui_window::present();
-                        }
-                        if let Some(ref mut win) = gpui_win {
-                            crate::gpui_window::paint_terminal(win);
-                        }
-                    }
-                }
-            }
             render(&screen, active, &closed, launcher_open, launcher_selection);
             dirty = false;
-            #[cfg(not(feature = "fixture"))]
-            {
-                chrome_dirty = false;
-            }
-        }
-        #[cfg(not(feature = "fixture"))]
-        if chrome_dirty {
-            chrome(&screen, active, &closed, launcher_open);
-            screen.flush();
-            presenter::present_chrome();
-            chrome_dirty = false;
         }
 
         let mut activity = false;
@@ -559,40 +386,29 @@ pub extern "C" fn main() -> ! {
                             i64::from(event.a),
                             started,
                         );
-                        if chrome_state.launcher_open != launcher_open {
-                            chrome_state.launcher_open = launcher_open;
-                            presenter::set_chrome_state(chrome_state);
-                        }
                         dirty = true;
                     }
                     2 => {
                         // Apply pointer changes FIRST to get updated position
                         let (press, release) = pointer.apply(event.a, event.b, event.c);
 
-                        // Then check if we're over the GPUI window's client rect
-                        // using client_contains with the updated position after apply()
-                        let in_gpui_window = {
-                            let x = pointer.x;
-                            let y = pointer.y;
-                            crate::gpui_window::client_contains(x, y)
-                        };
+                        // Check if cursor is in GPUI window client area
+                        let in_gpui_client = gpui_app::client_contains(pointer.x, pointer.y);
 
-                        // Update GPUI pointer state if cursor is in GPUI window
-                        #[cfg(not(feature = "fixture"))]
-                        if in_gpui_window {
-                            if gpui_pointer.update_hover(pointer.x, pointer.y) {
-                                // Hover state changed - mark dirty for repaint
+                        // Update GPUI pointer state if cursor is in GPUI client area
+                        if in_gpui_client {
+                            if gpui_app::update_pointer_hover(pointer.x, pointer.y) {
                                 dirty = true;
                             }
                             if press || release {
-                                gpui_pointer.handle_press(press);
+                                gpui_app::handle_pointer_press(press);
                             }
                         }
 
-                        // Chrome hit-testing
-                        let hit = pointer.bar_hit();
+                        // Chrome hit-testing (tab strip is at top of GPUI window)
+                        let hit = gpui_app::hit_test_chrome(pointer.x, pointer.y);
                         let entry = if launcher_open {
-                            pointer.launcher_entry()
+                            gpui_app::launcher_entry(pointer.x, pointer.y)
                         } else {
                             None
                         };
@@ -602,68 +418,29 @@ pub extern "C" fn main() -> ! {
                             launcher_selection = entry;
                             dirty = true;
                         }
-                        let mut next_state = chrome_state;
-                        next_state.hovered_tab = match hit {
-                            Some(BarHit::Tab(index)) => Some(index),
-                            _ => None,
-                        };
-                        next_state.hovered_close = match hit {
-                            Some(BarHit::Close(index)) => Some(index),
-                            _ => None,
-                        };
-                        next_state.hovered_launcher = hit == Some(BarHit::Launcher);
                         if press {
-                            next_state.pressed_tab = next_state.hovered_tab;
-                            next_state.pressed_close = next_state.hovered_close;
-                            next_state.pressed_launcher = next_state.hovered_launcher;
-                            if let Some(entry) = entry {
-                                activate_launcher(
-                                    &mut active,
-                                    &mut closed,
-                                    &mut launcher_open,
-                                    &mut launcher_selection,
-                                    entry,
-                                );
-                                dirty = true;
-                            } else {
-                                match hit {
-                                    Some(BarHit::Tab(index)) => {
-                                        if let Some(next) = Tab::from_index(index) {
-                                            launcher_open = false;
-                                            switch(&mut active, &closed, next);
-                                            dirty = true;
-                                        }
-                                    }
-                                    Some(BarHit::Close(index)) => {
-                                        close_tab(&mut active, &mut closed, index);
+                            match hit {
+                                Some(BarHit::Tab(index)) => {
+                                    if let Some(next) = Tab::from_index(index) {
+                                        launcher_open = false;
+                                        switch(&mut active, &closed, next);
                                         dirty = true;
                                     }
-                                    Some(BarHit::Launcher) => {
-                                        launcher_open = !launcher_open;
-                                        launcher_selection = active.index();
-                                        dirty = true;
-                                    }
-                                    None => {}
                                 }
+                                Some(BarHit::Close(index)) => {
+                                    close_tab(&mut active, &mut closed, index);
+                                    dirty = true;
+                                }
+                                Some(BarHit::Launcher) => {
+                                    launcher_open = !launcher_open;
+                                    launcher_selection = active.index();
+                                    dirty = true;
+                                }
+                                Some(BarHit::None) | None => {}
                             }
                         }
                         if release {
-                            next_state.pressed_tab = None;
-                            next_state.pressed_close = None;
-                            next_state.pressed_launcher = false;
-                        }
-                        next_state.launcher_open = launcher_open;
-                        // Update driver count in chrome state from drivers tab
-                        if active == Tab::Drivers {
-                            let driver_count = crate::drivers::get_count();
-                            if next_state.driver_count != driver_count {
-                                next_state.driver_count = driver_count;
-                            }
-                        }
-                        if next_state != chrome_state {
-                            chrome_state = next_state;
-                            presenter::set_chrome_state(chrome_state);
-                            chrome_dirty = true;
+                            gpui_app::handle_pointer_release();
                         }
                     }
                     _ => {}
@@ -684,11 +461,6 @@ pub extern "C" fn main() -> ! {
                 key,
                 started,
             );
-            #[cfg(not(feature = "fixture"))]
-            if chrome_state.launcher_open != launcher_open {
-                chrome_state.launcher_open = launcher_open;
-                presenter::set_chrome_state(chrome_state);
-            }
             dirty = true;
         }
         if activity {
