@@ -35,6 +35,8 @@ struct DriversTab {
     count: usize,
     scroll: usize,
     loaded: bool,
+    /// Scratch buffer for the driver_info syscall (avoids 5 KiB stack allocation).
+    syscall_buf: [u8; MAX_ENTRIES * ENTRY_SIZE],
 }
 
 impl DriversTab {
@@ -58,6 +60,7 @@ impl DriversTab {
             count: 0,
             scroll: 0,
             loaded: false,
+            syscall_buf: [0; MAX_ENTRIES * ENTRY_SIZE],
         }
     }
 
@@ -67,9 +70,8 @@ impl DriversTab {
         }
         self.loaded = true;
 
-        let mut buf = [0u8; MAX_ENTRIES * ENTRY_SIZE];
         let mut count: u64 = 0;
-        let ret = sys::driver_info(&mut buf, &mut count);
+        let ret = sys::driver_info(&mut self.syscall_buf, &mut count);
         if ret < 0 {
             // Syscall failed; leave count at 0.
             return;
@@ -79,7 +81,7 @@ impl DriversTab {
 
         // Copy entries from flat buffer
         for i in 0..self.count {
-            let src = &buf[i * ENTRY_SIZE..(i + 1) * ENTRY_SIZE];
+            let src = &self.syscall_buf[i * ENTRY_SIZE..(i + 1) * ENTRY_SIZE];
             self.entries[i] = unsafe { core::ptr::read(src.as_ptr() as *const DriverEntry) };
         }
     }
