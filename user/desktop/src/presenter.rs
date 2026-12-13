@@ -31,6 +31,8 @@ const DESKTOP_TEXT: u32 = theme::TEXT;
 const PANEL: u32 = theme::PANEL;
 const SUNKEN: u32 = theme::SURFACE_SUNKEN;
 const CHIP_ACTIVE: u32 = theme::CHIP_ACTIVE;
+const CHIP_ACTIVE_HOVER: u32 = theme::CHIP_ACTIVE_HOVER;
+const DANGER: u32 = theme::DANGER;
 
 /// Pointer state for the shell-owned row. The VGA attributes keep their
 /// established meaning; these states affect only the presented pixels.
@@ -274,9 +276,11 @@ fn chrome_background(col: usize, attr: u8, state: ChromeState) -> Option<u32> {
             PANEL
         };
         return if state.pressed_launcher {
-            Some(theme::darken(base, 18))
-        } else if state.hovered_launcher || state.launcher_open {
+            Some(theme::press(base))
+        } else if state.hovered_launcher {
             Some(theme::hover(base))
+        } else if state.launcher_open {
+            Some(CHIP_ACTIVE_HOVER)
         } else {
             None
         };
@@ -285,13 +289,13 @@ fn chrome_background(col: usize, attr: u8, state: ChromeState) -> Option<u32> {
     let (base, _) = colors(attr);
     let close = matches!(col, 8 | 19 | 32);
     if close && state.pressed_close == Some(tab) {
-        Some(theme::darken(base, 25))
+        Some(theme::press(base))
     } else if close && state.hovered_close == Some(tab) {
         // The destructive affordance leans red, not white — that mix keeps its
         // target but runs through the theme's blender.
-        Some(theme::blend(base, 0xFF_6B6B, 35))
+        Some(theme::blend(base, DANGER, 35))
     } else if state.pressed_tab == Some(tab) {
-        Some(theme::darken(base, 18))
+        Some(theme::press(base))
     } else if state.hovered_tab == Some(tab) {
         Some(theme::hover(base))
     } else {

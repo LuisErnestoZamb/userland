@@ -45,13 +45,14 @@ pub const fn client_contains(x: i32, y: i32) -> bool {
 }
 
 // The paint roles are the theme's — no local palette. The client background is
-// the chrome surface, text is the theme's primary text role, and the scene's
-// panel is the theme's ACCENT: blue stays ONLY the accent indicator, never a
-// bright chrome fill (the old `0x40C0FF` look died here). `Rgba::from_rgb` is
-// const, so these stay compile-time constants like the literals they replace.
+// the chrome surface, text is the theme's primary text role. The G3 fixed scene
+// uses PANEL_RAISED for its panel (not ACCENT) to avoid a one-frame blue flash
+// before the first tab repaint overwrites it. `Rgba::from_rgb` is const, so
+// these stay compile-time constants like the literals they replace.
 const BG: Rgba = Rgba::from_rgb(theme::PANEL);
 const FG: Rgba = Rgba::from_rgb(theme::TEXT);
 const ACCENT: Rgba = Rgba::from_rgb(theme::ACCENT);
+const PANEL_RAISED: Rgba = Rgba::from_rgb(theme::PANEL_RAISED);
 
 /// The packet §10 scene: whole-client background, a 184x40 accent panel at
 /// (8, 8), and the text run "GPUI" at (12, 56) scale 1 (fg on bg).
@@ -73,7 +74,7 @@ impl Element for GpuiScene {
                     height: px(40),
                 },
             },
-            ACCENT,
+            PANEL_RAISED,
         );
         let _advance = canvas.draw_text(
             Point {

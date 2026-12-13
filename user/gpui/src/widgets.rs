@@ -57,8 +57,8 @@ pub const TERMINAL_TEXT: Rgba = Rgba::from_rgb(theme::TERMINAL_TEXT);
 pub const FOCUS_RING: Rgba = Rgba::from_rgb(theme::FOCUS_RING);
 /// The active tab chip (blue accent).
 pub const CHIP_ACTIVE: Rgba = Rgba::from_rgb(theme::CHIP_ACTIVE);
-/// Tab close button color (red for visibility on dark).
-pub const TAB_CLOSE: Rgba = Rgba::from_rgb(0xE53E3E);
+/// Tab close button color (red for visibility on dark) — theme::DANGER role.
+pub const TAB_CLOSE: Rgba = Rgba::from_rgb(theme::DANGER);
 /// Address bar background (sunken for input-like appearance).
 pub const ADDR_BG: Rgba = SUNKEN;
 /// Address bar border.

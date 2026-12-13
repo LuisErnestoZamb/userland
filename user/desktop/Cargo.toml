@@ -13,6 +13,7 @@ userlib = { path = "../../userlib" }
 # The one theme (mmpolicy): every painted color in this crate names a theme
 # role — no local palette. The canonical sibling path keeps one Cargo package
 # identity across both repositories (see user/gpui/Cargo.toml).
+# Note: presenter.rs uses CHIP_ACTIVE_HOVER and DANGER from mmpolicy::theme.
 mmpolicy = { path = "../../../reemplazo/mmpolicy" }
 # The ratified AA font stack (packet 50 §6; operator ratification 2026-12-07:
 # fontkit becomes a userland-side shared crate, the D-56 mmpolicy pattern —
