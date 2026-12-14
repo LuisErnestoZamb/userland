@@ -162,24 +162,12 @@ pub fn init_framebuffer_size(fb_width: i32, fb_height: i32) {
 }
 
 fn framebuffer_geometry() -> (i32, i32) {
-    let surface = sys::gfx_surface_create(32, 34);
-    if surface <= 0 {
-        return (864, 600); // Fallback
-    }
-    let mapping = sys::gfx_surface_map(surface);
-    if mapping <= 0 || (mapping as u64) % 4096 != 0 {
-        let _ = sys::gfx_surface_unmap(surface);
-        return (864, 600);
-    }
-
-    // Probe candidate sizes by creating test windows with a minimal surface.
-    // The probe uses a minimal surface and tries to create windows at positions
-    // that would only succeed if the framebuffer is at least that size.
-    // This mirrors the original probe logic which tested framebuffer bounds.
-    let _ = sys::gfx_surface_unmap(surface);
-    let width = if probe_reaches(surface, 1280 - 36, 0) {
+    // Probe candidate framebuffer sizes by creating full-size surfaces and mapping them.
+    // A surface of the candidate size that maps successfully means the framebuffer is at least that size.
+    // This mirrors the original working probe logic.
+    let width = if probe_reaches(1280, 800) {
         1280
-    } else if probe_reaches(surface, 1024 - 36, 0) {
+    } else if probe_reaches(1024, 768) {
         1024
     } else {
         864
@@ -194,15 +182,16 @@ fn framebuffer_geometry() -> (i32, i32) {
     (width, height)
 }
 
-fn probe_reaches(surface: i64, x: i32, y: i32) -> bool {
-    // Probe by creating a test window at (x, y) with the given surface.
-    // The surface is minimal (32x34); the window position tests framebuffer bounds.
-    let window = sys::gfx_window_create(surface, x, y, b"p");
-    if window <= 0 {
+fn probe_reaches(width: i32, height: i32) -> bool {
+    // Probe with a full candidate surface size.
+    let surface = sys::gfx_surface_create(width as u64, height as u64);
+    if surface <= 0 {
         return false;
     }
-    let _ = sys::gfx_window_destroy(window);
-    true
+    let mapped = sys::gfx_surface_map(surface);
+    let ok = mapped > 0 && (mapped as u64) % 4096 == 0;
+    let _ = sys::gfx_surface_unmap(surface);
+    ok
 }
 
 /// Get the GPUI window, creating it if needed.
@@ -213,22 +202,24 @@ fn get_or_create_window() -> Option<&'static mut Window> {
             return None;
         }
         if (*gpui_window_ptr).is_none() {
-            let content_x = CONTENT_X;
-            let content_y = CONTENT_Y;
-            let content_width = CONTENT_WIDTH;
-            let content_height = CONTENT_HEIGHT;
+            // Window frame origin is (0,0) to cover the full framebuffer.
+            // Client size is (fb_w - 4, fb_h - 26) so the outer frame exactly fits the framebuffer.
+            let frame_x = 0;
+            let frame_y = 0;
+            let client_width = FB_WIDTH - 4;
+            let client_height = FB_HEIGHT - 26;
 
-            if content_width <= 0 || content_height <= 0 {
+            if client_width <= 0 || client_height <= 0 {
                 *core::ptr::addr_of_mut!(WINDOW_FAILED) = true;
                 return None;
             }
 
             match Window::open(
-                px(content_x),
-                px(content_y),
+                px(frame_x),
+                px(frame_y),
                 Size {
-                    width: px(content_width),
-                    height: px(content_height),
+                    width: px(client_width),
+                    height: px(client_height),
                 },
                 "", // No title - borderless full-screen window
             ) {
