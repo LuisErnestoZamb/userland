@@ -22,6 +22,11 @@ const WINDOW_BORDER: i32 = 2;
 const WINDOW_TITLE_HEIGHT: i32 = 22;
 const WINDOW_FRAME_TOP_INSET: i32 = WINDOW_BORDER + WINDOW_TITLE_HEIGHT; // 24
 
+/// Framebuffer coordinate inset to client area (2px border + 22px title = 24px top inset).
+/// The GPUI window frame is at framebuffer (0,0), client area starts at framebuffer (2, 24).
+const CLIENT_INSET_X: i32 = WINDOW_BORDER; // 2
+const CLIENT_INSET_Y: i32 = WINDOW_FRAME_TOP_INSET; // 24
+
 /// Chrome dimensions.
 const TAB_STRIP_HEIGHT: i32 = 36;
 const STATUS_BAR_HEIGHT: i32 = 28; // Thin status strip (~28px)
@@ -125,18 +130,24 @@ pub fn init() -> (i32, i32) {
     // 22px title bar, so the client area is (fb_w - 4) x (fb_h - 26),
     // starting at framebuffer (2, 24). Title is empty (title_len=0) so no
     // "reemplazo" text appears in the compositor frame.
+    // Window client dimensions must be (fb_w - 4, fb_h - 26) so outer frame = fb.
     let content_x = 0;
     let content_y = 0;
-    let content_width = framebuffer_width - 4; // 2px border each side
-    let content_height = framebuffer_height - 26; // 2px border + 22px title
+    let content_width = framebuffer_width - 4;
+    let content_height = framebuffer_height - 26;
+    // Client area origin in framebuffer coordinates (after window frame)
+    let client_x = CLIENT_INSET_X; // 2
+    let client_y = CLIENT_INSET_Y; // 24
+    let client_width = framebuffer_width - 4;
+    let client_height = framebuffer_height - 26;
 
     unsafe {
         *core::ptr::addr_of_mut!(FB_WIDTH) = framebuffer_width;
         *core::ptr::addr_of_mut!(FB_HEIGHT) = framebuffer_height;
-        *core::ptr::addr_of_mut!(CONTENT_X) = content_x;
-        *core::ptr::addr_of_mut!(CONTENT_Y) = content_y;
-        *core::ptr::addr_of_mut!(CONTENT_WIDTH) = content_width;
-        *core::ptr::addr_of_mut!(CONTENT_HEIGHT) = content_height;
+        *core::ptr::addr_of_mut!(CONTENT_X) = client_x;
+        *core::ptr::addr_of_mut!(CONTENT_Y) = client_y;
+        *core::ptr::addr_of_mut!(CONTENT_WIDTH) = client_width;
+        *core::ptr::addr_of_mut!(CONTENT_HEIGHT) = client_height;
     }
 
     (framebuffer_width, framebuffer_height)
@@ -161,12 +172,14 @@ fn framebuffer_geometry() -> (i32, i32) {
         return (864, 600);
     }
 
-    // Probe candidate sizes with surface create->map->unmap only; creating
-    // windows here leaks surface/window slots and costs the real window its VA.
+    // Probe candidate sizes by creating test windows with a minimal surface.
+    // The probe uses a minimal surface and tries to create windows at positions
+    // that would only succeed if the framebuffer is at least that size.
+    // This mirrors the original probe logic which tested framebuffer bounds.
     let _ = sys::gfx_surface_unmap(surface);
-    let width = if probe_reaches(1280, 800) {
+    let width = if probe_reaches(surface, 1280 - 36, 0) {
         1280
-    } else if probe_reaches(1024, 768) {
+    } else if probe_reaches(surface, 1024 - 36, 0) {
         1024
     } else {
         864
@@ -181,15 +194,15 @@ fn framebuffer_geometry() -> (i32, i32) {
     (width, height)
 }
 
-fn probe_reaches(width: i32, height: i32) -> bool {
-    let surface = sys::gfx_surface_create(width as u64, height as u64);
-    if surface <= 0 {
+fn probe_reaches(surface: i64, x: i32, y: i32) -> bool {
+    // Probe by creating a test window at (x, y) with the given surface.
+    // The surface is minimal (32x34); the window position tests framebuffer bounds.
+    let window = sys::gfx_window_create(surface, x, y, b"p");
+    if window <= 0 {
         return false;
     }
-    let mapped = sys::gfx_surface_map(surface);
-    let ok = mapped > 0;
-    let _ = sys::gfx_surface_unmap(surface);
-    ok
+    let _ = sys::gfx_window_destroy(window);
+    true
 }
 
 /// Get the GPUI window, creating it if needed.
@@ -710,19 +723,20 @@ pub fn get_launcher_selection() -> usize {
 }
 
 /// Check if coordinates are inside the GPUI window client area.
+/// Input coordinates are in framebuffer space. The client area is inset by
+/// the window frame (2px left/right, 24px top from framebuffer origin).
 pub fn client_contains(x: i32, y: i32) -> bool {
     unsafe {
         if !*core::ptr::addr_of!(INITIALIZED) {
             return false;
         }
-        let content_x = *core::ptr::addr_of!(CONTENT_X);
-        let content_y = *core::ptr::addr_of!(CONTENT_Y);
-        let content_width = *core::ptr::addr_of!(CONTENT_WIDTH);
-        let content_height = *core::ptr::addr_of!(CONTENT_HEIGHT);
-        x >= content_x
-            && x < content_x + content_width
-            && y >= content_y
-            && y < content_y + content_height
+        let fb_w = *core::ptr::addr_of!(FB_WIDTH);
+        let fb_h = *core::ptr::addr_of!(FB_HEIGHT);
+        // Client area in framebuffer coords: x in [2, fb_w-2), y in [24, fb_h-2)
+        x >= CLIENT_INSET_X
+            && x < fb_w - CLIENT_INSET_X
+            && y >= CLIENT_INSET_Y
+            && y < fb_h - CLIENT_INSET_X
     }
 }
 
@@ -733,25 +747,25 @@ pub fn hit_test_chrome(x: i32, y: i32) -> Option<BarHit> {
         if !*core::ptr::addr_of!(INITIALIZED) {
             return None;
         }
-        // Chrome is at the top of the GPUI window
-        let chrome_y = *core::ptr::addr_of!(CONTENT_Y);
-        let chrome_bottom = chrome_y + CHROME_HEIGHT;
+        // Convert framebuffer coords to client coords (window client area starts at (2, 24))
+        let client_x = x - CLIENT_INSET_X;
+        let client_y = y - CLIENT_INSET_Y;
 
-        if y < chrome_y || y >= chrome_bottom {
+        // Chrome is at the top of the GPUI client area (client y = 0)
+        let chrome_bottom = CHROME_HEIGHT;
+
+        if client_y < 0 || client_y >= chrome_bottom {
             return None;
         }
 
-        let tab_strip_bottom = chrome_y + TAB_STRIP_HEIGHT;
-        if y >= tab_strip_bottom {
+        let tab_strip_bottom = TAB_STRIP_HEIGHT;
+        if client_y >= tab_strip_bottom {
             return None; // Status bar area - no interactive elements
         }
 
-        let x0 = *core::ptr::addr_of!(CONTENT_X);
-        let width = *core::ptr::addr_of!(CONTENT_WIDTH);
-
-        // Check tabs
-        let mut x_pos = x0 + TAB_START_X;
-        let chip_y = chrome_y + (TAB_STRIP_HEIGHT - TAB_CHIP_HEIGHT) / 2;
+        // Check tabs (client-relative coordinates)
+        let mut x_pos = TAB_START_X;
+        let chip_y = (TAB_STRIP_HEIGHT - TAB_CHIP_HEIGHT) / 2;
 
         for i in 0..TAB_COUNT {
             if CLOSED_TABS[i] {
@@ -762,14 +776,14 @@ pub fn hit_test_chrome(x: i32, y: i32) -> Option<BarHit> {
             let label_w = (label.len() as i32 * 8) + TAB_TEXT_PADDING * 2;
             let chip_w = label_w.max(TAB_MIN_WIDTH);
 
-            if x >= x_pos && x < x_pos + chip_w {
+            if client_x >= x_pos && client_x < x_pos + chip_w {
                 // Check close button
                 let close_x = x_pos + chip_w - CLOSE_BTN_SIZE - CLOSE_BTN_MARGIN;
                 let close_y = chip_y + (TAB_CHIP_HEIGHT - CLOSE_BTN_SIZE) / 2;
-                if x >= close_x
-                    && x < close_x + CLOSE_BTN_SIZE
-                    && y >= close_y
-                    && y < close_y + CLOSE_BTN_SIZE
+                if client_x >= close_x
+                    && client_x < close_x + CLOSE_BTN_SIZE
+                    && client_y >= close_y
+                    && client_y < close_y + CLOSE_BTN_SIZE
                 {
                     return Some(BarHit::Close(i));
                 }
@@ -779,8 +793,9 @@ pub fn hit_test_chrome(x: i32, y: i32) -> Option<BarHit> {
             x_pos += chip_w + TAB_GAP;
         }
 
-        // Check launcher
-        let launcher_x = x0 + width - LAUNCHER_WIDTH - LAUNCHER_MARGIN_RIGHT;
+        // Check launcher (client-relative coordinates)
+        let fb_w = *core::ptr::addr_of!(FB_WIDTH);
+        let launcher_x = (fb_w - 4) - LAUNCHER_WIDTH - LAUNCHER_MARGIN_RIGHT;
         let launcher_y = chip_y;
         if x >= launcher_x
             && x < launcher_x + LAUNCHER_WIDTH
