@@ -327,10 +327,9 @@ pub extern "C" fn main() -> ! {
     drivers::init();
 
     #[cfg(not(feature = "fixture"))]
-    {
-        let (fb_width, fb_height) = gpui_app::init();
-        gpui_app::init_framebuffer_size(fb_width, fb_height);
-    }
+    let (fb_width, fb_height) = gpui_app::init();
+    #[cfg(not(feature = "fixture"))]
+    gpui_app::init_framebuffer_size(fb_width, fb_height);
 
     let started = sys::time().max(0);
     let mut last_activity = started;
@@ -341,7 +340,9 @@ pub extern "C" fn main() -> ! {
     let mut launcher_selection = 0usize;
     let mut dirty = true;
     #[cfg(not(feature = "fixture"))]
-    let mut pointer = Pointer::new(0, 0); // Will be updated after gpui_app init
+    // Framebuffer dims come from gpui_app::init() above; the old `Pointer::new(0, 0)`
+    // placeholder panicked in `clamp(0, -1)` on the first pointer event.
+    let mut pointer = Pointer::new(fb_width, fb_height);
     let mut clock_second = started / 1000;
     loop {
         let now = sys::time().max(0);
@@ -392,14 +393,15 @@ pub extern "C" fn main() -> ! {
                         // Apply pointer changes FIRST to get updated position
                         let (press, release) = pointer.apply(event.a, event.b, event.c);
 
+                        // Track hover even when leaving the client area so the
+                        // GPUI_HOVER:OUT edge fires too; the ring-3 marker contract
+                        // needs both transitions.
+                        if gpui_app::update_pointer_hover(pointer.x, pointer.y) {
+                            dirty = true;
+                        }
                         // Check if cursor is in GPUI window client area
                         let in_gpui_client = gpui_app::client_contains(pointer.x, pointer.y);
-
-                        // Update GPUI pointer state if cursor is in GPUI client area
                         if in_gpui_client {
-                            if gpui_app::update_pointer_hover(pointer.x, pointer.y) {
-                                dirty = true;
-                            }
                             if press || release {
                                 gpui_app::handle_pointer_press(press);
                             }
@@ -474,8 +476,26 @@ pub extern "C" fn main() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
     let _ = sys::log_write(b"desktop: panic");
-    sys::write_str("FATAL: user-desktop panic\n");
+    sys::write_str("FATAL: user-desktop panic at ");
+    if let Some(loc) = info.location() {
+        sys::write_str(loc.file());
+        sys::write_str(":");
+        // decimal line number without allocation
+        let mut v = loc.line() as u64;
+        let mut buf = [0u8; 20];
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let _ = sys::write(1, &buf[i..]);
+    }
+    sys::write_str("\n");
     sys::exit(1)
 }

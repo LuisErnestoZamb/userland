@@ -87,6 +87,11 @@ static mut CHROME_POINTER: ChromePointerState = ChromePointerState {
 
 /// GPUI window and geometry state.
 static mut GPUI_WINDOW: Option<Window> = None;
+/// One failed window attempt leaks its surface (the ABI has no surface destroy,
+/// only unmap, and the slot stays charged); never retry in a loop.
+static mut WINDOW_FAILED: bool = false;
+/// The ring-3 marker contract: print once, after the first successful present.
+static mut WINDOW_MARKER_PRINTED: bool = false;
 static mut FB_WIDTH: i32 = 0;
 static mut FB_HEIGHT: i32 = 0;
 static mut CONTENT_X: i32 = 0;
@@ -114,11 +119,16 @@ pub fn init() -> (i32, i32) {
     // Probe framebuffer geometry using the same logic as presenter.rs
     let (framebuffer_width, framebuffer_height) = framebuffer_geometry();
 
-    // GPUI window covers the full framebuffer (no separate presenter chrome window)
+    // Whole-panel mode: the kernel disabled the text mirror (fb::disable_mirror),
+    // so fb::console_band_rows() returns None. The GPUI window covers the
+    // entire framebuffer at (0,0). The window frame adds 2px borders and a
+    // 22px title bar, so the client area is (fb_w - 4) x (fb_h - 26),
+    // starting at framebuffer (2, 24). Title is empty (title_len=0) so no
+    // "reemplazo" text appears in the compositor frame.
     let content_x = 0;
     let content_y = 0;
-    let content_width = framebuffer_width;
-    let content_height = framebuffer_height;
+    let content_width = framebuffer_width - 4; // 2px border each side
+    let content_height = framebuffer_height - 26; // 2px border + 22px title
 
     unsafe {
         *core::ptr::addr_of_mut!(FB_WIDTH) = framebuffer_width;
@@ -151,37 +161,44 @@ fn framebuffer_geometry() -> (i32, i32) {
         return (864, 600);
     }
 
-    let width = if probe_reaches(surface, 1280 - 36, 0) {
+    // Probe candidate sizes with surface create->map->unmap only; creating
+    // windows here leaks surface/window slots and costs the real window its VA.
+    let _ = sys::gfx_surface_unmap(surface);
+    let width = if probe_reaches(1280, 800) {
         1280
-    } else if probe_reaches(surface, 1024 - 36, 0) {
+    } else if probe_reaches(1024, 768) {
         1024
     } else {
         864
     };
-    let height = if probe_reaches(surface, 0, 800 - 60) {
+    let height = if width == 1280 {
         800
-    } else if probe_reaches(surface, 0, 768 - 60) {
+    } else if width == 1024 {
         768
     } else {
         600
     };
-    let _ = sys::gfx_surface_unmap(surface);
     (width, height)
 }
 
-fn probe_reaches(surface: i64, x: i32, y: i32) -> bool {
-    let window = sys::gfx_window_create(surface, x, y, b"p");
-    if window <= 0 {
+fn probe_reaches(width: i32, height: i32) -> bool {
+    let surface = sys::gfx_surface_create(width as u64, height as u64);
+    if surface <= 0 {
         return false;
     }
-    let _ = sys::gfx_window_destroy(window);
-    true
+    let mapped = sys::gfx_surface_map(surface);
+    let ok = mapped > 0;
+    let _ = sys::gfx_surface_unmap(surface);
+    ok
 }
 
 /// Get the GPUI window, creating it if needed.
 fn get_or_create_window() -> Option<&'static mut Window> {
     unsafe {
         let gpui_window_ptr = core::ptr::addr_of_mut!(GPUI_WINDOW);
+        if *core::ptr::addr_of!(WINDOW_FAILED) {
+            return None;
+        }
         if (*gpui_window_ptr).is_none() {
             let content_x = CONTENT_X;
             let content_y = CONTENT_Y;
@@ -189,6 +206,7 @@ fn get_or_create_window() -> Option<&'static mut Window> {
             let content_height = CONTENT_HEIGHT;
 
             if content_width <= 0 || content_height <= 0 {
+                *core::ptr::addr_of_mut!(WINDOW_FAILED) = true;
                 return None;
             }
 
@@ -209,18 +227,22 @@ fn get_or_create_window() -> Option<&'static mut Window> {
                     sys::write_str("gpui: window refused: open errno=");
                     write_i64(errno);
                     sys::write_str("\n");
+                    *core::ptr::addr_of_mut!(WINDOW_FAILED) = true;
                     return None;
                 }
                 Err(WindowError::BadGeometry) => {
                     sys::write_str("gpui: window refused: bad-geometry\n");
+                    *core::ptr::addr_of_mut!(WINDOW_FAILED) = true;
                     return None;
                 }
                 Err(WindowError::BadTitle) => {
                     sys::write_str("gpui: window refused: bad-title\n");
+                    *core::ptr::addr_of_mut!(WINDOW_FAILED) = true;
                     return None;
                 }
                 Err(_) => {
                     sys::write_str("gpui: window refused: unknown\n");
+                    *core::ptr::addr_of_mut!(WINDOW_FAILED) = true;
                     return None;
                 }
             }
@@ -272,6 +294,11 @@ pub fn present() {
                 sys::write_str("gpui: window refused: present\n");
             }
         }
+        return;
+    }
+    if !unsafe { WINDOW_MARKER_PRINTED } {
+        unsafe { WINDOW_MARKER_PRINTED = true };
+        sys::write_str("DESKTOP_WINDOW_OK\n");
     }
 }
 
@@ -767,12 +794,25 @@ pub fn hit_test_chrome(x: i32, y: i32) -> Option<BarHit> {
     }
 }
 
+/// Whether the pointer is over the GPUI window (edge-triggered, serial marker
+/// for the desktoptest lane).
+static mut POINTER_HOVERED: bool = false;
+
 /// Update GPUI pointer hover state.
 /// Returns true if hover state changed.
-pub fn update_pointer_hover(_x: i32, _y: i32) -> bool {
-    // For now, the GPUI content doesn't have hoverable widgets beyond what chrome handles
-    // The content area hover is handled by individual tab scenes if needed
-    false
+pub fn update_pointer_hover(x: i32, y: i32) -> bool {
+    let hovered = client_contains(x, y);
+    let was_hovered = unsafe { POINTER_HOVERED };
+    if hovered == was_hovered {
+        return false;
+    }
+    unsafe { POINTER_HOVERED = hovered };
+    sys::write_str(if hovered {
+        "GPUI_HOVER:IN\n"
+    } else {
+        "GPUI_HOVER:OUT\n"
+    });
+    true
 }
 
 /// Handle pointer press in GPUI client area.
