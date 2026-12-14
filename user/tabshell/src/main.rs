@@ -22,9 +22,10 @@ mod window;
 use user_tabshell as model;
 use userlib as sys;
 
-/// Bottom of the child's 16 KiB stack page, where the kernel's `Spawn` writes
-/// the argv block (`spawn::ARGV_BASE`; the same constants as `user/git`).
-const ARGV_BASE: usize = 0x0000_0080_3fff_c100;
+/// Bottom of the child's stack page, where the kernel's `Spawn` writes the
+/// argv block (`spawn::ARGV_BASE` = `USER_END − USER_STACK_SIZE + 0x100`;
+/// 64 KiB stack since 1084504 — mirror `user/git`).
+const ARGV_BASE: usize = 0x0000_0080_3fff_0100;
 /// Where the NUL-separated strings begin inside that block.
 const ARGV_STRINGS_OFF: usize = 0x60;
 /// Where the spawning pid is written (`u64`).

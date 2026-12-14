@@ -119,8 +119,10 @@ const REPLACEMENT_RESPONSE: &[u8] = concat!(
     "0000"
 )
 .as_bytes();
-/// Bottom of the child's 16 KiB stack, where `Spawn` writes the argv block.
-const ARGV_BASE: usize = 0x0000_0080_3fff_c100;
+/// Bottom of the child's stack, where `Spawn` writes the argv block
+/// (mirrors `spawn::ARGV_BASE`; 64 KiB stack since 1084504 — a kernel
+/// stack-size change must update this mirror).
+const ARGV_BASE: usize = 0x0000_0080_3fff_0100;
 const ARGV_STRINGS_OFF: usize = 0x60;
 const ARGV_PARENT_OFF: usize = 0x18;
 
@@ -509,11 +511,13 @@ fn child_net_proof() -> ! {
         eq(&back()[..PARENT_NET_READ.len()], PARENT_NET_READ),
         b"parent simultaneous acknowledgement bytes",
     );
-    expect(sys::sock_close(child_socket) == 0, b"child close its socket");
+    expect(
+        sys::sock_close(child_socket) == 0,
+        b"child close its socket",
+    );
     deny_socket(child_socket, b"closed child socket remained usable");
     expect(
-        sys::ipc_send(sys::ipc_handle(parent), CHILD_NET_CLOSED)
-            == CHILD_NET_CLOSED.len() as i64,
+        sys::ipc_send(sys::ipc_handle(parent), CHILD_NET_CLOSED) == CHILD_NET_CLOSED.len() as i64,
         b"child closed socket report",
     );
     expect(sys::ipc_close() == 0, b"child IpcClose");
@@ -538,10 +542,7 @@ fn git_proof() {
 
     let pid = sys::spawn(IMAGE_PATH, ARGV);
     expect(pid > 0, b"Spawn /GIT.ELF");
-    expect(
-        wait_blocking(pid as u32) == 0,
-        b"Waitpid child status",
-    );
+    expect(wait_blocking(pid as u32) == 0, b"Waitpid child status");
     expect(
         wait_blocking(pid as u32) == sys::EINVAL,
         b"reaped child still waitable",
@@ -613,8 +614,7 @@ fn git_net_proof() {
         b"simultaneous responses are byte-identical",
     );
     expect(
-        sys::ipc_send(sys::ipc_handle(pid as u32), PARENT_NET_READ)
-            == PARENT_NET_READ.len() as i64,
+        sys::ipc_send(sys::ipc_handle(pid as u32), PARENT_NET_READ) == PARENT_NET_READ.len() as i64,
         b"parent IpcSend simultaneous acknowledgement",
     );
 

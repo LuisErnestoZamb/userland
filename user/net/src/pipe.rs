@@ -61,9 +61,9 @@ const READ_CAP: usize = 128;
 const MAX_POLLS: u32 = 200_000;
 const MAX_WAITS: u32 = 10_000;
 
-/// Bottom of the 16 KiB child stack, where the kernel's `write_argv` leaves
-/// the block (mirrors `kernel/src/userland/spawn.rs::ARGV_BASE`).
-const ARGV_BASE: usize = 0x0000_0080_3fff_c100;
+/// Mirrors `spawn::ARGV_BASE` (`USER_END − USER_STACK_SIZE + 0x100`, 64 KiB
+/// stack since 1084504): a kernel stack-size change must update this value.
+const ARGV_BASE: usize = 0x0000_0080_3fff_0100;
 /// `"pipe\0"` is five bytes, so argv[1] starts here.
 const ARGV_SECOND: usize = ARGV_BASE + 0x60 + 5;
 
