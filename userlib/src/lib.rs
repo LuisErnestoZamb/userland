@@ -66,6 +66,9 @@ pub const NR_GFX_SURFACE_CREATE: u64 = 33;
 pub const NR_GFX_SURFACE_MAP: u64 = 34;
 pub const NR_GFX_SURFACE_READ: u64 = 35;
 pub const NR_GFX_SURFACE_UNMAP: u64 = 36;
+/// `gfx_framebuffer_size() -> (width << 32) | height` (79).
+/// Returns ENOENT if no real framebuffer is active.
+pub const NR_GFX_FRAMEBUFFER_SIZE: u64 = 79;
 // UAL-5 — ring-3 windows over the native compositor (mirrors
 // kernel/src/userland/gfx_window.rs).
 pub const NR_GFX_WINDOW_CREATE: u64 = 37;
@@ -192,6 +195,8 @@ pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
 pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
+/// `gfx_framebuffer_size` found no real framebuffer is active.
+pub const ENOENT: i64 = -14;
 pub const ENOSYS: i64 = -38;
 /// `SockRecv` had no data ready: call `yield_now` and retry (hito 5).
 pub const EAGAIN: i64 = -11;
@@ -843,6 +848,13 @@ pub fn gfx_surface_read(handle: i64, offset: u64, buf: &mut [u8]) -> i64 {
 #[inline]
 pub fn gfx_surface_unmap(handle: i64) -> i64 {
     arch::syscall1(NR_GFX_SURFACE_UNMAP, handle as u64)
+}
+
+/// Query the real framebuffer dimensions from the kernel.
+/// Returns `(width << 32) | height` on success, or a negative errno (`ENOENT` if no real framebuffer).
+#[inline]
+pub fn gfx_framebuffer_size() -> i64 {
+    arch::syscall0(NR_GFX_FRAMEBUFFER_SIZE)
 }
 
 // --- UAL-5: ring-3 compositor windows --------------------------------------

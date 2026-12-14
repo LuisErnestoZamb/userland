@@ -131,10 +131,10 @@ pub fn init() -> (i32, i32) {
     // starting at framebuffer (2, 24). Title is empty (title_len=0) so no
     // "reemplazo" text appears in the compositor frame.
     // Window client dimensions must be (fb_w - 4, fb_h - 26) so outer frame = fb.
-    let content_x = 0;
-    let content_y = 0;
-    let content_width = framebuffer_width - 4;
-    let content_height = framebuffer_height - 26;
+    let _content_x = 0;
+    let _content_y = 0;
+    let _content_width = framebuffer_width - 4;
+    let _content_height = framebuffer_height - 26;
     // Client area origin in framebuffer coordinates (after window frame)
     let client_x = CLIENT_INSET_X; // 2
     let client_y = CLIENT_INSET_Y; // 24
@@ -162,9 +162,21 @@ pub fn init_framebuffer_size(fb_width: i32, fb_height: i32) {
 }
 
 fn framebuffer_geometry() -> (i32, i32) {
-    // Probe candidate framebuffer sizes by creating full-size surfaces and mapping them.
-    // A surface of the candidate size that maps successfully means the framebuffer is at least that size.
-    // This mirrors the original working probe logic.
+    // First, try to get the real framebuffer size from the kernel via the new syscall.
+    let fb_size = sys::gfx_framebuffer_size();
+    if fb_size >= 0 {
+        let width = (fb_size >> 32) as i32;
+        let height = (fb_size & 0xFFFFFFFF) as i32;
+        sys::write_str("gpui: fb ");
+        write_i64(width as i64);
+        sys::write_str("x");
+        write_i64(height as i64);
+        sys::write_str(" from kernel\n");
+        return (width, height);
+    }
+
+    // Fallback: probe candidate framebuffer sizes by creating full-size surfaces.
+    sys::write_str("gpui: fb size syscall failed, probing...\n");
     let width = if probe_reaches(1280, 800) {
         1280
     } else if probe_reaches(1024, 768) {
