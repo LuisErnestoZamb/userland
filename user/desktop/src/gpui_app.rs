@@ -18,14 +18,24 @@ use crate::editor;
 use crate::terminal;
 
 /// GPUI window frame geometry (from mmpolicy).
+/// For empty-title (chromeless) windows: no title bar, only 2px border.
+/// For titled windows: 2px border + 22px title bar.
 const WINDOW_BORDER: i32 = 2;
 const WINDOW_TITLE_HEIGHT: i32 = 22;
-const WINDOW_FRAME_TOP_INSET: i32 = WINDOW_BORDER + WINDOW_TITLE_HEIGHT; // 24
 
-/// Framebuffer coordinate inset to client area (2px border + 22px title = 24px top inset).
-/// The GPUI window frame is at framebuffer (0,0), client area starts at framebuffer (2, 24).
+/// Frame top inset depends on title presence:
+/// - Chromeless (empty title): only border = 2px
+/// - Titled window: border + title = 24px
+/// The desktop is chromeless (empty title), so its client starts at y=2.
+const CLIENT_INSET_Y_CHROMELESS: i32 = WINDOW_BORDER; // 2
+const CLIENT_INSET_Y_TITLED: i32 = WINDOW_BORDER + WINDOW_TITLE_HEIGHT; // 24
+
+/// Framebuffer coordinate inset to client area.
+/// The desktop is chromeless (empty title), so client area starts at y=2 (not 24).
+/// The client width is fb_w - 4 (full width minus 2px borders on each side).
+/// The client height is fb_h - 4 (full height minus 2px borders on top and bottom).
 const CLIENT_INSET_X: i32 = WINDOW_BORDER; // 2
-const CLIENT_INSET_Y: i32 = WINDOW_FRAME_TOP_INSET; // 24
+const CLIENT_INSET_Y: i32 = CLIENT_INSET_Y_CHROMELESS; // 2 (chromeless window)
 
 /// Chrome dimensions.
 const TAB_STRIP_HEIGHT: i32 = 36;
@@ -126,20 +136,20 @@ pub fn init() -> (i32, i32) {
 
     // Whole-panel mode: the kernel disabled the text mirror (fb::disable_mirror),
     // so fb::console_band_rows() returns None. The GPUI window covers the
-    // entire framebuffer at (0,0). The window frame adds 2px borders and a
-    // 22px title bar, so the client area is (fb_w - 4) x (fb_h - 26),
-    // starting at framebuffer (2, 24). Title is empty (title_len=0) so no
-    // "reemplazo" text appears in the compositor frame.
-    // Window client dimensions must be (fb_w - 4, fb_h - 26) so outer frame = fb.
+    // entire framebuffer at (0,0). The window is CHROMELESS (empty title),
+    // so only 2px borders remain. The client area is (fb_w - 4) x (fb_h - 4),
+    // starting at framebuffer (2, 2). No title bar means no title text
+    // appears in the compositor frame.
+    // Window client dimensions: (fb_w - 4, fb_h - 4) so outer frame = fb.
     let _content_x = 0;
     let _content_y = 0;
     let _content_width = framebuffer_width - 4;
-    let _content_height = framebuffer_height - 26;
-    // Client area origin in framebuffer coordinates (after window frame)
+    let _content_height = framebuffer_height - 4;
+    // Client area origin in framebuffer coordinates (after 2px border)
     let client_x = CLIENT_INSET_X; // 2
-    let client_y = CLIENT_INSET_Y; // 24
+    let client_y = CLIENT_INSET_Y; // 2 (chromeless window, no title bar)
     let client_width = framebuffer_width - 4;
-    let client_height = framebuffer_height - 26;
+    let client_height = framebuffer_height - 4;
 
     unsafe {
         *core::ptr::addr_of_mut!(FB_WIDTH) = framebuffer_width;
@@ -215,11 +225,12 @@ fn get_or_create_window() -> Option<&'static mut Window> {
         }
         if (*gpui_window_ptr).is_none() {
             // Window frame origin is (0,0) to cover the full framebuffer.
-            // Client size is (fb_w - 4, fb_h - 26) so the outer frame exactly fits the framebuffer.
+            // The desktop is CHROMELESS (empty title), so only 2px borders.
+            // Client size is (fb_w - 4, fb_h - 4), outer frame = fb.
             let frame_x = 0;
             let frame_y = 0;
             let client_width = FB_WIDTH - 4;
-            let client_height = FB_HEIGHT - 26;
+            let client_height = FB_HEIGHT - 4;
 
             if client_width <= 0 || client_height <= 0 {
                 *core::ptr::addr_of_mut!(WINDOW_FAILED) = true;

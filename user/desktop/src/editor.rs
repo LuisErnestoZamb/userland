@@ -1138,6 +1138,15 @@ pub fn save() {
     editor().save();
 }
 
+/// Force the next render to re-read the document from the volume. The only
+/// caller is `switch` when ENTERING the editor tab from another tab, and every
+/// path out of the editor saves first, so the reload always reads back what
+/// was just persisted and can never clobber unsaved content (a same-tab
+/// "switch" never reaches this — see `main::switch`).
+pub fn reload() {
+    editor().loaded = false;
+}
+
 pub fn document_len() -> usize {
     editor().gap.len()
 }

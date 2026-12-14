@@ -193,6 +193,13 @@ fn switch(active: &mut Tab, closed: &[bool; 4], next: Tab) {
     if *active == Tab::Editor && next != Tab::Editor {
         editor::save();
     }
+    // Re-entering the editor re-reads the persisted document; every leave path
+    // saved first, so this reads back exactly what was written. A same-tab
+    // "switch" (clicking the active Editor chip) must neither save nor reload:
+    // reloading it would clobber unsaved edits with the on-disk state.
+    if next == Tab::Editor && *active != Tab::Editor {
+        editor::reload();
+    }
     *active = next;
 }
 
