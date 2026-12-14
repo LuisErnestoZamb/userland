@@ -177,7 +177,13 @@ fn render(
     }
     screen.flush();
     #[cfg(not(feature = "fixture"))]
-    gpui_app::present();
+    {
+        gpui_app::set_active_tab(active.index());
+        gpui_app::set_closed_tabs(*closed);
+        gpui_app::set_launcher_open(launcher_open);
+        gpui_app::set_launcher_selection(launcher_selection);
+        gpui_app::present();
+    }
 }
 
 fn switch(active: &mut Tab, closed: &[bool; 4], next: Tab) {
