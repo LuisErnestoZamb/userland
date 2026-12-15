@@ -679,27 +679,35 @@ impl<'a> AddressBar<'a> {
             ADDR_BORDER,
         );
 
-        // Magnifier icon position (16x16 icon within address bar)
+        // Magnifier icon position (16x16 icon box inside the address bar).
         let icon_x = bounds.origin.x.0 + 8;
         let icon_y = y + 8;
 
-        // Magnifier icon: simple circle using stroke
+        // Magnifier: a stroked circle plus a short handle, both inside the icon
+        // box. The ring is one pixel per scanline at x = cx ± isqrt(r² − dy²) —
+        // an integer chord, because this draws in ring 3 on the bare-metal
+        // target (no float). The earlier form treated `r² − dy²` as a pixel
+        // *width*, which is a ±r² parabola, not a circle.
         let cx = icon_x + 8;
         let cy = icon_y + 8;
-        let r: i32 = 8;
-        // Draw circle outline
-        for dy in -r..=r {
-            let dx = (r * r - dy * dy).abs() as i32;
-            if dx <= r {
-                // Fill the circle
-                for ddx in -dx..=dx {
-                    let px = cx + ddx;
-                    let py = cy + dy;
-                    if px >= bounds.origin.x.0 && px < right && py >= y && py < y + h {
-                        canvas.fill_rect(rect(px, py, 1, 1), ADDR_BORDER);
-                    }
-                }
+        const R: i32 = 6;
+        let plot = |canvas: &mut Canvas<'_>, px: i32, py: i32| {
+            if px >= bounds.origin.x.0 && px < right && py >= y && py < y + h {
+                canvas.fill_rect(rect(px, py, 1, 1), ADDR_BORDER);
             }
+        };
+        for dy in -R..=R {
+            let remainder = R * R - dy * dy;
+            let mut chord = R;
+            while chord > 0 && chord * chord > remainder {
+                chord -= 1;
+            }
+            plot(canvas, cx - chord, cy + dy);
+            plot(canvas, cx + chord, cy + dy);
+        }
+        // Handle: three pixels stepping down-right from the ring's edge.
+        for step in 0..3 {
+            plot(canvas, cx + R - 1 + step, cy + R - 1 + step);
         }
 
         // Label/prompt text

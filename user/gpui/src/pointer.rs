@@ -185,15 +185,6 @@ impl PointerState {
         self.button_down.get()
     }
 
-    /// Check if a click should activate (press + release over same element).
-    /// This is used for click semantics in widgets.
-    pub fn should_activate(&self, element: ElementId) -> bool {
-        // For now, a release outside clears the pressed state
-        // A proper click requires press and release over the same element
-        // which is handled by the desktop's click detection
-        self.pressed_element.get() == Some(element) && !self.button_down.get()
-    }
-
     /// Clear the pressed state (used when releasing outside an element).
     pub fn clear_pressed(&self) {
         self.pressed_element.set(None);

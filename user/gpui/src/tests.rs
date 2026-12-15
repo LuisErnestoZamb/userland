@@ -675,53 +675,171 @@ fn tab_chip_dims_have_a_minimum_width() {
     assert!(empty_w >= 64, "empty chip width {empty_w} is too narrow");
 }
 
-/// Test that TabChip paints with correct close button positioning.
+/// The close button must be painted **inside** the chip's right edge: on a row
+/// above the × glyph, the close fill spans `[close_x + 1, close_x + 10]`
+/// between its own strokes, and the chip's strokes sit at `x` and
+/// `x + chip_w - 1`. Mutations this kills: moving the button outside the chip
+/// (`close_x = x + chip_w + 4`), or dropping the `x` offset.
 #[test]
-fn tab_chip_close_button_is_within_bounds() {
-    use crate::widgets::TabChip;
+fn tab_chip_paints_the_close_button_inside_the_chips_right_edge() {
+    use crate::widgets::{BORDER, TAB_CLOSE, TabChip};
 
-    let mut buffer = vec![0u32; 100 * 30];
-    let mut canvas = Canvas::new(&mut buffer, size(100, 30));
-
-    // Paint a chip at x=0, y=0 with width 80
-    let chip = TabChip::new(1, "Test", false, false, false);
-    let _x = 10;
-    let _y = 0;
-
-    // Close button should be at x + chip_w - 16
-    // For a 80px wide chip, close button should be at x=74
-    // Close button rect is (close_x, close_y, 12, 12)
-    // So we need chip_w >= 16 + close_x_min
-
-    // After painting, verify the close button area is painted
-    // The close button sits at the right edge, so width must allow it
+    const X: i32 = 40;
+    const WIDTH: i32 = 200;
+    const HEIGHT: i32 = 32;
     let (chip_w, _) = TabChip::dimensions("Test");
+    let close_x = X + chip_w - 16;
+    let buffer = with_canvas(WIDTH, HEIGHT, |canvas| {
+        TabChip::new(1, "Test", false, false, false).paint(canvas, X, 0);
+    });
+    let row = 10; // above the × (drawn from close_y + 3), inside the fill
+    let close_fill: Vec<i32> = (0..WIDTH)
+        .filter(|&x| buffer[(row * WIDTH + x) as usize] == TAB_CLOSE.to_rgb())
+        .collect();
+    assert_eq!(
+        close_fill.first().copied(),
+        Some(close_x + 1),
+        "the close fill must start one pixel inside its left stroke"
+    );
+    assert_eq!(
+        close_fill.last().copied(),
+        Some(close_x + 10),
+        "the close fill must end one pixel inside its right stroke"
+    );
+    assert_eq!(
+        buffer[(row * WIDTH + X) as usize],
+        BORDER.to_rgb(),
+        "the chip's left stroke must sit at x"
+    );
+    assert_eq!(
+        buffer[(row * WIDTH + X + chip_w - 1) as usize],
+        BORDER.to_rgb(),
+        "the chip's right stroke must sit at x + chip_w - 1"
+    );
+    assert_eq!(
+        buffer[(row * WIDTH) as usize],
+        0,
+        "nothing may be painted left of the chip"
+    );
     assert!(
-        chip_w >= 28,
-        "chip width {chip_w} must accommodate close button"
+        close_x + 12 <= X + chip_w,
+        "the close button must not overhang the chip"
     );
 }
 
-/// Test that AddressBar caret is drawn within bounds.
+/// The caret is painted at the measured end of the value (+2), two pixels
+/// wide, and is **not** painted when it would cross the bar's right inset.
+/// Mutations this kills: dropping the `+ 2` (the caret lands two columns
+/// early), narrowing it to one pixel, and removing the `caret_x < right - 4`
+/// clamp (the overflow fixture would paint the caret's last row).
 #[test]
-fn address_bar_caret_stays_within_bounds() {
-    use crate::widgets::AddressBar;
+fn the_address_bar_caret_is_painted_at_the_text_end_and_clamped() {
+    use crate::widgets::{ADDR_BORDER, AddressBar};
 
-    let mut buffer = vec![0u32; 200 * 32];
-    let mut canvas = Canvas::new(&mut buffer, size(200, 32));
-
-    let bar = AddressBar::new("test://example.com", false);
-    let bounds = crate::geometry::Bounds {
+    const WIDTH: i32 = 200;
+    const HEIGHT: i32 = 32;
+    let bounds = Bounds {
         origin: Point { x: px(0), y: px(0) },
-        size: Size {
-            width: px(200),
-            height: px(32),
-        },
+        size: size(WIDTH, HEIGHT),
     };
 
-    bar.paint(&mut canvas, bounds);
+    let value = "test://example.com";
+    let mut caret_x = 0;
+    let buffer = with_canvas(WIDTH, HEIGHT, |canvas| {
+        caret_x = 26 + canvas.measure_text_sized(value, text::BODY_PX) as i32 + 2;
+        AddressBar::new(value, false).paint(canvas, bounds);
+    });
+    let caret_row = 6 * WIDTH; // the caret starts at y + 6
+    assert_eq!(
+        buffer[(caret_row + caret_x) as usize],
+        ADDR_BORDER.to_rgb(),
+        "the caret's first column must be at text_x + measured advance + 2"
+    );
+    assert_eq!(
+        buffer[(caret_row + caret_x + 1) as usize],
+        ADDR_BORDER.to_rgb(),
+        "the caret must be two pixels wide"
+    );
+    assert_ne!(
+        buffer[(caret_row + caret_x + 2) as usize],
+        ADDR_BORDER.to_rgb(),
+        "the caret must not be three pixels wide"
+    );
 
-    // Caret is drawn at text_x + measure_text + 2, must be < right - 4
-    // Verify no OOB writes occurred (canvas is bounded)
-    // The test passes if paint completes without panic
+    // A value long enough that its caret sits within the bar but past the
+    // right inset: the bar is sized to exactly `caret_x + 2`, so without the
+    // `caret_x < right - 4` clamp the caret would be painted *inside* the
+    // canvas. Row h - 7 is the caret's last row and below the 17 px text line
+    // box that starts at y + 8, so only a stray caret can touch it.
+    let long = "a".repeat(60);
+    let advance = {
+        let mut scratch = vec![0u32; 400 * HEIGHT as usize];
+        Canvas::new(&mut scratch, size(400, HEIGHT)).measure_text_sized(&long, text::BODY_PX) as i32
+    };
+    let caret_x = 26 + advance + 2;
+    let width = caret_x + 2;
+    let narrow = Bounds {
+        origin: Point { x: px(0), y: px(0) },
+        size: size(width, HEIGHT),
+    };
+    let buffer = with_canvas(width, HEIGHT, |canvas| {
+        AddressBar::new(&long, false).paint(canvas, narrow);
+    });
+    assert!(
+        caret_x >= width - 4,
+        "the fixture must push the caret past the right inset"
+    );
+    for x in 0..width {
+        assert_ne!(
+            buffer[((HEIGHT - 7) * width + x) as usize],
+            ADDR_BORDER.to_rgb(),
+            "a caret crossing the right inset must not be painted (x {x})"
+        );
+    }
+}
+
+/// The address-bar magnifier must be a **circle**: a ring of radius 6 (one
+/// pixel per scanline, empty center, empty bounding-box corners) plus a short
+/// handle. Mutations this kills: the `r² − dy²` width form the round-3 review
+/// found (row `cy` would paint far past the ring — it is a ±r² parabola), a
+/// filled disc (center and corners painted), and dropping the handle.
+#[test]
+fn the_address_bar_magnifier_is_a_stroked_circle() {
+    use crate::widgets::{ADDR_BG, ADDR_BORDER, AddressBar};
+
+    const WIDTH: i32 = 120;
+    const HEIGHT: i32 = 32;
+    let bounds = Bounds {
+        origin: Point { x: px(0), y: px(0) },
+        size: size(WIDTH, HEIGHT),
+    };
+    let buffer = with_canvas(WIDTH, HEIGHT, |canvas| {
+        AddressBar::new("", false).paint(canvas, bounds);
+    });
+    let pixel = |x: i32, y: i32| buffer[(y * WIDTH + x) as usize];
+    let (cx, cy, r) = (16, 16, 6);
+
+    for (x, y) in [(cx + r, cy), (cx - r, cy), (cx, cy - r), (cx, cy + r)] {
+        assert_eq!(pixel(x, y), ADDR_BORDER.to_rgb(), "ring pixel ({x}, {y})");
+    }
+    assert_eq!(
+        pixel(cx, cy),
+        ADDR_BG.to_rgb(),
+        "the magnifier is a ring, not a filled disc"
+    );
+    assert_eq!(
+        pixel(cx + r, cy - r),
+        ADDR_BG.to_rgb(),
+        "the ring must exclude its bounding-box corner"
+    );
+    assert_eq!(
+        pixel(cx + 2 * r, cy),
+        ADDR_BG.to_rgb(),
+        "the old ±r² parabola would paint this pixel"
+    );
+    assert_eq!(
+        pixel(cx + r + 1, cy + r + 1),
+        ADDR_BORDER.to_rgb(),
+        "the handle must continue down-right past the ring"
+    );
 }
