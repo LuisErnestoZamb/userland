@@ -2,6 +2,14 @@
 # SSSE3. Never use target-cpu=native here — the build host is a different CPU.
 # `x86-64` is the original x86-64 baseline: no SSE3+, well under the SSSE3
 # ceiling.
+# `code-model=large` is required by the ring-3 link layout: every ELF here is
+# linked at USER_BASE = 0x8000_0000_0000, and the default small code model
+# emits R_X86_64_32S absolute references that overflow (|addr| > 2 GiB).
+# Every x86_64-unknown-none unit in this workspace is a ring-3 ELF or its
+# support lib, so the flag belongs on the target, not on one crate. This is
+# the same set the kernel repo's `xtask` passes as RING3_RUSTFLAGS (env
+# RUSTFLAGS replaces, rather than extends, this config — the two paths stay
+# identical, and the kernel's own build is never affected).
 [target.x86_64-unknown-none]
 rustflags = [
     "-C",
@@ -10,4 +18,6 @@ rustflags = [
     "relocation-model=static",
     "--cfg",
     "curve25519_dalek_backend=\"serial\"",
+    "-C",
+    "code-model=large",
 ]
