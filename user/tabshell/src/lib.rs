@@ -61,10 +61,10 @@ pub const CONTENT_CLIENT_H: u32 = 282;
 /// decision in the kernel, not a UI one (D-48).
 pub const MAX_APP_TABS: usize = 2;
 
-/// The one executable `Spawn` resolves today (`spawn::GIT_IMAGE`). The tab
-/// shell reloads its own staged image into a fresh address space and selects
-/// the role through `argv`; F2's `spawn_path` 58 replaces this constant with
-/// the manifest-driven path.
+/// The one executable image (`spawn::GIT_IMAGE` on the kernel side). The tab
+/// shell reloads its own staged image into a fresh address space; F2's
+/// manifest carries this path for every role and the shell launches it with
+/// `spawn_path` (61), selecting the role through the manifest's `argv`.
 pub const SPAWN_IMAGE: &[u8] = b"/GIT.ELF";
 
 // --- Colours (`0x00RRGGBB`, the surface word) ------------------------------

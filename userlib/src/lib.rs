@@ -709,7 +709,7 @@ const _: () = assert!(core::mem::size_of::<DriverInfoEntry>() == DRIVER_INFO_ENT
 /// or a negative errno. `count_out` receives the number of entries.
 #[inline]
 pub fn driver_info(out: &mut [u8], count_out: &mut u64) -> i64 {
-    if out.len() % DRIVER_INFO_ENTRY_SIZE != 0 {
+    if !out.len().is_multiple_of(DRIVER_INFO_ENTRY_SIZE) {
         return EINVAL;
     }
     let ret = arch::syscall3(
@@ -1278,7 +1278,7 @@ mod arch {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVENT_RECORD_LEN, EventRecord};
+    use super::{EVENT_RECORD_LEN, EventRecord, IPC_TAG, PID_SLOT_BITS, ipc_handle};
 
     fn record(kind: u8, flags: u8, a: i32, b: i32, c: u32) -> [u8; EVENT_RECORD_LEN] {
         let mut bytes = [0u8; EVENT_RECORD_LEN];
@@ -1329,5 +1329,31 @@ mod tests {
         let mut reserved = record(1, 0, 0x61, 0, 0);
         reserved[2] = 1;
         assert_eq!(EventRecord::from_bytes(&reserved), None);
+    }
+
+    /// Issue #12 (reemplazo) F3: the IPC handle must carry the slot **and**
+    /// the PID generation, so a stale handle can never alias a recycled
+    /// slot. This pins the documented layout — bits [63:32] generation,
+    /// bits [31:8] `IPC_TAG`, bits [7:0] slot — against the kernel mirror.
+    #[test]
+    fn ipc_handle_carries_slot_and_generation() {
+        // A generation-0 pid keeps the classic `IPC_TAG | slot` form.
+        assert_eq!(ipc_handle(0x42), IPC_TAG | 0x42);
+        // The documented layout, read back bit-band by bit-band.
+        let pid: u32 = 0x01_02_43; // slot 0x43, generation 0x0102
+        let handle = ipc_handle(pid);
+        assert_eq!(handle & 0xff, u64::from(pid & ((1 << PID_SLOT_BITS) - 1)));
+        assert_eq!(handle & 0xffff_ff00, IPC_TAG, "bits [31:8] are the tag");
+        assert_eq!(
+            (handle >> 32) & 0xffff_ffff,
+            u64::from(pid >> PID_SLOT_BITS),
+            "bits [63:32] are the generation"
+        );
+        // The aliasing case the generation kills: the same slot recycled
+        // with a different generation must produce a different handle.
+        let recycled = ipc_handle(0x02_01_43);
+        assert_ne!(recycled, handle);
+        assert_ne!(recycled >> 32, handle >> 32);
+        assert_eq!(recycled & 0xff, handle & 0xff);
     }
 }
