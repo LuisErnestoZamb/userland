@@ -8,7 +8,7 @@
 //! proof that the dalek + RustCrypto dependency set links into a ring-3
 //! ELF.
 //!
-//! **Increment 2 (this change):** the kernel spawns it. A dedicated `sshd3`
+//! **Increment 2:** the kernel spawns it. A dedicated `sshd3`
 //! boot captures `user/sshd` as a multiboot2 module, stages the key block
 //! (`host_seed ‖ authorized key`) and copies it into this process through ABI
 //! 77 (`sshd_keys`) — one-shot, only for this PID. The ring-0 sshd is *not*
@@ -19,6 +19,10 @@
 //! with no `/HOST.BIN` still listens (that is the proof) but refuses every
 //! session: an all-zero key stage is a loud `SSHD_RING3_NO_KEYS`, never a
 //! zero host key.
+//!
+//! **Increment 3:** `cargo xtask smoke-ssh` drives the real OpenSSH client
+//! through whole sessions against this process: `SSHD_RING3_KEXINIT_OK` after
+//! negotiation and `SSHD_RING3_INTEROP_OK` after an authenticated `exec`.
 //!
 //! ## Fail-closed
 //!
@@ -124,6 +128,14 @@ fn say(line: &[u8]) {
 
 fn say_str(s: &str) {
     say(s.as_bytes());
+}
+
+/// One log line about a peer-supplied user name, sanitized.
+fn say_user(before: &str, user: &[u8], after: &str) {
+    let mut buf = [0u8; SANITIZE_CAP];
+    say_str(before);
+    say_str(crypto::sanitize(user, &mut buf));
+    say_str(after);
 }
 
 /// Adapt the fallible kernel CSPRNG to `ssh-wire`'s infallible padding
@@ -350,16 +362,23 @@ fn auth_request(
         return Err("USERAUTH_REQUEST named a different service");
     }
     if !SERVER_USERS.contains(&req.user) {
+        say_user(
+            "sshd: user ",
+            req.user,
+            " is not one of the server accounts\n",
+        );
         send_failure(wire)?;
         return Ok(AuthOutcome::Rejected);
     }
     if req.method == b"none" {
+        say(b"sshd: auth method none refused (publickey only)\n");
         send_failure(wire)?;
         return Ok(AuthOutcome::Rejected);
     }
     let key = ssh_wire::parse_ed25519_key_blob(req.key_blob)
         .map_err(|_| "publickey request carried a malformed key blob")?;
     if !ssh_wire::ct_eq(&key, client_key) {
+        say_user("sshd: user ", req.user, ": key is not in authorized_keys\n");
         send_failure(wire)?;
         return Ok(AuthOutcome::Rejected);
     }
@@ -386,6 +405,7 @@ fn auth_request(
         .verify(&signed[..n], &ed25519_dalek::Signature::from_bytes(&sig))
         .is_err()
     {
+        say(b"sshd: publickey signature does not verify\n");
         send_failure(wire)?;
         return Ok(AuthOutcome::Rejected);
     }
@@ -394,6 +414,11 @@ fn auth_request(
         return Err("USERAUTH_SUCCESS does not fit");
     };
     wire.send(&buf[..n])?;
+    say_user(
+        "sshd: user ",
+        req.user,
+        ": authenticated with publickey (ssh-ed25519)\n",
+    );
     Ok(AuthOutcome::Accepted)
 }
 
@@ -429,6 +454,8 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
         }
         (open.sender_channel, open.max_packet)
     };
+    // RFC4254 §5: every message below names the *recipient's* channel, so the
+    // replies carry `client_channel`; `SERVER_CHANNEL` is what the client uses.
     let Some(n) = ssh_wire::channel_open_confirmation_payload(
         client_channel,
         SERVER_CHANNEL,
@@ -461,7 +488,7 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
                     if req.want_reply {
                         let Some(n) = ssh_wire::channel_number_payload(
                             ssh_wire::SSH_MSG_CHANNEL_FAILURE,
-                            SERVER_CHANNEL,
+                            client_channel,
                             &mut buf,
                         ) else {
                             return Err("CHANNEL_FAILURE does not fit");
@@ -499,7 +526,7 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
     if want_reply {
         let Some(n) = ssh_wire::channel_number_payload(
             ssh_wire::SSH_MSG_CHANNEL_SUCCESS,
-            SERVER_CHANNEL,
+            client_channel,
             &mut buf,
         ) else {
             return Err("CHANNEL_SUCCESS does not fit");
@@ -517,7 +544,7 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
     while sent < out_len {
         let chunk = (out_len - sent).min(client_max_packet as usize);
         let Some(n) =
-            ssh_wire::channel_data_payload(SERVER_CHANNEL, &out[sent..sent + chunk], &mut buf)
+            ssh_wire::channel_data_payload(client_channel, &out[sent..sent + chunk], &mut buf)
         else {
             return Err("exec output does not fit the channel data packet");
         };
@@ -525,17 +552,17 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
         sent += chunk;
     }
     let Some(n) =
-        ssh_wire::channel_number_payload(ssh_wire::SSH_MSG_CHANNEL_EOF, SERVER_CHANNEL, &mut buf)
+        ssh_wire::channel_number_payload(ssh_wire::SSH_MSG_CHANNEL_EOF, client_channel, &mut buf)
     else {
         return Err("CHANNEL_EOF does not fit");
     };
     wire.send(&buf[..n])?;
-    let Some(n) = ssh_wire::channel_exit_status_payload(SERVER_CHANNEL, status, &mut buf) else {
+    let Some(n) = ssh_wire::channel_exit_status_payload(client_channel, status, &mut buf) else {
         return Err("exit-status does not fit");
     };
     wire.send(&buf[..n])?;
     let Some(n) =
-        ssh_wire::channel_number_payload(ssh_wire::SSH_MSG_CHANNEL_CLOSE, SERVER_CHANNEL, &mut buf)
+        ssh_wire::channel_number_payload(ssh_wire::SSH_MSG_CHANNEL_CLOSE, client_channel, &mut buf)
     else {
         return Err("CHANNEL_CLOSE does not fit");
     };
@@ -650,11 +677,9 @@ fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<boo
         say(b" / ");
         say_str(enc);
         say(b"\n");
-        // The session's own KEXINIT marker: a real client (the lane's
-        // OpenSSH attempt) getting this far proves the CPL3 wire path. The
-        // lane's blocking assertion is still LISTEN/ACCEPT: a session needs
-        // staged keys, the listener does not.
-        say(b"SSHD_KEXINIT_OK\n");
+        // Distinct from ring 0's `SSHD_KEXINIT_OK`, so the lane can tell
+        // which server negotiated.
+        say(b"SSHD_RING3_KEXINIT_OK\n");
         negotiated
     };
     consume_plain(&mut rx, &mut got, used);
@@ -838,6 +863,23 @@ fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<boo
     Ok(user_is_interop)
 }
 
+/// Print the host key's SHA-256 fingerprint: what an operator compares with
+/// the one their client shows.
+fn announce_host_key(host_seed: &[u8; 32]) {
+    let public = SigningKey::from_bytes(host_seed).verifying_key().to_bytes();
+    let mut blob = [0u8; ssh_wire::ED25519_KEY_BLOB_LEN];
+    let mut text = [0u8; ssh_wire::FINGERPRINT_LEN];
+    let Some(len) = ssh_wire::ed25519_key_blob(&public, &mut blob) else {
+        return;
+    };
+    let digest: [u8; 32] = Sha256::digest(&blob[..len]).into();
+    if let Some(n) = ssh_wire::write_fingerprint(&digest, &mut text) {
+        say_str("sshd: host key ssh-ed25519 ");
+        say(&text[..n]);
+        say(b"\n");
+    }
+}
+
 /// Serve one accepted connection. Returns the interop verdict.
 fn serve(fd: i64, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<bool, &'static str> {
     let tcp = Tcp { fd };
@@ -884,6 +926,9 @@ pub extern "C" fn main() -> ! {
     let mut client_key = [0u8; 32];
     host_seed.copy_from_slice(&stage[..32]);
     client_key.copy_from_slice(&stage[32..64]);
+    if have_keys {
+        announce_host_key(&host_seed);
+    }
 
     // One listener lifetime per connection. `sock_accept` hands back the
     // listener handle and `sock_close2` retires that handle's slot (it
@@ -900,7 +945,12 @@ pub extern "C" fn main() -> ! {
         let conn = loop {
             let conn = sys::sock_accept(handle);
             if conn >= 0 {
-                break conn;
+                break Some(conn);
+            }
+            // The peer reset or timed out before the accept: this listener is
+            // dead, a new one is not.
+            if conn == sys::EINVAL {
+                break None;
             }
             // Only EAGAIN is "no connection yet". Anything else means the
             // handle is no longer valid, and spinning on it would serve
@@ -910,6 +960,12 @@ pub extern "C" fn main() -> ! {
                 sys::exit(8);
             }
             sys::yield_now();
+        };
+        let Some(conn) = conn else {
+            say(b"sshd: peer gone before accept, listening again\n");
+            sys::sock_close2(handle);
+            sys::yield_now();
+            continue;
         };
         // Minted by the CPL3 path itself, after the TCP handshake completed:
         // `cargo xtask smoke-ssh` keys the ring-3 proof on this line.

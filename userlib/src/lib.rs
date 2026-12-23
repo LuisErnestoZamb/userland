@@ -624,8 +624,9 @@ pub fn sock_listen(handle: i64, backlog: u64) -> i64 {
 }
 
 /// Accept ONE pending connection on a listening socket. Returns a new socket handle on
-/// success, or negative errno (`-11` `EAGAIN` if no connection pending, `-13` `EPERM` if
-/// handle is invalid or not listening).
+/// success, or negative errno (`-11` `EAGAIN` if no connection pending, `-1` `EINVAL` if the
+/// peer reset or timed out first: close the handle and open another, `-13` `EPERM` if the
+/// handle is invalid).
 #[inline]
 pub fn sock_accept(handle: i64) -> i64 {
     arch::syscall1(NR_SOCK_ACCEPT, handle as u64)
