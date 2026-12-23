@@ -102,9 +102,11 @@ fn client_size() -> Size<Pixels> {
     }
 }
 
-/// Framebuffer to client coordinates.
+/// Framebuffer to client coordinates. The frame's rows above the client count
+/// as its first row: a pointer pushed against the top edge is on the strip.
 const fn to_client(x: i32, y: i32) -> (i32, i32) {
-    (x - CLIENT_INSET_X, y - CLIENT_INSET_Y)
+    let y = y - CLIENT_INSET_Y;
+    (x - CLIENT_INSET_X, if y < 0 { 0 } else { y })
 }
 
 /// What the pointer is over on the strip.
