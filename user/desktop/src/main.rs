@@ -81,7 +81,7 @@ impl Tab {
 /// from the real cursor, which is reported here rather than hidden behind a
 /// made-up absolute-position record. Click/hover do not need window dragging.
 #[cfg(not(feature = "fixture"))]
-use crate::gpui_app::BarHit;
+use user_gpui::tab_strip::Hit;
 
 #[cfg(not(feature = "fixture"))]
 struct Pointer {
@@ -352,6 +352,10 @@ pub extern "C" fn main() -> ! {
     let mut launcher_open = false;
     let mut launcher_selection = 0usize;
     let mut dirty = true;
+    // The pointer moved onto something else on the tab strip or the launcher:
+    // only those are repainted, never the active tab's content.
+    #[cfg(not(feature = "fixture"))]
+    let mut hover_dirty = false;
     #[cfg(not(feature = "fixture"))]
     // Framebuffer dims come from gpui_app::init() above; the old `Pointer::new(0, 0)`
     // placeholder panicked in `clamp(0, -1)` on the first pointer event.
@@ -375,6 +379,16 @@ pub extern "C" fn main() -> ! {
         if dirty {
             render(&screen, active, &closed, launcher_open, launcher_selection);
             dirty = false;
+            #[cfg(not(feature = "fixture"))]
+            {
+                hover_dirty = false;
+            }
+        }
+        #[cfg(not(feature = "fixture"))]
+        if hover_dirty {
+            gpui_app::set_launcher_selection(launcher_selection);
+            gpui_app::present_chrome();
+            hover_dirty = false;
         }
 
         let mut activity = false;
@@ -421,37 +435,50 @@ pub extern "C" fn main() -> ! {
                         }
 
                         // Chrome hit-testing (tab strip is at top of GPUI window)
+                        hover_dirty |= gpui_app::move_pointer(pointer.x, pointer.y);
                         let hit = gpui_app::hit_test_chrome(pointer.x, pointer.y);
-                        let entry = if launcher_open {
-                            gpui_app::launcher_entry(pointer.x, pointer.y)
-                        } else {
-                            None
-                        };
+                        let entry = gpui_app::launcher_entry(pointer.x, pointer.y);
                         if let Some(entry) = entry
                             && launcher_selection != entry
                         {
                             launcher_selection = entry;
-                            dirty = true;
+                            hover_dirty = true;
                         }
                         if press {
                             match hit {
-                                Some(BarHit::Tab(index)) => {
+                                Some(Hit::Tab(index)) => {
                                     if let Some(next) = Tab::from_index(index) {
                                         launcher_open = false;
                                         switch(&mut active, &closed, next);
                                         dirty = true;
                                     }
                                 }
-                                Some(BarHit::Close(index)) => {
+                                Some(Hit::Close(index)) => {
                                     close_tab(&mut active, &mut closed, index);
                                     dirty = true;
                                 }
-                                Some(BarHit::Launcher) => {
+                                Some(Hit::Plus) => {
                                     launcher_open = !launcher_open;
                                     launcher_selection = active.index();
                                     dirty = true;
                                 }
-                                Some(BarHit::None) | None => {}
+                                None if launcher_open => {
+                                    // A row opens its tab; a click anywhere
+                                    // else dismisses the menu.
+                                    if let Some(entry) = entry {
+                                        activate_launcher(
+                                            &mut active,
+                                            &mut closed,
+                                            &mut launcher_open,
+                                            &mut launcher_selection,
+                                            entry,
+                                        );
+                                    } else {
+                                        launcher_open = false;
+                                    }
+                                    dirty = true;
+                                }
+                                None => {}
                             }
                         }
                         if release {

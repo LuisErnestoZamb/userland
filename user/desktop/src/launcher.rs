@@ -11,13 +11,7 @@ const LAST_COL: usize = 48;
 const ENTRY_COL_FIRST: usize = 10;
 const ENTRY_COL_LAST: usize = 42;
 const ENTRY_ROWS: [usize; 4] = [5, 7, 9, 11];
-
-pub fn entry_at_cell(col: usize, row: usize) -> Option<usize> {
-    if !(ENTRY_COL_FIRST..=ENTRY_COL_LAST).contains(&col) {
-        return None;
-    }
-    ENTRY_ROWS.iter().position(|candidate| *candidate == row)
-}
+const LAST_ENTRY: usize = ENTRY_ROWS.len() - 1;
 
 pub fn render(screen: &Screen, active: usize, closed: &[bool; 4]) {
     for row in 3..=13 {
@@ -84,7 +78,7 @@ pub fn key(key: i64, selection: &mut usize) -> Option<usize> {
             None
         }
         sys::KEY_DOWN | sys::KEY_RIGHT | sys::KEY_TAB => {
-            *selection = (*selection + 1).min(2);
+            *selection = (*selection + 1).min(LAST_ENTRY);
             None
         }
         sys::KEY_HOME => {
@@ -92,13 +86,14 @@ pub fn key(key: i64, selection: &mut usize) -> Option<usize> {
             None
         }
         sys::KEY_END => {
-            *selection = 2;
+            *selection = LAST_ENTRY;
             None
         }
         sys::KEY_ENTER => Some(*selection),
         k if k == b'1' as i64 => Some(0),
         k if k == b'2' as i64 => Some(1),
         k if k == b'3' as i64 => Some(2),
+        k if k == b'4' as i64 => Some(LAST_ENTRY),
         _ => None,
     }
 }
