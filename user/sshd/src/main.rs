@@ -55,6 +55,8 @@ const STEP_DEADLINE_MS: i64 = 5_000;
 const SESSION_DEADLINE_MS: i64 = 120_000;
 const RX_CAP: usize = 4096;
 const PAYLOAD_CAP: usize = 1024;
+/// Largest `CHANNEL_DATA` body per packet; fits the reply buffer.
+const DATA_CHUNK: usize = 256;
 const AUTH_ATTEMPTS_MAX: u32 = 3;
 const NOISE_MAX: u32 = 32;
 const PROBES_MAX: u32 = 16;
@@ -436,14 +438,14 @@ fn send_failure(wire: &mut Conn<'_, '_>) -> Wire {
     wire.send(&buf[..n])
 }
 
-/// The one session channel: open, one `exec`, run `echo`, reply.
+/// The one session channel: open, one `exec`, run it, reply.
 fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
     let mut payload = [0u8; PAYLOAD_CAP];
     let mut buf = [0u8; 512];
     let mut noise = 0u32;
 
     let plen = wire.recv_into(&mut payload)?;
-    let (client_channel, client_max_packet) = {
+    let (client_channel, client_window, client_max_packet) = {
         let p = &payload[..plen];
         if p.first() != Some(&ssh_wire::SSH_MSG_CHANNEL_OPEN) {
             return Err("expected CHANNEL_OPEN after authentication");
@@ -452,7 +454,7 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
         if open.channel_type != b"session" {
             return Err("CHANNEL_OPEN type is not session");
         }
-        (open.sender_channel, open.max_packet)
+        (open.sender_channel, open.initial_window, open.max_packet)
     };
     // RFC4254 §5: every message below names the *recipient's* channel, so the
     // replies carry `client_channel`; `SERVER_CHANNEL` is what the client uses.
@@ -538,11 +540,19 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
     say_str("sshd: exec request: ");
     say_str(text);
     say(b"\n");
-    let (out, out_len, status) = run_command(&command[..command_len]);
+    let mut out = [0u8; sys::SSHD_EXEC_OUT_CAP];
+    let (out_len, status) = run_command(&command[..command_len], &mut out);
+    // Never exceed the credit the client opened with (RFC4254 §5.2). OpenSSH
+    // opens with about 2 MB, so a reply that does not fit is an error.
+    if out_len > client_window as usize {
+        return Err("exec output exceeds the client's window");
+    }
 
     let mut sent = 0usize;
     while sent < out_len {
-        let chunk = (out_len - sent).min(client_max_packet as usize);
+        let chunk = (out_len - sent)
+            .min(client_max_packet as usize)
+            .min(DATA_CHUNK);
         let Some(n) =
             ssh_wire::channel_data_payload(client_channel, &out[sent..sent + chunk], &mut buf)
         else {
@@ -594,23 +604,27 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
     }
 }
 
-/// `echo <args>` only — the S5b handler; a real shell is a later milestone.
-fn run_command(command: &[u8]) -> ([u8; ssh_wire::EXEC_COMMAND_MAX], usize, u32) {
-    const UNKNOWN: &[u8] = b"sshd: unknown command (echo)\n";
-    let mut out = [0u8; ssh_wire::EXEC_COMMAND_MAX];
-    let rest = command.trim_ascii();
-    if let Some(args) = rest.strip_prefix(b"echo")
+/// Run one command. `echo` is answered here; the rest of the list lives in the
+/// kernel behind `sshd_exec`, reached only from an authenticated session.
+/// Returns `(output length, exit status)`.
+fn run_command(command: &[u8], out: &mut [u8; sys::SSHD_EXEC_OUT_CAP]) -> (usize, u32) {
+    if let Some(args) = command.trim_ascii().strip_prefix(b"echo")
         && (args.is_empty() || args[0] == b' ')
     {
         let msg = args.trim_ascii_start();
-        let len = msg.len().min(out.len().saturating_sub(1));
+        let len = msg.len().min(out.len() - 1);
         out[..len].copy_from_slice(&msg[..len]);
         out[len] = b'\n';
-        return (out, len + 1, 0);
+        return (len + 1, 0);
     }
-    let len = UNKNOWN.len().min(out.len());
-    out[..len].copy_from_slice(&UNKNOWN[..len]);
-    (out, len, 1)
+    let ret = sys::sshd_exec(command, out);
+    if ret < 0 {
+        const REFUSED: &[u8] = b"sshd: the kernel refused the command\n";
+        out[..REFUSED.len()].copy_from_slice(REFUSED);
+        return (REFUSED.len(), 126);
+    }
+    let len = (ret as u32 as usize).min(out.len());
+    (len, (ret >> 32) as u32)
 }
 
 /// The whole server-side session. `Ok(interop)` only after an

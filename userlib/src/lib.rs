@@ -131,6 +131,11 @@ pub const NR_CLIP_CLEAR: u64 = 76;
 /// One-shot, and only for the PID the `sshd3` boot spawned: every other
 /// caller, and a boot that staged no keys, get `EPERM`.
 pub const NR_SSHD_KEYS: u64 = 77;
+/// `sshd_exec(cmd, cmd_len, out, out_len) -> (status << 32) | bytes` (80) — run
+/// one remote command in the kernel. Only for the spawned ring-3 sshd.
+pub const NR_SSHD_EXEC: u64 = 80;
+/// Exact output buffer length `sshd_exec` requires (must match kernel).
+pub const SSHD_EXEC_OUT_CAP: usize = 4096;
 /// `driver_info(out: *mut u8, len: u64, count_out: *mut u64) -> i64` (78) —
 /// copy the kernel's detected driver table into `out`. Returns the number of
 /// bytes written, or a negative errno. `count_out` receives the number of
@@ -670,6 +675,21 @@ pub fn sock_close2(handle: i64) -> i64 {
 #[inline]
 pub fn sshd_keys(out: &mut [u8]) -> i64 {
     arch::syscall2(NR_SSHD_KEYS, out.as_mut_ptr() as u64, out.len() as u64)
+}
+
+/// Run one remote command (`80`) and return `(status << 32) | bytes written`,
+/// or a negative errno (`-13` `EPERM` for any process but the ring-3 sshd).
+/// Blocks until the command ends. Call it only for an authenticated peer: the
+/// kernel cannot check that.
+#[inline]
+pub fn sshd_exec(cmd: &[u8], out: &mut [u8; SSHD_EXEC_OUT_CAP]) -> i64 {
+    arch::syscall4(
+        NR_SSHD_EXEC,
+        cmd.as_ptr() as u64,
+        cmd.len() as u64,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    )
 }
 
 /// Driver state as reported by the kernel.
