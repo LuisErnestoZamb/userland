@@ -1,14 +1,13 @@
 //! GPUI application: owns the entire desktop UI including chrome (tab strip,
-//! status bar) and all tab content (Drivers, Chat, Editor, Terminal).
+//! toolbar row) and all tab content (Drivers, Chat, Editor, Terminal).
 //!
 //! This replaces the old presenter.rs cell-grid painter. The GPUI window is
 //! the single compositor window covering the full client area. All rendering
 //! goes through the GPUI widget toolkit with the ratified mmpolicy theme.
 
-use mmpolicy::theme;
+use user_gpui::tab_strip::{self, Hit, Layout, Menu, Tab, TabIcon};
 use user_gpui::{
-    Bounds, Canvas, Element, ElementId, PaintContext, Pixels, Point, Rect, Rgba, Size, Window,
-    WindowError, px,
+    Bounds, Canvas, Element, ElementId, PaintContext, Pixels, Size, Window, WindowError, px,
 };
 use userlib as sys;
 
@@ -37,42 +36,30 @@ const CLIENT_INSET_Y_TITLED: i32 = WINDOW_BORDER + WINDOW_TITLE_HEIGHT; // 24
 const CLIENT_INSET_X: i32 = WINDOW_BORDER; // 2
 const CLIENT_INSET_Y: i32 = CLIENT_INSET_Y_CHROMELESS; // 2 (chromeless window)
 
-/// Chrome dimensions.
-const TAB_STRIP_HEIGHT: i32 = 36;
-const STATUS_BAR_HEIGHT: i32 = 28; // Thin status strip (~28px)
-const CHROME_HEIGHT: i32 = TAB_STRIP_HEIGHT + STATUS_BAR_HEIGHT;
-
-/// Tab chip dimensions.
-const TAB_CHIP_HEIGHT: i32 = 28;
-const TAB_CHIP_RADIUS: i32 = 6;
-const TAB_START_X: i32 = 12;
-const TAB_GAP: i32 = 4;
-const TAB_MIN_WIDTH: i32 = 72;
-const TAB_TEXT_PADDING: i32 = 16;
-const CLOSE_BTN_SIZE: i32 = 16;
-const CLOSE_BTN_MARGIN: i32 = 4;
-
-/// Launcher button dimensions.
-const LAUNCHER_WIDTH: i32 = 80;
-const LAUNCHER_MARGIN_RIGHT: i32 = 12;
-
-/// Status bar content.
-const STATUS_DRIVER_LABEL: &[u8] = b"Drivers: ";
-const STATUS_QUIT_HINT: &[u8] = b"Quit (Esc)";
-
-/// Theme-driven palette (no local colors).
-const PANEL: Rgba = Rgba::from_rgb(theme::PANEL);
-const SUNKEN: Rgba = Rgba::from_rgb(theme::SURFACE_SUNKEN);
-const CHIP_ACTIVE: Rgba = Rgba::from_rgb(theme::CHIP_ACTIVE);
-const CHIP_ACTIVE_HOVER: Rgba = Rgba::from_rgb(theme::CHIP_ACTIVE_HOVER);
-const TEXT: Rgba = Rgba::from_rgb(theme::TEXT);
-const TEXT_MUTED: Rgba = Rgba::from_rgb(theme::TEXT_MUTED);
-const BORDER: Rgba = Rgba::from_rgb(theme::BORDER);
-const DANGER: Rgba = Rgba::from_rgb(theme::DANGER);
-const FOCUS_RING: Rgba = Rgba::from_rgb(theme::FOCUS_RING);
+/// Toolbar row content.
+const STATUS_DRIVER_LABEL: &str = "Drivers: ";
+const STATUS_QUIT_HINT: &str = "Quit (Esc)";
 
 const TAB_COUNT: usize = 4;
-const TAB_LABELS: [&str; TAB_COUNT] = ["Drivers", "Chat", "Editor", "Terminal"];
+/// Titles and icons, by tab index.
+const TABS: [Tab<'static>; TAB_COUNT] = [
+    Tab {
+        title: "Drivers",
+        icon: TabIcon::Chip,
+    },
+    Tab {
+        title: "Chat",
+        icon: TabIcon::Chat,
+    },
+    Tab {
+        title: "Editor",
+        icon: TabIcon::Document,
+    },
+    Tab {
+        title: "Terminal",
+        icon: TabIcon::Terminal,
+    },
+];
 
 /// Active tab index (0=Drivers, 1=Chat, 2=Editor, 3=Terminal).
 static mut ACTIVE_TAB: usize = 0;
@@ -80,25 +67,10 @@ static mut CLOSED_TABS: [bool; TAB_COUNT] = [false; TAB_COUNT];
 static mut LAUNCHER_OPEN: bool = false;
 static mut LAUNCHER_SELECTION: usize = 0;
 
-/// Pointer state for chrome interaction.
-#[derive(Clone, Copy, Default)]
-struct ChromePointerState {
-    hovered_tab: Option<usize>,
-    pressed_tab: Option<usize>,
-    hovered_close: Option<usize>,
-    pressed_close: Option<usize>,
-    hovered_launcher: bool,
-    pressed_launcher: bool,
-}
-
-static mut CHROME_POINTER: ChromePointerState = ChromePointerState {
-    hovered_tab: None,
-    pressed_tab: None,
-    hovered_close: None,
-    pressed_close: None,
-    hovered_launcher: false,
-    pressed_launcher: false,
-};
+/// Last pointer position in client coordinates; outside until the first event.
+static mut POINTER: (i32, i32) = (-1, -1);
+/// The hover the strip on screen was painted with.
+static mut PAINTED_HOVER: Option<Hit> = None;
 
 /// GPUI window and geometry state.
 static mut GPUI_WINDOW: Option<Window> = None;
@@ -115,17 +87,32 @@ static mut CONTENT_WIDTH: i32 = 0;
 static mut CONTENT_HEIGHT: i32 = 0;
 static mut INITIALIZED: bool = false;
 
-/// Chrome hit test result (tab, close button, launcher).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BarHit {
-    Tab(usize),
-    Close(usize),
-    Launcher,
-    None,
+/// The strip's geometry for the current tabs: the painter and the hit test
+/// both start here.
+fn strip_layout() -> Layout<TAB_COUNT> {
+    Layout::new(client_size().width.0, &get_closed_tabs())
 }
 
-fn chrome_pointer() -> &'static mut ChromePointerState {
-    unsafe { &mut *core::ptr::addr_of_mut!(CHROME_POINTER) }
+fn client_size() -> Size<Pixels> {
+    unsafe {
+        Size {
+            width: px(FB_WIDTH - 2 * CLIENT_INSET_X),
+            height: px(FB_HEIGHT - 2 * WINDOW_BORDER),
+        }
+    }
+}
+
+/// Framebuffer to client coordinates. The frame's rows above the client count
+/// as its first row: a pointer pushed against the top edge is on the strip.
+const fn to_client(x: i32, y: i32) -> (i32, i32) {
+    let y = y - CLIENT_INSET_Y;
+    (x - CLIENT_INSET_X, if y < 0 { 0 } else { y })
+}
+
+/// What the pointer is over on the strip.
+fn current_hover() -> Option<Hit> {
+    let (x, y) = unsafe { POINTER };
+    strip_layout().hit(x, y)
 }
 
 /// Initialize the GPUI application with framebuffer geometry.
@@ -278,25 +265,23 @@ fn get_or_create_window() -> Option<&'static mut Window> {
     }
 }
 
-/// Present the current active tab content through GPUI.
+/// Repaint and present the whole desktop.
 pub fn present() {
+    present_root(&DesktopRoot { whole: true });
+}
+
+/// Repaint only the tab strip and, when it is open, the launcher's rows. A
+/// hover changes nothing else, so toolbar and content are left alone.
+pub fn present_chrome() {
+    present_root(&DesktopRoot { whole: false });
+}
+
+fn present_root(root: &DesktopRoot) {
     let Some(window) = get_or_create_window() else {
         return;
     };
 
-    let active_tab = unsafe { ACTIVE_TAB };
-    let closed_tabs = unsafe { CLOSED_TABS };
-    let launcher_open = unsafe { LAUNCHER_OPEN };
-    let launcher_selection = unsafe { LAUNCHER_SELECTION };
-
-    let root = DesktopRoot {
-        active_tab,
-        closed_tabs,
-        launcher_open,
-        _launcher_selection: launcher_selection,
-    };
-
-    if let Err(err) = window.draw(&root) {
+    if let Err(err) = window.draw(root) {
         match err {
             WindowError::Refused(errno) => {
                 sys::write_str("gpui: window refused: draw errno=");
@@ -329,12 +314,11 @@ pub fn present() {
     }
 }
 
-/// Root element that paints the entire desktop: chrome + active tab content.
+/// Root element of the desktop: tab strip, toolbar row, content panel and the
+/// launcher menu. `whole` is false for a hover repaint (see
+/// [`present_chrome`]).
 struct DesktopRoot {
-    active_tab: usize,
-    closed_tabs: [bool; TAB_COUNT],
-    launcher_open: bool,
-    _launcher_selection: usize,
+    whole: bool,
 }
 
 impl Element for DesktopRoot {
@@ -342,327 +326,40 @@ impl Element for DesktopRoot {
         ElementId::Named("desktop-root")
     }
 
-    fn paint(&self, cx: &mut PaintContext<'_>, bounds: Bounds<Pixels>) {
+    fn paint(&self, cx: &mut PaintContext<'_>, _bounds: Bounds<Pixels>) {
         let canvas = cx.canvas_mut();
+        let layout = strip_layout();
+        let hover = current_hover();
+        let active = get_active_tab();
+        let menu_open = get_launcher_open();
 
-        // Fill entire window with PANEL (chrome background)
-        canvas.fill_rect(bounds, PANEL);
+        tab_strip::paint(canvas, &layout, &TABS, active, hover, menu_open);
+        unsafe { PAINTED_HOVER = hover };
 
-        // Paint chrome: tab strip + status bar
-        let content_y = paint_chrome(
-            canvas,
-            bounds,
-            self.active_tab,
-            &self.closed_tabs,
-            self.launcher_open,
-            self._launcher_selection,
-        );
-
-        // Paint active tab content below chrome
-        let content_bounds = Bounds {
-            origin: Point {
-                x: bounds.origin.x,
-                y: px(content_y),
-            },
-            size: Size {
-                width: bounds.size.width,
-                height: px(bounds.size.height.0 as i32 - content_y),
-            },
-        };
-
-        paint_tab_content(canvas, content_bounds, self.active_tab);
+        if self.whole {
+            paint_status(canvas);
+            paint_tab_content(canvas, tab_strip::content(canvas.size()), active);
+            tab_strip::frame_content(canvas);
+        }
+        if menu_open {
+            let menu = Menu::new(canvas.size().width.0, &layout);
+            if self.whole {
+                tab_strip::paint_menu_panel(canvas, &menu);
+            }
+            let selected = get_launcher_selection();
+            tab_strip::paint_menu_rows(canvas, &menu, &TABS, &get_closed_tabs(), selected);
+        }
     }
 }
 
-/// Paint the chrome (tab strip + status bar) and return the content area Y origin.
-fn paint_chrome(
-    canvas: &mut Canvas<'_>,
-    bounds: Bounds<Pixels>,
-    active_tab: usize,
-    closed_tabs: &[bool; TAB_COUNT],
-    launcher_open: bool,
-    _launcher_selection: usize,
-) -> i32 {
-    let width = bounds.size.width.0;
-    let x0 = bounds.origin.x.0;
-    let y0 = bounds.origin.y.0;
-
-    // Tab strip background
-    canvas.fill_rect(
-        Rect {
-            origin: Point {
-                x: px(x0),
-                y: px(y0),
-            },
-            size: Size {
-                width: px(width),
-                height: px(TAB_STRIP_HEIGHT),
-            },
-        },
-        PANEL,
-    );
-
-    // Paint tab chips
-    let mut x = x0 + TAB_START_X;
-    let chip_y = y0 + (TAB_STRIP_HEIGHT - TAB_CHIP_HEIGHT) / 2;
-
-    for i in 0..TAB_COUNT {
-        if closed_tabs[i] {
-            continue;
-        }
-
-        let label = TAB_LABELS[i];
-        let is_active = i == active_tab;
-
-        // Calculate chip width
-        let label_w = (label.len() as i32 * 8) + TAB_TEXT_PADDING * 2;
-        let chip_w = label_w.max(TAB_MIN_WIDTH);
-
-        // Active tab chip color
-        let chip_bg = if is_active { CHIP_ACTIVE } else { PANEL };
-
-        // Paint rounded-top chip
-        paint_rounded_top_chip(
-            canvas,
-            x,
-            chip_y,
-            chip_w,
-            TAB_CHIP_HEIGHT,
-            TAB_CHIP_RADIUS,
-            chip_bg,
-        );
-
-        // Tab label
-        let label_x = x + (chip_w - label.len() as i32 * 8) / 2;
-        let label_y = chip_y + (TAB_CHIP_HEIGHT - 13) / 2 + 10; // Approximate baseline for 13px text
-        let label_color = if is_active { TEXT } else { TEXT_MUTED };
-        canvas.draw_text_sized(
-            Point {
-                x: px(label_x),
-                y: px(label_y),
-            },
-            label,
-            label_color,
-            chip_bg,
-            13,
-        );
-
-        // Close button (×)
-        let close_x = x + chip_w - CLOSE_BTN_SIZE - CLOSE_BTN_MARGIN;
-        let close_y = chip_y + (TAB_CHIP_HEIGHT - CLOSE_BTN_SIZE) / 2;
-        let close_rect = Rect {
-            origin: Point {
-                x: px(close_x),
-                y: px(close_y),
-            },
-            size: Size {
-                width: px(CLOSE_BTN_SIZE),
-                height: px(CLOSE_BTN_SIZE),
-            },
-        };
-
-        let cp = chrome_pointer();
-        let close_bg = if cp.pressed_close == Some(i) {
-            Rgba::from_rgb(theme::press(DANGER.to_rgb()))
-        } else if cp.hovered_close == Some(i) {
-            Rgba::from_rgb(theme::blend(DANGER.to_rgb(), 0xFFFFFF, 35))
-        } else {
-            chip_bg
-        };
-        canvas.fill_rect(close_rect, close_bg);
-
-        // Close × glyph
-        let x_glyph_x = close_x + (CLOSE_BTN_SIZE - 8) / 2;
-        let x_glyph_y = close_y + (CLOSE_BTN_SIZE - 12) / 2;
-        canvas.draw_text_sized(
-            Point {
-                x: px(x_glyph_x),
-                y: px(x_glyph_y),
-            },
-            "×",
-            TEXT,
-            close_bg,
-            11,
-        );
-
-        x += chip_w + TAB_GAP;
-    }
-
-    // Launcher button
-    let launcher_x = x0 + width - LAUNCHER_WIDTH - LAUNCHER_MARGIN_RIGHT;
-    let launcher_rect = Rect {
-        origin: Point {
-            x: px(launcher_x),
-            y: px(chip_y),
-        },
-        size: Size {
-            width: px(LAUNCHER_WIDTH),
-            height: px(TAB_CHIP_HEIGHT),
-        },
-    };
-
-    let cp = chrome_pointer();
-    let launcher_bg = if launcher_open {
-        CHIP_ACTIVE
-    } else if cp.pressed_launcher {
-        Rgba::from_rgb(theme::press(PANEL.to_rgb()))
-    } else if cp.hovered_launcher {
-        Rgba::from_rgb(theme::hover(PANEL.to_rgb()))
-    } else {
-        PANEL
-    };
-    canvas.fill_rect(launcher_rect, launcher_bg);
-
-    // Launcher label
-    let launcher_label = "[launcher]";
-    let launcher_label_x = launcher_x + (LAUNCHER_WIDTH - launcher_label.len() as i32 * 8) / 2;
-    let launcher_label_y = chip_y + (TAB_CHIP_HEIGHT - 11) / 2 + 9;
-    canvas.draw_text_sized(
-        Point {
-            x: px(launcher_label_x),
-            y: px(launcher_label_y),
-        },
-        launcher_label,
-        TEXT,
-        launcher_bg,
-        11,
-    );
-
-    // Status bar (thin strip below tab strip)
-    let status_y = y0 + TAB_STRIP_HEIGHT;
-    canvas.fill_rect(
-        Rect {
-            origin: Point {
-                x: px(x0),
-                y: px(status_y),
-            },
-            size: Size {
-                width: px(width),
-                height: px(STATUS_BAR_HEIGHT),
-            },
-        },
-        SUNKEN,
-    );
-    // Hairline top border on status bar
-    canvas.fill_rect(
-        Rect {
-            origin: Point {
-                x: px(x0),
-                y: px(status_y),
-            },
-            size: Size {
-                width: px(width),
-                height: px(1),
-            },
-        },
-        BORDER,
-    );
-
-    // Status bar content: driver count (left) + quit hint (right)
-    let driver_count = drivers::get_count();
-    let mut count_buf = [b'0'; 10];
-    let count_len = if driver_count == 0 {
-        count_buf[0] = b'0';
-        1
-    } else {
-        let mut v = driver_count;
-        let mut tmp = [b'0'; 10];
-        let mut tmp_len = 0;
-        while v > 0 {
-            tmp[tmp_len] = b'0' + (v % 10) as u8;
-            v /= 10;
-            tmp_len += 1;
-        }
-        for i in 0..tmp_len {
-            count_buf[i] = tmp[tmp_len - 1 - i];
-        }
-        tmp_len
-    };
-    let count_str = core::str::from_utf8(&count_buf[..count_len]).unwrap_or("0");
-
-    let status_line_h = 11; // caption text height
-    let status_text_y = status_y + (STATUS_BAR_HEIGHT - status_line_h) / 2 + 9;
-
-    // Left: "Drivers: N"
-    let left_x = x0 + 12;
-    canvas.draw_text_sized(
-        Point {
-            x: px(left_x),
-            y: px(status_text_y),
-        },
-        core::str::from_utf8(STATUS_DRIVER_LABEL).unwrap_or(""),
-        TEXT_MUTED,
-        SUNKEN,
-        11,
-    );
-    let driver_label_w = STATUS_DRIVER_LABEL.len() as i32 * 7; // Approximate
-    canvas.draw_text_sized(
-        Point {
-            x: px(left_x + driver_label_w),
-            y: px(status_text_y),
-        },
-        count_str,
-        TEXT,
-        SUNKEN,
-        11,
-    );
-
-    // Right: "Quit (Esc)"
-    let quit_hint = core::str::from_utf8(STATUS_QUIT_HINT).unwrap_or("");
-    let quit_w = quit_hint.len() as i32 * 7;
-    canvas.draw_text_sized(
-        Point {
-            x: px(x0 + width - 12 - quit_w),
-            y: px(status_text_y),
-        },
-        quit_hint,
-        TEXT_MUTED,
-        SUNKEN,
-        11,
-    );
-
-    // Return content area Y origin (below tab strip + status bar)
-    y0 + CHROME_HEIGHT
-}
-
-/// Paint a rounded-top chip (tab background).
-fn paint_rounded_top_chip(
-    canvas: &mut Canvas<'_>,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    radius: i32,
-    color: Rgba,
-) {
-    let r = radius.min(w / 2).min(h);
-    for dy in 0..h {
-        let row_y = y + dy;
-        let (row_x, row_w) = if dy < r {
-            let dy_f = dy as f32;
-            let r_f = r as f32;
-            let inset_f = r_f - sqrt_f32(r_f * r_f - (r_f - dy_f) * (r_f - dy_f));
-            let inset = inset_f as i32;
-            (x + inset, w - 2 * inset)
-        } else {
-            (x, w)
-        };
-        if row_w > 0 {
-            canvas.fill_rect(
-                Rect {
-                    origin: Point {
-                        x: px(row_x),
-                        y: px(row_y),
-                    },
-                    size: Size {
-                        width: px(row_w),
-                        height: px(1),
-                    },
-                },
-                color,
-            );
-        }
-    }
+/// The toolbar row: driver count at the left, the quit key at the right.
+fn paint_status(canvas: &mut Canvas<'_>) {
+    let mut digits = [0u8; 20];
+    let mut len = 0;
+    let count = drivers::get_count();
+    let _ = crate::util::append_u64(&mut digits, &mut len, count);
+    let count = core::str::from_utf8(&digits[..len]).unwrap_or("?");
+    tab_strip::paint_toolbar(canvas, STATUS_DRIVER_LABEL, count, STATUS_QUIT_HINT);
 }
 
 /// Paint the active tab content.
@@ -674,18 +371,6 @@ fn paint_tab_content(canvas: &mut Canvas<'_>, bounds: Bounds<Pixels>, active_tab
         3 => terminal::paint_gpui(canvas, bounds),
         _ => {}
     }
-}
-
-/// Integer square root approximation for f32 (no_std compatible).
-fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let mut r = x;
-    for _ in 0..3 {
-        r = 0.5 * (r + x / r);
-    }
-    r
 }
 
 /// Set the active tab.
@@ -738,7 +423,7 @@ pub fn get_launcher_selection() -> usize {
 
 /// Check if coordinates are inside the GPUI window client area.
 /// Input coordinates are in framebuffer space. The client area is inset by
-/// the window frame (2px left/right, 24px top from framebuffer origin).
+/// the window frame (2px on every side; the desktop has no title bar).
 pub fn client_contains(x: i32, y: i32) -> bool {
     unsafe {
         if !*core::ptr::addr_of!(INITIALIZED) {
@@ -746,7 +431,6 @@ pub fn client_contains(x: i32, y: i32) -> bool {
         }
         let fb_w = *core::ptr::addr_of!(FB_WIDTH);
         let fb_h = *core::ptr::addr_of!(FB_HEIGHT);
-        // Client area in framebuffer coords: x in [2, fb_w-2), y in [24, fb_h-2)
         x >= CLIENT_INSET_X
             && x < fb_w - CLIENT_INSET_X
             && y >= CLIENT_INSET_Y
@@ -754,72 +438,19 @@ pub fn client_contains(x: i32, y: i32) -> bool {
     }
 }
 
-/// Hit-test the chrome (tab strip) at framebuffer coordinates.
-/// Returns which tab/close/launcher was hit, or None.
-pub fn hit_test_chrome(x: i32, y: i32) -> Option<BarHit> {
+/// Hit-test the tab strip at framebuffer coordinates.
+pub fn hit_test_chrome(x: i32, y: i32) -> Option<Hit> {
+    let (x, y) = to_client(x, y);
+    strip_layout().hit(x, y)
+}
+
+/// Remember where the pointer is. Returns true when what it hovers on the
+/// strip differs from what is painted, i.e. when [`present_chrome`] is due;
+/// moving within one tab repaints nothing.
+pub fn move_pointer(x: i32, y: i32) -> bool {
     unsafe {
-        if !*core::ptr::addr_of!(INITIALIZED) {
-            return None;
-        }
-        // Convert framebuffer coords to client coords (window client area starts at (2, 24))
-        let client_x = x - CLIENT_INSET_X;
-        let client_y = y - CLIENT_INSET_Y;
-
-        // Chrome is at the top of the GPUI client area (client y = 0)
-        let chrome_bottom = CHROME_HEIGHT;
-
-        if client_y < 0 || client_y >= chrome_bottom {
-            return None;
-        }
-
-        let tab_strip_bottom = TAB_STRIP_HEIGHT;
-        if client_y >= tab_strip_bottom {
-            return None; // Status bar area - no interactive elements
-        }
-
-        // Check tabs (client-relative coordinates)
-        let mut x_pos = TAB_START_X;
-        let chip_y = (TAB_STRIP_HEIGHT - TAB_CHIP_HEIGHT) / 2;
-
-        for i in 0..TAB_COUNT {
-            if CLOSED_TABS[i] {
-                continue;
-            }
-
-            let label = TAB_LABELS[i];
-            let label_w = (label.len() as i32 * 8) + TAB_TEXT_PADDING * 2;
-            let chip_w = label_w.max(TAB_MIN_WIDTH);
-
-            if client_x >= x_pos && client_x < x_pos + chip_w {
-                // Check close button
-                let close_x = x_pos + chip_w - CLOSE_BTN_SIZE - CLOSE_BTN_MARGIN;
-                let close_y = chip_y + (TAB_CHIP_HEIGHT - CLOSE_BTN_SIZE) / 2;
-                if client_x >= close_x
-                    && client_x < close_x + CLOSE_BTN_SIZE
-                    && client_y >= close_y
-                    && client_y < close_y + CLOSE_BTN_SIZE
-                {
-                    return Some(BarHit::Close(i));
-                }
-                return Some(BarHit::Tab(i));
-            }
-
-            x_pos += chip_w + TAB_GAP;
-        }
-
-        // Check launcher (client-relative coordinates)
-        let fb_w = *core::ptr::addr_of!(FB_WIDTH);
-        let launcher_x = (fb_w - 4) - LAUNCHER_WIDTH - LAUNCHER_MARGIN_RIGHT;
-        let launcher_y = chip_y;
-        if x >= launcher_x
-            && x < launcher_x + LAUNCHER_WIDTH
-            && y >= launcher_y
-            && y < launcher_y + TAB_CHIP_HEIGHT
-        {
-            return Some(BarHit::Launcher);
-        }
-
-        None
+        POINTER = to_client(x, y);
+        current_hover() != PAINTED_HOVER
     }
 }
 
@@ -854,11 +485,13 @@ pub fn handle_pointer_release() {
     // Content area release handling would go here if needed
 }
 
-/// Get launcher entry at coordinates (for launcher menu).
-pub fn launcher_entry(_x: i32, _y: i32) -> Option<usize> {
-    // Launcher menu is rendered in VGA cells, not GPUI
-    // This would need VGA cell hit testing - for now return None
-    None
+/// The launcher row at framebuffer coordinates, while the launcher is open.
+pub fn launcher_entry(x: i32, y: i32) -> Option<usize> {
+    if !get_launcher_open() {
+        return None;
+    }
+    let (x, y) = to_client(x, y);
+    Menu::new(client_size().width.0, &strip_layout()).row_at(x, y)
 }
 
 fn write_u64_dec(mut value: u64) {
