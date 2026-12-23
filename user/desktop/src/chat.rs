@@ -678,20 +678,23 @@ pub fn paint_gpui(
     let body_bottom = height - widgets::BAR_H - widgets::GAP;
     let max_lines = ((body_bottom - scroll_top) / text::LINE_HEIGHT).max(1) as usize;
     let max_cols = ((width - 2 * widgets::PAD - 6) / 7).max(8) as usize;
-    let mut ring: [[u8; 96]; 24] = [[b' '; 96]; 24];
-    let mut ring_len_arr: [usize; 24] = [0; 24];
+    // Enough for the 1280x800 panel at 7 px per column.
+    const ROW_COLS: usize = 184;
+    const ROWS: usize = 48;
+    let mut ring: [[u8; ROW_COLS]; ROWS] = [[b' '; ROW_COLS]; ROWS];
+    let mut ring_len_arr: [usize; ROWS] = [0; ROWS];
     let mut ring_n: usize = 0;
     let mut rcol: usize = 0;
-    let mut rrow: [u8; 96] = [b' '; 96];
+    let mut rrow: [u8; ROW_COLS] = [b' '; ROW_COLS];
     let mut rlen: usize = 0;
     fn push_row(
-        ring: &mut [[u8; 96]; 24],
-        ring_len: &mut [usize; 24],
+        ring: &mut [[u8; ROW_COLS]; ROWS],
+        ring_len: &mut [usize; ROWS],
         ring_n: &mut usize,
-        rrow: &[u8; 96],
+        rrow: &[u8; ROW_COLS],
         rlen: usize,
     ) {
-        let slot = *ring_n % 24;
+        let slot = *ring_n % ROWS;
         ring[slot] = *rrow;
         ring_len[slot] = rlen;
         *ring_n += 1;
@@ -699,14 +702,14 @@ pub fn paint_gpui(
     for &b in &this.scrollback[..this.scroll_len] {
         if b == b'\n' {
             push_row(&mut ring, &mut ring_len_arr, &mut ring_n, &rrow, rlen);
-            rrow = [b' '; 96];
+            rrow = [b' '; ROW_COLS];
             rlen = 0;
             rcol = 0;
             continue;
         }
         if rcol >= max_cols {
             push_row(&mut ring, &mut ring_len_arr, &mut ring_n, &rrow, rlen);
-            rrow = [b' '; 96];
+            rrow = [b' '; ROW_COLS];
             rlen = 0;
             rcol = 0;
         }
@@ -715,7 +718,7 @@ pub fn paint_gpui(
         } else {
             b'?'
         };
-        if rlen < 96 {
+        if rlen < ROW_COLS {
             rrow[rlen] = ch;
             rlen += 1;
         }
@@ -725,11 +728,11 @@ pub fn paint_gpui(
         push_row(&mut ring, &mut ring_len_arr, &mut ring_n, &rrow, rlen);
     }
     let total = ring_n;
-    let show = max_lines.min(24).min(total);
+    let show = max_lines.min(ROWS).min(total);
     let start_row = total.saturating_sub(show);
     for i in 0..show {
-        let idx = (start_row + i) % 24;
-        let len = ring_len_arr[idx].min(max_cols).min(96);
+        let idx = (start_row + i) % ROWS;
+        let len = ring_len_arr[idx].min(max_cols).min(ROW_COLS);
         if len == 0 {
             continue;
         }
