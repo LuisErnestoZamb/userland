@@ -12,12 +12,7 @@
 //! **NO minimize/maximize/drag/resize chrome** exists in the GPUI client window;
 //! the shell handles all window-level operations through its own compositor.
 //!
-//! Tab chips are rendered with:
-//! - A rounded-top appearance
-//! - An icon glyph (first letter of label, uppercase)
-//! - Label text
-//! - A × close affordance on the right edge
-//! - Blue accent (#2266aa) for active tabs and focus states
+//! The tab strip (geometry, painting and hit test) is [`crate::tab_strip`].
 //!
 //! The content surface uses near-black (#111) background with light text.
 //! A toolbar row below the tab bar can host app-specific controls like

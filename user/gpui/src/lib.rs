@@ -19,6 +19,8 @@ pub mod entity;
 pub mod font;
 pub mod geometry;
 pub mod pointer;
+pub mod shape;
+pub mod tab_strip;
 pub mod text;
 pub mod widgets;
 pub mod window;

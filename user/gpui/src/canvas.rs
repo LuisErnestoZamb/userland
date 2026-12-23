@@ -81,6 +81,16 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Blend `color` over one pixel with 8-bit `coverage`, clipped.
+    pub fn blend_pixel(&mut self, x: i32, y: i32, coverage: u8, color: Rgba) {
+        if coverage == 0 {
+            return;
+        }
+        if let Some(index) = self.index(x, y) {
+            self.pixels[index] = fontkit::blend_over(coverage, color.to_rgb(), self.pixels[index]);
+        }
+    }
+
     /// Draw the original rectangle's one-pixel outline, clipped to the canvas.
     /// Clipping does not invent a new edge where the original edge was outside.
     pub fn stroke_rect(&mut self, rect: Rect<Pixels>, color: Rgba) {
