@@ -145,8 +145,8 @@ fn chrome(screen: &Screen, active: Tab, closed: &[bool; 4], launcher_open: bool)
             ATTR_TITLE
         },
     );
-    // One bounded uptime field: no date service, allocation or locale. The
-    // cell stream changes once per second, independently of pointer motion.
+    // One bounded uptime field: no date service, allocation or locale. Only in
+    // the text screen, so it never causes a repaint of its own.
     let seconds = (sys::time().max(0) / 1000) as u64 % 10_000;
     screen.text(72, 0, b"up ", ATTR_TITLE);
     let mut digits = [b'0'; 4];
@@ -360,7 +360,6 @@ pub extern "C" fn main() -> ! {
     // Framebuffer dims come from gpui_app::init() above; the old `Pointer::new(0, 0)`
     // placeholder panicked in `clamp(0, -1)` on the first pointer event.
     let mut pointer = Pointer::new(fb_width, fb_height);
-    let mut clock_second = started / 1000;
     loop {
         let now = sys::time().max(0);
         if now.saturating_sub(last_activity) >= IDLE_MS {
@@ -370,11 +369,6 @@ pub extern "C" fn main() -> ! {
             // Fallback only for a stuck/unavailable clock; a working clock
             // always gets the full 240 s rather than a scheduler-speed cap.
             summary(b"clock-stuck", started);
-        }
-        #[cfg(not(feature = "fixture"))]
-        if now / 1000 != clock_second {
-            clock_second = now / 1000;
-            dirty = true; // Uptime change triggers chrome repaint
         }
         if dirty {
             render(&screen, active, &closed, launcher_open, launcher_selection);
