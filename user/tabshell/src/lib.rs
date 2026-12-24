@@ -873,11 +873,13 @@ pub const MARK_TAB_ACTIVE: &str = "TABSHELL_TAB_ACTIVE";
 /// The first mouse record reached the shell (F1.5 increment 3). Printed once
 /// with the running motion-event count, so the lane pins the exact string.
 pub const MARK_MOUSE_OK: &str = "TABSHELL_MOUSE_OK";
-/// Declared **lane-unreachable** in v1 (F6): the protocol always acks or the
-/// child exits nonzero, and `MAX_APP_TABS` is only reachable with a third
-/// role, which v1 does not compile in.
+/// An app did not start: a refused spawn, a refused start or a death before the
+/// first ack. The lane has no way to cause one.
 pub const MARK_OPEN_FAILED: &str = "TABSHELL_OPEN_FAILED";
+/// A third role was opened while `MAX_APP_TABS` tabs are open. The manifest has
+/// four roles, so a user can reach this and the lane asserts it.
 pub const MARK_TAB_CAP: &str = "TABSHELL_TAB_CAP";
+/// A child did not ack in time. The lane has no way to cause it.
 pub const MARK_TAB_WEDGED: &str = "TABSHELL_TAB_WEDGED";
 pub const MARK_PROTOCOL_ERROR: &str = "TABSHELL_PROTOCOL_ERROR";
 /// A forwarded key could not be delivered (`IpcSend` errno): the event is
@@ -1006,6 +1008,16 @@ pub fn role_line(marker: &str, role: Role) -> Line {
     let mut line = Line::new();
     line.text(marker).space().text(role.label());
     line
+}
+
+/// The number `TABSHELL_OPEN_FAILED` shows for a child that died before its
+/// first ack. A refused start exits 0 after sending its errno, so the errno is
+/// the reason; any other exit code is a crash and is its own reason.
+pub fn start_error(code: i64, refused: Option<i64>) -> i64 {
+    match refused {
+        Some(errno) if code == 0 => errno,
+        _ => code,
+    }
 }
 
 /// `TABSHELL_OPEN_FAILED -13`.

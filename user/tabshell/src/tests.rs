@@ -529,6 +529,14 @@ fn marker_formats_are_pinned_byte_exact() {
 }
 
 #[test]
+fn a_refused_start_reports_its_errno_and_a_crash_its_code() {
+    assert_eq!(start_error(0, Some(-12)), -12);
+    assert_eq!(start_error(0, None), 0);
+    assert_eq!(start_error(1, None), 1);
+    assert_eq!(start_error(1, Some(-12)), 1);
+}
+
+#[test]
 fn line_builder_is_bounded_and_decimal_is_exact() {
     let mut line = Line::new();
     line.dec(0);

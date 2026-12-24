@@ -33,8 +33,13 @@ enum Ack {
     Hidden,
     /// The child reported a refused start (never a crash).
     Failed(i64),
-    /// The child was reaped while waiting (already consumed).
-    Dead(i64),
+    /// The child was reaped while waiting (already consumed). `refused` is the
+    /// errno of a refused start it sent before it exited; only the open path
+    /// uses it, because a child that has a tab never sends one.
+    Dead {
+        code: i64,
+        refused: Option<i64>,
+    },
     Timeout,
 }
 
@@ -374,7 +379,8 @@ impl Shell {
     }
 
     /// Wait for one ack from `pid`, draining key echoes and protocol errors on
-    /// the way. Deaths are reported, never waited through.
+    /// the way. Deaths are reported, never waited through, and win over a queued
+    /// `Shown`/`Hidden`: a dead child is never a live tab.
     fn await_ack(&mut self, pid: u32, want: Want, budget_ms: i64) -> Ack {
         let start = sys::time();
         let deadline = start.saturating_add(budget_ms);
@@ -382,7 +388,16 @@ impl Shell {
         loop {
             let code = sys::waitpid(pid, 0);
             if code != sys::EBUSY {
-                return Ack::Dead(code);
+                // The child may have sent a refused start and exited between
+                // two polls. Empty the inbox: keep that errno, and drop an ack
+                // that would otherwise answer the wait for another tab.
+                let mut refused = None;
+                while let Some(ack) = self.drain(None) {
+                    if let Ack::Failed(errno) = ack {
+                        refused = Some(errno);
+                    }
+                }
+                return Ack::Dead { code, refused };
             }
             if let Some(ack) = self.drain(Some(want)) {
                 return ack;
@@ -469,7 +484,7 @@ impl Shell {
                 self.send(pid, model::AppMsg::Hide);
                 match self.await_ack(pid, Want::Hidden, 2000) {
                     Ack::Hidden => Ok(HideOutcome::Hidden),
-                    Ack::Dead(code) => Ok(HideOutcome::Died(pid, code)),
+                    Ack::Dead { code, .. } => Ok(HideOutcome::Died(pid, code)),
                     _ => {
                         // Never a silent overlap (packet §4.4): the wedged tab
                         // is named and closed.
@@ -523,7 +538,7 @@ impl Shell {
                         self.paint_bar();
                         self.present_bar()
                     }
-                    Ack::Dead(code) => {
+                    Ack::Dead { code, .. } => {
                         self.after_death(pid, code)?;
                         Ok(())
                     }
@@ -602,8 +617,8 @@ impl Shell {
                 let target = self.current_content();
                 self.set_content(target)
             }
-            Ack::Dead(code) => {
-                let mut line = model::open_failed(code);
+            Ack::Dead { code, refused } => {
+                let mut line = model::open_failed(model::start_error(code, refused));
                 emit(&mut line);
                 let target = self.current_content();
                 self.set_content(target)
