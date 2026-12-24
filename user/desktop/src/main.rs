@@ -1,4 +1,4 @@
-//! M2: a bounded, tabbed ring-3 desktop over the existing user syscall ABI.
+//! M2: a tabbed ring-3 desktop over the existing user syscall ABI.
 //! No allocator and no direct hardware access; each app owns fixed seeded
 //! static storage and renders through the staged 80x25 VGA service. Production
 //! also presents that unchanged cell stream across the whole panel with AA
@@ -24,9 +24,6 @@ mod terminal;
 mod util;
 
 use util::{ATTR_INVERSE, ATTR_TITLE, Screen};
-
-const IDLE_MS: i64 = 240_000;
-const IDLE_POLL_FALLBACK: u32 = 20_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -345,8 +342,6 @@ pub extern "C" fn main() -> ! {
     gpui_app::init_framebuffer_size(fb_width, fb_height);
 
     let started = sys::time().max(0);
-    let mut last_activity = started;
-    let mut idle_polls = 0u32;
     let mut active = Tab::Drivers;
     let mut closed = [false; 4];
     let mut launcher_open = false;
@@ -361,15 +356,6 @@ pub extern "C" fn main() -> ! {
     // placeholder panicked in `clamp(0, -1)` on the first pointer event.
     let mut pointer = Pointer::new(fb_width, fb_height);
     loop {
-        let now = sys::time().max(0);
-        if now.saturating_sub(last_activity) >= IDLE_MS {
-            summary(b"idle", started);
-        }
-        if idle_polls >= IDLE_POLL_FALLBACK && now <= started {
-            // Fallback only for a stuck/unavailable clock; a working clock
-            // always gets the full 240 s rather than a scheduler-speed cap.
-            summary(b"clock-stuck", started);
-        }
         if dirty {
             render(&screen, active, &closed, launcher_open, launcher_selection);
             dirty = false;
@@ -499,11 +485,7 @@ pub extern "C" fn main() -> ! {
             );
             dirty = true;
         }
-        if activity {
-            idle_polls = 0;
-            last_activity = sys::time().max(0);
-        } else {
-            idle_polls = idle_polls.saturating_add(1);
+        if !activity {
             let _ = sys::yield_now();
         }
     }
