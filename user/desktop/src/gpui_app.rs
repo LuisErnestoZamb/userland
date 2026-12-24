@@ -65,7 +65,6 @@ static mut CONTENT_X: i32 = 0;
 static mut CONTENT_Y: i32 = 0;
 static mut CONTENT_WIDTH: i32 = 0;
 static mut CONTENT_HEIGHT: i32 = 0;
-static mut INITIALIZED: bool = false;
 
 /// The strip's geometry for the current tabs: the painter and the hit test
 /// both start here.
@@ -198,7 +197,6 @@ fn get_or_create_window() -> Option<&'static mut Window> {
             ) {
                 Ok(window) => {
                     *gpui_window_ptr = Some(window);
-                    INITIALIZED = true;
                 }
                 Err(WindowError::Refused(errno)) => {
                     sys::write_str("gpui: window refused: open errno=");
@@ -384,20 +382,6 @@ pub fn get_launcher_selection() -> usize {
     unsafe { *core::ptr::addr_of!(LAUNCHER_SELECTION) }
 }
 
-/// Check if coordinates are inside the GPUI window client area.
-/// Input coordinates are in framebuffer space, which the client covers
-/// completely.
-pub fn client_contains(x: i32, y: i32) -> bool {
-    unsafe {
-        if !*core::ptr::addr_of!(INITIALIZED) {
-            return false;
-        }
-        let fb_w = *core::ptr::addr_of!(FB_WIDTH);
-        let fb_h = *core::ptr::addr_of!(FB_HEIGHT);
-        x >= 0 && x < fb_w && y >= 0 && y < fb_h
-    }
-}
-
 /// Hit-test the tab strip at framebuffer coordinates.
 pub fn hit_test_chrome(x: i32, y: i32) -> Option<Hit> {
     let (x, y) = to_client(x, y);
@@ -412,37 +396,6 @@ pub fn move_pointer(x: i32, y: i32) -> bool {
         POINTER = to_client(x, y);
         current_hover() != PAINTED_HOVER
     }
-}
-
-/// Whether the pointer is over the GPUI window (edge-triggered, serial marker
-/// for the desktoptest lane).
-static mut POINTER_HOVERED: bool = false;
-
-/// Update GPUI pointer hover state.
-/// Returns true if hover state changed.
-pub fn update_pointer_hover(x: i32, y: i32) -> bool {
-    let hovered = client_contains(x, y);
-    let was_hovered = unsafe { POINTER_HOVERED };
-    if hovered == was_hovered {
-        return false;
-    }
-    unsafe { POINTER_HOVERED = hovered };
-    sys::write_str(if hovered {
-        "GPUI_HOVER:IN\n"
-    } else {
-        "GPUI_HOVER:OUT\n"
-    });
-    true
-}
-
-/// Handle pointer press in GPUI client area.
-pub fn handle_pointer_press(_pressed: bool) {
-    // Content area press handling would go here if needed
-}
-
-/// Handle pointer release in GPUI client area.
-pub fn handle_pointer_release() {
-    // Content area release handling would go here if needed
 }
 
 /// The launcher row at framebuffer coordinates, while the launcher is open.

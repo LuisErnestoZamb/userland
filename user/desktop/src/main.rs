@@ -398,21 +398,7 @@ pub extern "C" fn main() -> ! {
                     }
                     2 => {
                         // Apply pointer changes FIRST to get updated position
-                        let (press, release) = pointer.apply(event.a, event.b, event.c);
-
-                        // Track hover even when leaving the client area so the
-                        // GPUI_HOVER:OUT edge fires too; the ring-3 marker contract
-                        // needs both transitions.
-                        if gpui_app::update_pointer_hover(pointer.x, pointer.y) {
-                            dirty = true;
-                        }
-                        // Check if cursor is in GPUI window client area
-                        let in_gpui_client = gpui_app::client_contains(pointer.x, pointer.y);
-                        if in_gpui_client {
-                            if press || release {
-                                gpui_app::handle_pointer_press(press);
-                            }
-                        }
+                        let (press, _release) = pointer.apply(event.a, event.b, event.c);
 
                         // Chrome hit-testing (tab strip is at top of GPUI window)
                         hover_dirty |= gpui_app::move_pointer(pointer.x, pointer.y);
@@ -460,9 +446,6 @@ pub extern "C" fn main() -> ! {
                                 }
                                 None => {}
                             }
-                        }
-                        if release {
-                            gpui_app::handle_pointer_release();
                         }
                     }
                     _ => {}

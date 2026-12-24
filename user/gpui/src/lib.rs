@@ -18,7 +18,6 @@ pub mod element;
 pub mod entity;
 pub mod font;
 pub mod geometry;
-pub mod pointer;
 pub mod shape;
 pub mod tab_strip;
 pub mod text;
@@ -32,7 +31,6 @@ pub use element::{Element, ElementId, PaintContext, View};
 pub use entity::{Context, Entity, EntityContext, EntityId};
 pub use font::AaFont;
 pub use geometry::{Bounds, Pixels, Point, Rect, Size, px};
-pub use pointer::{PointerEvent, PointerState, PointerUpdate};
 pub use window::{KeyEvent, Window, WindowError, classify};
 
 #[cfg(test)]
