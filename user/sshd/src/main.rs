@@ -1,32 +1,21 @@
-//! Ring-3 **sshd** — D-57 increment 1.
+//! The SSH server (D-57). It runs in ring 3, over the socket system calls
+//! (`sock_open` 73, `sock_bind` 67 … `sock_close2` 72), with the `ssh-wire`
+//! codec it shares with the kernel's SSH client.
 //!
-//! The SSH server's listener and session engine run at CPL3, over the
-//! landed socket syscalls (`sock_open` 73, `sock_bind` 67, `sock_listen`
-//! 68, `sock_accept` 69, `sock_send2` 70, `sock_recv2` 71, `sock_close2`
-//! 72). The wire codec is the same `ssh-wire` crate the ring-0 sshd uses,
-//! and the crypto glue is ported in [`crypto`], so this crate is also the
-//! proof that the dalek + RustCrypto dependency set links into a ring-3
-//! ELF.
+//! The kernel starts it from the boot module `sshd3`, alone or next to the tab
+//! shell. The key block (`host_seed ‖ authorized key`) arrives through ABI 77
+//! (`sshd_keys`), once and only for this process. A boot with no `/HOST.BIN`
+//! still listens but refuses every session: a loud `SSHD_NO_KEYS`, never a
+//! zero host key. Remote commands run in the kernel through ABI 80.
 //!
-//! **Increment 2:** the kernel spawns it. A dedicated `sshd3`
-//! boot captures `user/sshd` as a multiboot2 module, stages the key block
-//! (`host_seed ‖ authorized key`) and copies it into this process through ABI
-//! 77 (`sshd_keys`) — one-shot, only for this PID. The ring-0 sshd is *not*
-//! armed on that boot, so the service owns the stack's one server socket and
-//! the proven `:2222` ring-0 lane is untouched. Markers this crate mints:
-//! `SSHD_RING3_LISTEN_OK` after `sock_open`+`bind`+`listen`, and
-//! `SSHD_RING3_ACCEPT_OK` after `sock_accept` completed a handshake. A boot
-//! with no `/HOST.BIN` still listens (that is the proof) but refuses every
-//! session: an all-zero key stage is a loud `SSHD_RING3_NO_KEYS`, never a
-//! zero host key.
-//!
-//! **Increment 3:** `cargo xtask smoke-ssh` drives the real OpenSSH client
-//! through whole sessions against this process: `SSHD_RING3_KEXINIT_OK` after
-//! negotiation and `SSHD_RING3_INTEROP_OK` after an authenticated `exec`.
+//! Markers the lanes read: `SSHD_LISTEN_OK` (first listener), `SSHD_ACCEPT_OK`
+//! (a completed TCP handshake), `SSHD_KEXINIT_OK` (negotiation),
+//! `SSHD_SESSION_OK` (an authenticated `exec` that finished) and
+//! `SSHD_INTEROP_OK` (the same, for the real OpenSSH client's user).
 //!
 //! ## Fail-closed
 //!
-//! The session's policy matches the ring-0 server: drop the connection
+//! The session's policy: drop the connection
 //! with one bounded reason line, never halt the machine. Every receive has
 //! a deadline, every buffer a cap, every parser is `ssh-wire`'s
 //! (host-tested). `Err(&'static str)` is the only failure type, so no wire
@@ -45,12 +34,10 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod crypto;
 
-/// Guest-side listener port. The lane publishes this on a **different** host
-/// port (`:2223` on the container loopback) than the ring-0 sshd's `:2222`, so
-/// the two proofs can never be confused even though they run in separate VMs.
+/// The port the server listens on.
 const LISTEN_PORT: u16 = 2222;
-/// Per-receive budget inside a session.
-const STEP_DEADLINE_MS: i64 = 5_000;
+/// Per-receive budget inside a session: a person may be typing a passphrase.
+const STEP_DEADLINE_MS: i64 = 10_000;
 /// Absolute budget for a whole session (banner → close).
 const SESSION_DEADLINE_MS: i64 = 120_000;
 const RX_CAP: usize = 4096;
@@ -629,8 +616,13 @@ fn run_command(command: &[u8], out: &mut [u8; sys::SSHD_EXEC_OUT_CAP]) -> (usize
 
 /// The whole server-side session. `Ok(interop)` only after an
 /// authenticated `exec` finished; `interop` is true exactly when the user
-/// was [`INTEROP_USER`].
-fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<bool, &'static str> {
+/// was [`INTEROP_USER`]. `last_failure` is taken once it was sent.
+fn session(
+    tcp: &Tcp,
+    host_seed: &[u8; 32],
+    client_key: &[u8; 32],
+    last_failure: &mut Option<&'static [u8]>,
+) -> Result<bool, &'static str> {
     let signing = SigningKey::from_bytes(host_seed);
     let mut host_key_blob = [0u8; ssh_wire::ED25519_KEY_BLOB_LEN];
     let Some(host_key_blob_len) =
@@ -691,9 +683,7 @@ fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<boo
         say(b" / ");
         say_str(enc);
         say(b"\n");
-        // Distinct from ring 0's `SSHD_KEXINIT_OK`, so the lane can tell
-        // which server negotiated.
-        say(b"SSHD_RING3_KEXINIT_OK\n");
+        say(b"SSHD_KEXINIT_OK\n");
         negotiated
     };
     consume_plain(&mut rx, &mut got, used);
@@ -844,6 +834,15 @@ fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<boo
                 };
                 wire.send(&buf[..n])?;
                 service_accepted = true;
+                // OpenSSH prints this banner: a machine without a serial port
+                // has no simpler way to say why a session ended.
+                if let Some(reason) = last_failure.take() {
+                    let mut buf = [0u8; 64];
+                    let Some(n) = ssh_wire::userauth_banner_payload(reason, &mut buf) else {
+                        return Err("the failure banner does not fit");
+                    };
+                    wire.send(&buf[..n])?;
+                }
             }
             ssh_wire::SSH_MSG_USERAUTH_REQUEST => {
                 if !service_accepted {
@@ -877,6 +876,22 @@ fn session(tcp: &Tcp, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<boo
     Ok(user_is_interop)
 }
 
+/// What an unauthenticated client may learn about the previous failure: three
+/// fixed texts. The exact reason goes to the log only, because it would tell a
+/// stranger which check fired.
+fn banner_reason(reason: &str) -> &'static [u8] {
+    if reason.contains("timeout") || reason.contains("deadline") {
+        b"previous session: timeout\n"
+    } else if ["authentication", "publickey", "authorized key", "signature"]
+        .iter()
+        .any(|word| reason.contains(word))
+    {
+        b"previous session: authentication failed\n"
+    } else {
+        b"previous session: protocol error\n"
+    }
+}
+
 /// Print the host key's SHA-256 fingerprint: what an operator compares with
 /// the one their client shows.
 fn announce_host_key(host_seed: &[u8; 32]) {
@@ -895,9 +910,14 @@ fn announce_host_key(host_seed: &[u8; 32]) {
 }
 
 /// Serve one accepted connection. Returns the interop verdict.
-fn serve(fd: i64, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<bool, &'static str> {
+fn serve(
+    fd: i64,
+    host_seed: &[u8; 32],
+    client_key: &[u8; 32],
+    last_failure: &mut Option<&'static [u8]>,
+) -> Result<bool, &'static str> {
     let tcp = Tcp { fd };
-    session(&tcp, host_seed, client_key)
+    session(&tcp, host_seed, client_key, last_failure)
 }
 
 /// Open, bind and listen on this process's one server socket. Every
@@ -906,16 +926,16 @@ fn serve(fd: i64, host_seed: &[u8; 32], client_key: &[u8; 32]) -> Result<bool, &
 fn listen_once() -> i64 {
     let handle = sys::sock_open();
     if handle < 0 {
-        say(b"SSHD_RING3_OPEN_FAIL\n");
+        say(b"SSHD_OPEN_FAIL\n");
         sys::exit(4);
     }
     let ipv4 = [0u8; 4];
     if sys::sock_bind(handle, &ipv4, LISTEN_PORT) != 0 {
-        say(b"SSHD_RING3_BIND_FAIL\n");
+        say(b"SSHD_BIND_FAIL\n");
         sys::exit(5);
     }
     if sys::sock_listen(handle, 1) != 0 {
-        say(b"SSHD_RING3_LISTEN_FAIL\n");
+        say(b"SSHD_LISTEN_FAIL\n");
         sys::exit(6);
     }
     handle
@@ -934,7 +954,7 @@ pub extern "C" fn main() -> ! {
         // No staged host/client keys: the listener still comes up (that is
         // this increment's proof), but every accepted session is refused
         // rather than served with a predictable zero host key.
-        say(b"SSHD_RING3_NO_KEYS\n");
+        say(b"SSHD_NO_KEYS\n");
     }
     let mut host_seed = [0u8; 32];
     let mut client_key = [0u8; 32];
@@ -950,10 +970,12 @@ pub extern "C" fn main() -> ! {
     // a session: re-arming it would fail and exit. Re-opening instead gives
     // the next connection a fresh, owned listener.
     let mut announced = false;
+    // Told to the next client before it authenticates.
+    let mut last_failure = None;
     loop {
         let handle = listen_once();
         if !announced {
-            say(b"SSHD_RING3_LISTEN_OK\n");
+            say(b"SSHD_LISTEN_OK\n");
             announced = true;
         }
         let conn = loop {
@@ -970,7 +992,7 @@ pub extern "C" fn main() -> ! {
             // handle is no longer valid, and spinning on it would serve
             // nobody while reporting healthy.
             if conn != sys::EAGAIN {
-                say(b"SSHD_RING3_ACCEPT_FAIL\n");
+                say(b"SSHD_ACCEPT_FAIL\n");
                 sys::exit(8);
             }
             sys::yield_now();
@@ -981,24 +1003,23 @@ pub extern "C" fn main() -> ! {
             sys::yield_now();
             continue;
         };
-        // Minted by the CPL3 path itself, after the TCP handshake completed:
-        // `cargo xtask smoke-ssh` keys the ring-3 proof on this line.
-        say(b"SSHD_RING3_ACCEPT_OK\n");
+        say(b"SSHD_ACCEPT_OK\n");
         if !have_keys {
             // Fail closed: the listener and the accept are proven, but a
             // session without key material would serve a zero host key.
             sys::sock_close2(conn);
             continue;
         }
-        match serve(conn, &host_seed, &client_key) {
+        match serve(conn, &host_seed, &client_key, &mut last_failure) {
             Ok(interop) => {
+                say(b"sshd: session complete\n");
+                say(b"SSHD_SESSION_OK\n");
                 if interop {
-                    say(b"SSHD_RING3_INTEROP_OK\n");
-                } else {
-                    say(b"SSHD_RING3_SESSION_OK\n");
+                    say(b"SSHD_INTEROP_OK\n");
                 }
             }
             Err(reason) => {
+                last_failure = Some(banner_reason(reason));
                 say_str("sshd: session dropped: ");
                 say_str(reason);
                 say(b"\n");

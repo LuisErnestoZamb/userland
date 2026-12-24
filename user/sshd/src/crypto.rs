@@ -1,8 +1,7 @@
 //! Ring-3 SSH transport crypto (D-57 increment 1).
 //!
 //! A faithful port of `kernel/src/ssh/transport.rs`'s cipher glue and
-//! KDF wrappers onto the same audited crates, so the ring-3 service and
-//! the ring-0 sshd negotiate identical keys. This module is what proves
+//! KDF wrappers onto the same audited crates. This module is what proves
 //! the `x25519-dalek`, `ed25519-dalek`, `sha2`, `hmac`, `aes` and `ctr`
 //! dependency sets link into a **ring-3** ELF, not just the kernel.
 

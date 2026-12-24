@@ -11,9 +11,8 @@ publish = false
 
 [dependencies]
 userlib = { path = "../../userlib" }
-# D-57 increment 1: the SSH wire codec is `no_std`/`forbid(unsafe_code)` and
-# now *linked into a ring-3 ELF* for the first time. Same crate the kernel's
-# ring-0 sshd uses, reached through the canonical sibling path (the `fontkit`
+# The SSH wire codec, `no_std`/`forbid(unsafe_code)`: the crate the kernel's
+# SSH client uses, reached through the canonical sibling path (the `fontkit`
 # precedent: one package identity across the two workspaces).
 ssh-wire = { path = "../../../reemplazo/ssh-wire" }
 # The audited dalek + RustCrypto primitives, identical versions to the
