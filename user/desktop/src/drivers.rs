@@ -91,6 +91,7 @@ impl DriversTab {
             0 => b"detected ",
             1 => b"loaded   ",
             2 => b"OK       ",
+            3 => b"no driver",
             _ => b"?        ",
         }
     }
