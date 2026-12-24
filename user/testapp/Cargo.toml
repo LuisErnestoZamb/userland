@@ -1,0 +1,25 @@
+[package]
+name = "user-testapp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace root, exactly like `user/desktop`.
+[workspace]
+
+# The tests are the library's; the ring-3 binary has its own panic handler.
+[[bin]]
+name = "user-testapp"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+userlib = { path = "../../userlib" }
+user-app = { path = "../app" }
+user-gpui = { path = "../gpui" }
+
+[profile.release]
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

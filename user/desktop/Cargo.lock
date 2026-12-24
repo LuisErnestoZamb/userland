@@ -38,11 +38,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-app"
+version = "0.1.0"
+dependencies = [
+ "user-gpui",
+ "userlib",
+]
+
+[[package]]
 name = "user-desktop"
 version = "0.1.0"
 dependencies = [
- "fontkit",
- "mmpolicy",
+ "user-app",
  "user-gpui",
  "userlib",
 ]

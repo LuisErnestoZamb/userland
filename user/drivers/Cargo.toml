@@ -1,0 +1,27 @@
+[package]
+name = "user-drivers"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace root, exactly like `user/desktop`.
+[workspace]
+
+# The tests are the library's; the ring-3 binary has its own panic handler.
+[[bin]]
+name = "user-drivers"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+userlib = { path = "../../userlib" }
+user-app = { path = "../app" }
+user-gpui = { path = "../gpui" }
+# The colours (see user/gpui/Cargo.toml for the path).
+mmpolicy = { path = "../../../reemplazo/mmpolicy" }
+
+[profile.release]
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

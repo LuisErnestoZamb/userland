@@ -4,7 +4,8 @@
 //! rounded top corners and concave flares at its base; it has the toolbar
 //! row's colour and no line under it, so tab and toolbar read as one surface.
 //! Inactive tabs are flat on the band. The `+` button sits right after the
-//! last tab and opens a [`Menu`].
+//! last tab and opens a [`Menu`]. Tabs are a list: any number up to
+//! [`MAX_TABS`], none included, in the order the caller gives.
 //!
 //! [`Layout`] and [`Menu`] are the only source of geometry. The painter and
 //! [`Layout::hit`] / [`Menu::row_at`] read the same rectangles, so what is
@@ -30,6 +31,11 @@ pub const CHROME_H: i32 = STRIP_H + TOOLBAR_H;
 pub const CONTENT_MARGIN: i32 = 4;
 /// Corner radius of the content panel.
 pub const CONTENT_RADIUS: i32 = 8;
+
+/// Most tabs on the strip.
+pub const MAX_TABS: usize = 8;
+/// Most rows in the menu.
+pub const MAX_ROWS: usize = 16;
 
 /// Left inset of the first tab: room for the active tab's left flare.
 const TABS_LEFT: i32 = 10;
@@ -83,38 +89,36 @@ pub struct TabSlot {
     pub icon: Rect<Pixels>,
     /// Where the title may draw; zero wide when the tab is too narrow.
     pub title: Rect<Pixels>,
-    /// Absent on the last open tab, which cannot be closed.
-    pub close: Option<Rect<Pixels>>,
+    pub close: Rect<Pixels>,
 }
 
-/// Geometry of the strip for `N` tabs, of which some may be closed.
+/// Geometry of the strip for a list of tabs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Layout<const N: usize> {
-    /// By tab index; `None` for a closed tab.
-    pub tabs: [Option<TabSlot>; N],
+pub struct Layout {
+    slots: [TabSlot; MAX_TABS],
+    count: usize,
     pub plus: Rect<Pixels>,
 }
 
-impl<const N: usize> Layout<N> {
-    /// Lay the open tabs out left to right in a client `width` pixels wide.
-    /// They share one width, [`TAB_MAX_W`] until they stop fitting.
-    pub fn new(width: i32, closed: &[bool; N]) -> Self {
-        let open = closed.iter().filter(|is_closed| !**is_closed).count() as i32;
+impl Layout {
+    /// Lay `count` tabs (at most [`MAX_TABS`]) out left to right in a client
+    /// `width` pixels wide. They share one width, [`TAB_MAX_W`] until they
+    /// stop fitting.
+    pub fn new(width: i32, count: usize) -> Self {
+        let count = count.min(MAX_TABS);
         let room = width - TABS_LEFT - PLUS_GAP - PLUS - PLUS_GAP;
-        let tab_w = (room / open.max(1)).clamp(TAB_MIN_W, TAB_MAX_W);
-        let mut x = TABS_LEFT;
-        let tabs = core::array::from_fn(|index| {
-            if closed[index] {
-                return None;
-            }
-            let slot = TabSlot::new(x, tab_w, open > 1);
-            x += tab_w;
-            Some(slot)
-        });
+        let tab_w = (room / (count as i32).max(1)).clamp(TAB_MIN_W, TAB_MAX_W);
+        let left = |index: usize| TABS_LEFT + index as i32 * tab_w;
         Layout {
-            tabs,
-            plus: area(x + PLUS_GAP, MIDDLE - PLUS / 2, PLUS, PLUS),
+            slots: core::array::from_fn(|index| TabSlot::new(left(index), tab_w)),
+            count,
+            plus: area(left(count) + PLUS_GAP, MIDDLE - PLUS / 2, PLUS, PLUS),
         }
+    }
+
+    /// The tabs' rectangles, left to right.
+    pub fn tabs(&self) -> &[TabSlot] {
+        &self.slots[..self.count]
     }
 
     /// What is at `(x, y)`. Tabs and the plus answer over the band's whole
@@ -125,13 +129,9 @@ impl<const N: usize> Layout<N> {
             return None;
         }
         let spans = |frame: Rect<Pixels>| frame.contains(Pixels(x), frame.origin.y);
-        for (index, slot) in self.tabs.iter().enumerate() {
-            let Some(slot) = slot else { continue };
+        for (index, slot) in self.tabs().iter().enumerate() {
             if spans(slot.frame) {
-                let on_close = slot
-                    .close
-                    .is_some_and(|close| close.contains(Pixels(x), Pixels(y)));
-                return Some(if on_close {
+                return Some(if slot.close.contains(Pixels(x), Pixels(y)) {
                     Hit::Close(index)
                 } else {
                     Hit::Tab(index)
@@ -143,7 +143,7 @@ impl<const N: usize> Layout<N> {
 }
 
 impl TabSlot {
-    fn new(x: i32, width: i32, closable: bool) -> Self {
+    fn new(x: i32, width: i32) -> Self {
         let close_x = x + width - CLOSE_INSET - CLOSE;
         let title_x = x + ICON_INSET + ICON + TITLE_GAP;
         TabSlot {
@@ -155,7 +155,7 @@ impl TabSlot {
                 (close_x - 4 - title_x).max(0),
                 STRIP_H - TAB_TOP,
             ),
-            close: closable.then(|| area(close_x, MIDDLE - CLOSE / 2, CLOSE, CLOSE)),
+            close: area(close_x, MIDDLE - CLOSE / 2, CLOSE, CLOSE),
         }
     }
 }
@@ -182,6 +182,8 @@ pub enum TabIcon {
     Chat,
     Document,
     Terminal,
+    /// Any other program.
+    Program,
 }
 
 /// What a tab shows.
@@ -192,12 +194,13 @@ pub struct Tab<'a> {
 }
 
 /// Paint the whole band. It refills its own background, so it can be repainted
-/// alone (a hover) without touching the toolbar or the content.
-pub fn paint<const N: usize>(
+/// alone (a hover) without touching the toolbar or the content. `tabs` are the
+/// ones `layout` was made for; without an `active` one they are all flat.
+pub fn paint(
     canvas: &mut Canvas<'_>,
-    layout: &Layout<N>,
-    tabs: &[Tab<'_>; N],
-    active: usize,
+    layout: &Layout,
+    tabs: &[Tab<'_>],
+    active: Option<usize>,
     hover: Option<Hit>,
     menu_open: bool,
 ) {
@@ -205,16 +208,15 @@ pub fn paint<const N: usize>(
     canvas.fill_rect(area(0, 0, width, STRIP_H), BAND);
 
     let hovered = |index| matches!(hover, Some(Hit::Tab(i) | Hit::Close(i)) if i == index);
-    let flat = |index| index != active && !hovered(index);
+    let flat = |index| Some(index) != active && !hovered(index);
     let mut previous: Option<usize> = None;
-    for (index, slot) in layout.tabs.iter().enumerate() {
-        let Some(slot) = slot else { continue };
+    for (index, (slot, tab)) in layout.tabs().iter().zip(tabs).enumerate() {
         // A separator stands only between two tabs that have no shape.
         if previous.is_some_and(flat) && flat(index) {
             separator(canvas, slot.frame.origin.x.0);
         }
         previous = Some(index);
-        if index != active {
+        if Some(index) != active {
             let ground = if hovered(index) {
                 let frame = slot.frame;
                 let pill = area(
@@ -229,14 +231,16 @@ pub fn paint<const N: usize>(
                 BAND
             };
             let close_hovered = hover == Some(Hit::Close(index));
-            paint_tab(canvas, slot, &tabs[index], MUTED, ground, close_hovered);
+            paint_tab(canvas, slot, tab, MUTED, ground, close_hovered);
         }
     }
     if previous.is_some_and(flat) {
         separator(canvas, layout.plus.origin.x.0 - PLUS_GAP);
     }
     // Last, because its flares reach over the neighbouring tabs.
-    if let Some(Some(slot)) = layout.tabs.get(active) {
+    if let Some(active) = active
+        && let (Some(slot), Some(tab)) = (layout.tabs().get(active), tabs.get(active))
+    {
         let (x, right) = (slot.frame.origin.x.0, slot.frame.right().0);
         canvas.fill_rounded(slot.frame, TAB_RADIUS, 0, ACTIVE);
         let flare_y = STRIP_H - TAB_RADIUS;
@@ -259,7 +263,7 @@ pub fn paint<const N: usize>(
             ACTIVE,
         );
         let close_hovered = hover == Some(Hit::Close(active));
-        paint_tab(canvas, slot, &tabs[active], TEXT, ACTIVE, close_hovered);
+        paint_tab(canvas, slot, tab, TEXT, ACTIVE, close_hovered);
     }
 
     let plus_ink = if menu_open || hover == Some(Hit::Plus) {
@@ -296,7 +300,7 @@ fn paint_tab(
 ) {
     paint_icon(canvas, slot.icon.origin, tab.icon, ink);
     title(canvas, slot.title, tab.title, ink, ground);
-    let Some(close) = slot.close else { return };
+    let close = slot.close;
     let ink = if close_hovered {
         let lit = Rgba::from_rgb(theme::hover(ground.to_rgb()));
         canvas.fill_rounded(close, 5, 5, lit);
@@ -403,17 +407,30 @@ pub fn frame_content(canvas: &mut Canvas<'_>) {
     canvas.round_off(panel, CONTENT_RADIUS, ACTIVE);
 }
 
-/// Geometry of the menu the plus opens: one row per tab, open or closed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Menu<const N: usize> {
-    pub frame: Rect<Pixels>,
-    pub rows: [Rect<Pixels>; N],
+/// Round the corners of a program's own surface, which covers exactly
+/// [`content`], like [`frame_content`] rounds the panel under it.
+pub fn round_client(canvas: &mut Canvas<'_>) {
+    let size = canvas.size();
+    canvas.round_off(
+        area(0, 0, size.width.0, size.height.0),
+        CONTENT_RADIUS,
+        ACTIVE,
+    );
 }
 
-impl<const N: usize> Menu<N> {
-    /// Hang the menu under the plus, moved left when it would leave a client
-    /// `width` pixels wide.
-    pub fn new(width: i32, layout: &Layout<N>) -> Self {
+/// Geometry of the menu the plus opens: one row per program.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Menu {
+    pub frame: Rect<Pixels>,
+    slots: [Rect<Pixels>; MAX_ROWS],
+    count: usize,
+}
+
+impl Menu {
+    /// Hang a menu of `count` rows (at most [`MAX_ROWS`]) under the plus, moved
+    /// left when it would leave a client `width` pixels wide. An empty menu
+    /// keeps the room of one row, for [`paint_menu_note`].
+    pub fn new(width: i32, layout: &Layout, count: usize) -> Self {
         let x = layout
             .plus
             .origin
@@ -421,11 +438,19 @@ impl<const N: usize> Menu<N> {
             .0
             .min(width - MENU_W - 2 * CONTENT_MARGIN)
             .max(0);
-        let y = STRIP_H + 2;
-        let height = 2 * MENU_PAD + N as i32 * MENU_ROW_H;
+        Self::at(x, STRIP_H + 2, count.min(MAX_ROWS))
+    }
+
+    /// The same menu in the coordinates of a surface that is only the menu.
+    pub fn on_own_surface(&self) -> Self {
+        Self::at(0, 0, self.count)
+    }
+
+    fn at(x: i32, y: i32, count: usize) -> Self {
+        let height = 2 * MENU_PAD + count.max(1) as i32 * MENU_ROW_H;
         Menu {
             frame: area(x, y, MENU_W, height),
-            rows: core::array::from_fn(|row| {
+            slots: core::array::from_fn(|row| {
                 area(
                     x + MENU_PAD,
                     y + MENU_PAD + row as i32 * MENU_ROW_H,
@@ -433,11 +458,17 @@ impl<const N: usize> Menu<N> {
                     MENU_ROW_H,
                 )
             }),
+            count,
         }
     }
 
+    /// The rows' rectangles, top to bottom.
+    pub fn rows(&self) -> &[Rect<Pixels>] {
+        &self.slots[..self.count]
+    }
+
     pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.rows
+        self.rows()
             .iter()
             .position(|row| row.contains(Pixels(x), Pixels(y)))
     }
@@ -445,20 +476,36 @@ impl<const N: usize> Menu<N> {
 
 /// Paint the menu's panel. Its soft corners blend with what is below, so this
 /// belongs to a full repaint only; [`paint_menu_rows`] is repeatable.
-pub fn paint_menu_panel<const N: usize>(canvas: &mut Canvas<'_>, menu: &Menu<N>) {
+pub fn paint_menu_panel(canvas: &mut Canvas<'_>, menu: &Menu) {
     canvas.fill_rounded(menu.frame, 8, 8, MENU);
     canvas.stroke_rounded(menu.frame, 8, LINE);
 }
 
+/// Paint [`Menu::on_own_surface`] on its surface, which has no transparency:
+/// its corners show the toolbar above and the content's colour below.
+pub fn paint_menu_surface(canvas: &mut Canvas<'_>, menu: &Menu) {
+    let size = canvas.size();
+    let toolbar_h = CHROME_H - (STRIP_H + 2);
+    canvas.clear(Rgba::from_rgb(theme::SURFACE_SUNKEN));
+    canvas.fill_rect(area(0, 0, size.width.0, toolbar_h), ACTIVE);
+    paint_menu_panel(canvas, menu);
+}
+
+/// What a menu row shows: a program, and its state at the right.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuEntry<'a> {
+    pub tab: Tab<'a>,
+    pub state: &'a str,
+}
+
 /// Paint the menu's rows over an already painted panel.
-pub fn paint_menu_rows<const N: usize>(
+pub fn paint_menu_rows(
     canvas: &mut Canvas<'_>,
-    menu: &Menu<N>,
-    tabs: &[Tab<'_>; N],
-    closed: &[bool; N],
+    menu: &Menu,
+    entries: &[MenuEntry<'_>],
     selected: usize,
 ) {
-    for (index, row) in menu.rows.iter().enumerate() {
+    for (index, (row, entry)) in menu.rows().iter().zip(entries).enumerate() {
         canvas.fill_rect(*row, MENU);
         let (ground, ink) = if index == selected {
             canvas.fill_rounded(*row, 5, 5, ACTIVE);
@@ -472,14 +519,20 @@ pub fn paint_menu_rows<const N: usize>(
             x: Pixels(x),
             y: Pixels(y - ICON / 2),
         };
-        paint_icon(canvas, at, tabs[index].icon, ink);
+        paint_icon(canvas, at, entry.tab.icon, ink);
         let title_x = x + ICON + TITLE_GAP;
-        label(canvas, title_x, y, tabs[index].title, ink, ground, BODY_PX);
-        let state = if closed[index] { "closed" } else { "open" };
-        let state_w = canvas.measure_text_sized(state, CAPTION_PX) as i32;
+        label(canvas, title_x, y, entry.tab.title, ink, ground, BODY_PX);
+        let state_w = canvas.measure_text_sized(entry.state, CAPTION_PX) as i32;
         let state_x = row.right().0 - ICON_INSET - state_w;
-        label(canvas, state_x, y, state, MUTED, ground, CAPTION_PX);
+        label(canvas, state_x, y, entry.state, MUTED, ground, CAPTION_PX);
     }
+}
+
+/// Paint `text` where an empty menu would have its first row.
+pub fn paint_menu_note(canvas: &mut Canvas<'_>, menu: &Menu, text: &str) {
+    let (_, y) = middle(menu.slots[0]);
+    let x = menu.slots[0].origin.x.0 + ICON_INSET;
+    label(canvas, x, y, text, MUTED, MENU, BODY_PX);
 }
 
 /// Paint a 16×16 stroked icon whose top-left is `at`.
@@ -518,6 +571,10 @@ pub fn paint_icon(canvas: &mut Canvas<'_>, at: Point<Pixels>, icon: TabIcon, ink
             canvas.stroke_line(half(13, 16), half(8, 21), ONE + ONE / 8, ink);
             canvas.fill_rect(area(x + 8, y + 10, 4, 1), ink);
         }
+        TabIcon::Program => {
+            canvas.stroke_rounded(area(x + 1, y + 2, 14, 12), 2, ink);
+            canvas.fill_rect(area(x + 2, y + 5, 12, 1), ink);
+        }
     }
 }
 
@@ -525,7 +582,6 @@ pub fn paint_icon(canvas: &mut Canvas<'_>, at: Point<Pixels>, icon: TabIcon, ink
 mod tests {
     use super::*;
 
-    const NONE_CLOSED: [bool; 4] = [false; 4];
     const TABS: [Tab<'static>; 4] = [
         Tab {
             title: "Drivers",
@@ -545,11 +601,6 @@ mod tests {
         },
     ];
 
-    /// Every combination of closed tabs that leaves at least one open.
-    fn closed_sets() -> impl Iterator<Item = [bool; 4]> {
-        (0..15u32).map(|bits| core::array::from_fn(|tab| bits & (1 << tab) != 0))
-    }
-
     fn render(width: i32, height: i32, f: impl FnOnce(&mut Canvas<'_>)) -> Vec<u32> {
         let mut pixels = vec![0xDEAD00; (width * height) as usize];
         f(&mut Canvas::new(
@@ -559,8 +610,8 @@ mod tests {
         pixels
     }
 
-    fn strip(width: i32, closed: &[bool; 4], active: usize, hover: Option<Hit>) -> Vec<u32> {
-        let layout = Layout::new(width, closed);
+    fn strip(width: i32, active: Option<usize>, hover: Option<Hit>) -> Vec<u32> {
+        let layout = Layout::new(width, TABS.len());
         render(width, STRIP_H, |canvas| {
             paint(canvas, &layout, &TABS, active, hover, false);
         })
@@ -568,13 +619,8 @@ mod tests {
 
     #[test]
     fn tabs_have_one_constant_width_and_the_plus_follows_the_last() {
-        let layout = Layout::new(1276, &NONE_CLOSED);
-        let frames: Vec<_> = layout
-            .tabs
-            .iter()
-            .flatten()
-            .map(|slot| slot.frame)
-            .collect();
+        let layout = Layout::new(1276, 4);
+        let frames: Vec<_> = layout.tabs().iter().map(|slot| slot.frame).collect();
         assert_eq!(
             frames,
             [10, 250, 490, 730].map(|x| area(x, 4, 240, 36)).to_vec()
@@ -584,57 +630,83 @@ mod tests {
 
     #[test]
     fn tabs_shrink_together_when_they_do_not_fit() {
-        let layout = Layout::new(860, &NONE_CLOSED);
+        let layout = Layout::new(860, 4);
         let widths: Vec<_> = layout
-            .tabs
+            .tabs()
             .iter()
-            .flatten()
             .map(|slot| slot.frame.size.width.0)
             .collect();
         assert_eq!(widths, [201; 4]);
         assert!(layout.plus.right().0 <= 860);
     }
 
+    /// Closing a tab is one tab less: the others move together.
     #[test]
-    fn a_closed_tab_leaves_no_gap_and_keeps_the_other_indices() {
-        let layout = Layout::new(1276, &[false, true, false, false]);
-        assert_eq!(layout.tabs[1], None);
-        assert_eq!(layout.tabs[2].expect("open").frame, area(250, 4, 240, 36));
-        assert_eq!(layout.tabs[3].expect("open").frame, area(490, 4, 240, 36));
+    fn fewer_tabs_leave_no_gap() {
+        let layout = Layout::new(1276, 3);
+        assert_eq!(layout.tabs().len(), 3);
+        assert_eq!(layout.tabs()[1].frame, area(250, 4, 240, 36));
+        assert_eq!(layout.tabs()[2].frame, area(490, 4, 240, 36));
         assert_eq!(layout.plus.origin.x.0, 738);
-        assert_eq!(layout.hit(300, 20), Some(Hit::Tab(2)));
+        assert_eq!(layout.hit(300, 20), Some(Hit::Tab(1)));
+        assert_eq!(layout.hit(800, 20), None);
     }
 
-    /// The desktop refuses to close its last tab, so that tab offers no x.
     #[test]
-    fn the_last_open_tab_has_no_close_button() {
-        for closed in closed_sets() {
-            let open = closed.iter().filter(|closed| !**closed).count();
-            for slot in Layout::new(1276, &closed).tabs.iter().flatten() {
-                assert_eq!(slot.close.is_some(), open > 1);
+    fn without_tabs_only_the_plus_is_there() {
+        let layout = Layout::new(1276, 0);
+        assert!(layout.tabs().is_empty());
+        assert_eq!(layout.plus, area(18, 7, 29, 29));
+        assert_eq!(layout.hit(30, 20), Some(Hit::Plus));
+        assert_eq!(layout.hit(10, 20), None);
+        let pixels = render(1276, STRIP_H, |canvas| {
+            paint(canvas, &layout, &[], None, None, false);
+        });
+        for (at, pixel) in pixels.iter().enumerate() {
+            let x = at as i32 % 1276;
+            if !(18..18 + PLUS).contains(&x) {
+                assert_eq!(*pixel, theme::TAB_STRIP);
             }
         }
     }
 
-    /// Nothing overlaps or leaves the client at any usable width.
+    /// Closing the last tab shows the home screen, so that one closes too.
     #[test]
-    fn every_width_and_closed_set_is_well_formed() {
-        for width in 320..=1280 {
-            for closed in closed_sets() {
-                let layout = Layout::new(width, &closed);
+    fn every_tab_has_a_close_button() {
+        for count in 1..=MAX_TABS {
+            let layout = Layout::new(1276, count);
+            for (index, slot) in layout.tabs().iter().enumerate() {
+                let (x, y) = middle(slot.close);
+                assert_eq!(layout.hit(x, y), Some(Hit::Close(index)));
+            }
+        }
+    }
+
+    #[test]
+    fn more_tabs_or_rows_than_fit_are_left_out() {
+        let layout = Layout::new(1276, MAX_TABS + 1);
+        assert_eq!(layout, Layout::new(1276, MAX_TABS));
+        assert_eq!(Menu::new(1276, &layout, 99).rows().len(), MAX_ROWS);
+    }
+
+    /// Nothing overlaps or leaves the client at any usable width. The desktop
+    /// needs 864 pixels; the narrowest that holds every tab is 583.
+    #[test]
+    fn every_width_and_count_is_well_formed() {
+        for width in 583..=1280 {
+            for count in 0..=MAX_TABS {
+                let layout = Layout::new(width, count);
                 let mut edge = TAB_RADIUS;
-                for slot in layout.tabs.iter().flatten() {
+                for slot in layout.tabs() {
                     assert!(slot.frame.origin.x.0 >= edge);
                     edge = slot.frame.right().0;
                     assert!(slot.icon.right() <= slot.title.origin.x);
-                    if let Some(close) = slot.close {
-                        assert!(slot.title.right() <= close.origin.x);
-                        assert!(close.right() < slot.frame.right());
-                    }
+                    assert!(slot.title.right() <= slot.close.origin.x);
+                    assert!(slot.close.right() < slot.frame.right());
                 }
                 assert!(layout.plus.origin.x.0 >= edge + TAB_RADIUS);
-                assert!(layout.plus.right().0 <= width, "{width} {closed:?}");
-                let menu = Menu::new(width, &layout);
+                assert!(layout.plus.right().0 <= width, "{width} {count}");
+                let menu = Menu::new(width, &layout, 3);
                 assert!(menu.frame.origin.x.0 >= 0 && menu.frame.right().0 <= width);
             }
         }
@@ -642,9 +714,8 @@ mod tests {
 
     #[test]
     fn hits_tell_the_tab_from_its_close_button_and_the_plus() {
-        let layout = Layout::new(1276, &NONE_CLOSED);
-        for (index, slot) in layout.tabs.iter().enumerate() {
-            let slot = slot.expect("open");
+        let layout = Layout::new(1276, 4);
+        for (index, slot) in layout.tabs().iter().enumerate() {
             let (left, right) = (slot.frame.origin.x.0, slot.frame.right().0);
             assert_eq!(layout.hit(left, 20), Some(Hit::Tab(index)));
             assert_eq!(layout.hit(right - 1, 20), Some(Hit::Tab(index)));
@@ -652,7 +723,7 @@ mod tests {
             assert_eq!(layout.hit(left + 60, 0), Some(Hit::Tab(index)));
             assert_eq!(layout.hit(left + 60, STRIP_H - 1), Some(Hit::Tab(index)));
 
-            let close = slot.close.expect("closable");
+            let close = slot.close;
             let (x0, y0) = (close.origin.x.0, close.origin.y.0);
             let (x1, y1) = (close.right().0 - 1, close.bottom().0 - 1);
             for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
@@ -678,9 +749,9 @@ mod tests {
 
     #[test]
     fn menu_rows_answer_in_order_and_the_padding_does_not() {
-        let layout = Layout::new(860, &NONE_CLOSED);
-        let menu = Menu::new(860, &layout);
-        for (index, row) in menu.rows.iter().enumerate() {
+        let layout = Layout::new(860, 4);
+        let menu = Menu::new(860, &layout, 4);
+        for (index, row) in menu.rows().iter().enumerate() {
             let (x, y) = middle(*row);
             assert_eq!(menu.row_at(x, y), Some(index));
         }
@@ -692,7 +763,26 @@ mod tests {
             menu.frame.origin.y.0 >= STRIP_H,
             "a hover repaint of the strip would cut it"
         );
-        assert!(menu.frame.bottom() > menu.rows[3].bottom());
+        assert!(menu.frame.bottom() > menu.rows()[3].bottom());
+    }
+
+    /// The menu is a surface of its own: same shape, from its own corner.
+    #[test]
+    fn the_menu_on_its_own_surface_keeps_its_shape() {
+        let layout = Layout::new(860, 2);
+        for count in [0, 1, MAX_ROWS] {
+            let menu = Menu::new(860, &layout, count);
+            let own = menu.on_own_surface();
+            assert_eq!(own.frame.size, menu.frame.size);
+            assert_eq!((own.frame.origin.x.0, own.frame.origin.y.0), (0, 0));
+            for (row, moved) in menu.rows().iter().zip(own.rows()) {
+                assert_eq!(moved.origin + menu.frame.origin, row.origin);
+                assert_eq!(moved.size, row.size);
+            }
+            // The kernel allows 128 pages for it, and no window under 34 rows.
+            let (w, h) = (own.frame.size.width.0, own.frame.size.height.0);
+            assert!(w * h * 4 <= 128 * 4096 && h >= 34);
+        }
     }
 
     /// The active tab's base is exactly the toolbar's colour across its whole
@@ -700,13 +790,13 @@ mod tests {
     #[test]
     fn the_active_tab_merges_with_the_toolbar() {
         for active in 0..4 {
-            let layout = Layout::new(1276, &NONE_CLOSED);
+            let layout = Layout::new(1276, 4);
             let pixels = render(1276, CHROME_H, |canvas| {
-                paint(canvas, &layout, &TABS, active, None, false);
+                paint(canvas, &layout, &TABS, Some(active), None, false);
                 paint_toolbar(canvas, "a", "1", "b");
             });
             let at = |x: i32, y: i32| pixels[(y * 1276 + x) as usize];
-            let frame = layout.tabs[active].expect("open").frame;
+            let frame = layout.tabs()[active].frame;
             let (left, right) = (frame.origin.x.0, frame.right().0);
             for x in left..right {
                 assert_eq!(at(x, STRIP_H - 1), theme::TAB_ACTIVE);
@@ -736,11 +826,12 @@ mod tests {
     /// itself must give the same pixels (no blend may pile up).
     #[test]
     fn repainting_is_idempotent() {
-        let layout = Layout::new(860, &NONE_CLOSED);
-        let menu = Menu::new(860, &layout);
+        let layout = Layout::new(860, 4);
+        let menu = Menu::new(860, &layout, 4);
+        let entries = TABS.map(|tab| MenuEntry { tab, state: "open" });
         let scene = |canvas: &mut Canvas<'_>| {
-            paint(canvas, &layout, &TABS, 1, Some(Hit::Close(2)), true);
-            paint_menu_rows(canvas, &menu, &TABS, &NONE_CLOSED, 2);
+            paint(canvas, &layout, &TABS, Some(1), Some(Hit::Close(2)), true);
+            paint_menu_rows(canvas, &menu, &entries, 2);
         };
         let once = render(860, 240, |canvas| {
             paint_menu_panel(canvas, &menu);
@@ -766,7 +857,7 @@ mod tests {
         ];
         let frames: Vec<_> = hovers
             .iter()
-            .map(|hover| strip(1276, &NONE_CLOSED, 1, *hover))
+            .map(|hover| strip(1276, Some(1), *hover))
             .collect();
         for (first, frame) in frames.iter().enumerate() {
             for (second, other) in frames.iter().enumerate().skip(first + 1) {
@@ -808,6 +899,7 @@ mod tests {
             TabIcon::Chat,
             TabIcon::Document,
             TabIcon::Terminal,
+            TabIcon::Program,
         ];
         let drawn: Vec<_> = icons
             .iter()
@@ -854,6 +946,27 @@ mod tests {
         }
         for (x, y) in [(200, CHROME_H), (4, 150), (395, 150), (200, 295)] {
             assert_eq!(at(x, y), theme::SURFACE_SUNKEN, "{x},{y}");
+        }
+    }
+    /// A program's surface covers the panel exactly, with the same corners.
+    #[test]
+    fn a_programs_surface_is_rounded_like_the_panel() {
+        let sunken = Rgba::from_rgb(theme::SURFACE_SUNKEN);
+        let panel = content(area(0, 0, 400, 300).size);
+        let (w, h) = (panel.size.width.0, panel.size.height.0);
+        let shell = render(400, 300, |canvas| {
+            canvas.fill_rect(panel, sunken);
+            frame_content(canvas);
+        });
+        let program = render(w, h, |canvas| {
+            canvas.clear(sunken);
+            round_client(canvas);
+        });
+        for y in 0..h {
+            for x in 0..w {
+                let under = (y + panel.origin.y.0) * 400 + x + panel.origin.x.0;
+                assert_eq!(program[(y * w + x) as usize], shell[under as usize]);
+            }
         }
     }
 }

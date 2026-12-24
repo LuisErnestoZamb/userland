@@ -141,6 +141,9 @@ pub const SSHD_EXEC_OUT_CAP: usize = 4096;
 /// bytes written, or a negative errno. `count_out` receives the number of
 /// entries. Each entry is 80 bytes.
 pub const NR_DRIVER_INFO: u64 = 78;
+/// `app_list(out: *mut u8, len: u64) -> bytes` (81): the programs in the
+/// store, one `<NAME>\n` line each (see [`app_list`]).
+pub const NR_APP_LIST: u64 = 81;
 /// Size of one driver info entry in bytes (must match kernel).
 pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
@@ -201,14 +204,20 @@ pub const DIRENT_NAME: usize = DIRENT_LEN - 2;
 // --- Errnos (mirror kernel/src/userland/syscall.rs) ----------------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
-/// The disk did not take what the call wanted to keep.
+/// The disk did not take what the call wanted to keep, or could not be read.
 pub const EIO: i64 = -5;
+/// The program is larger than the kernel accepts.
+pub const E2BIG: i64 = -7;
+/// The program is not a valid ELF.
+pub const ENOEXEC: i64 = -8;
 pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
-/// `gfx_framebuffer_size` found no real framebuffer is active.
+/// `gfx_framebuffer_size` found no real framebuffer is active, or
+/// `spawn_path` found no such program.
 pub const ENOENT: i64 = -14;
 pub const ENOSYS: i64 = -38;
-/// `SockRecv` had no data ready: call `yield_now` and retry (hito 5).
+/// `SockRecv` had no data ready: call `yield_now` and retry (hito 5). From
+/// `spawn_path`: too many processes are running.
 pub const EAGAIN: i64 = -11;
 /// `Waitpid` found the named child still alive: poll again later — the
 /// kernel never blocks, so call [`yield_now`] and retry. The value is
@@ -707,6 +716,8 @@ pub enum DriverState {
     DriverLoaded = 1,
     /// Driver initialized and device operational.
     Ok = 2,
+    /// The device needs a driver and there is none.
+    Missing = 3,
 }
 
 /// Packed driver info entry (80 bytes), matching the kernel layout.
@@ -1062,9 +1073,13 @@ pub fn spawn(path: &[u8], argv: &[u8]) -> i64 {
 
 /// Spawn a child process from an ELF image resolved by VFS path.
 ///
-/// Same argv contract as [`spawn`], but the executable is read from the
-/// mounted filesystem at `path` (syscall 61, `spawn_path`). Returns the child
-/// pid, or a negative errno.
+/// Same argv contract as [`spawn`], but the executable is read from `path`
+/// (syscall 61, `spawn_path`): a program of the store at
+/// `/APPS/<NAME>.ELF`, or a file of the volume. Returns the child pid, or a
+/// negative errno: [`ENOENT`] (no such program), [`E2BIG`] (over the size
+/// limit), [`ENOEXEC`] (not a valid ELF), [`EAGAIN`] (the process or child
+/// table is full), [`EIO`] (the disk could not be read), [`ENOMEM`], and
+/// [`EINVAL`]/[`EFAULT`] for a malformed argument.
 #[inline]
 pub fn spawn_path(path: &[u8], argv: &[u8]) -> i64 {
     arch::syscall4(
@@ -1074,6 +1089,21 @@ pub fn spawn_path(path: &[u8], argv: &[u8]) -> i64 {
         argv.as_ptr() as u64,
         argv.len() as u64,
     )
+}
+
+/// Most programs [`app_list`] names.
+pub const APP_LIST_MAX: usize = 16;
+/// Longest program name.
+pub const APP_NAME_CAP: usize = 8;
+/// A buffer this long is always enough for [`app_list`].
+pub const APP_LIST_CAP: usize = APP_LIST_MAX * (APP_NAME_CAP + 1);
+
+/// Write the names of the programs in the store into `out`, sorted, each as
+/// `<NAME>\n` without its `.ELF`. Returns the bytes written, `0` when there
+/// are none, or a negative errno ([`EINVAL`] when `out` is too small).
+#[inline]
+pub fn app_list(out: &mut [u8]) -> i64 {
+    arch::syscall2(NR_APP_LIST, out.as_mut_ptr() as u64, out.len() as u64)
 }
 
 /// Poll one child's waitable status — a bounded poll, never a block.
