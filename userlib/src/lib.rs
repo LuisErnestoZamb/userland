@@ -190,6 +190,9 @@ pub const PIPE_FDS_LEN: usize = 16;
 /// `Stat` record size: `size: u64 LE`, `kind: u8` (0 file / 1 dir),
 /// `flags: u8`, six reserved bytes.
 pub const STAT_LEN: usize = 16;
+/// `flags` bit: the file is only in memory and is lost when the machine goes
+/// off.
+pub const STAT_TEMPORARY: u8 = 1;
 /// `Readdir` record size: `kind: u8`, `name_len: u8`, 62 name bytes.
 pub const DIRENT_LEN: usize = 64;
 /// Number of name bytes in one `Readdir` record.
@@ -198,6 +201,8 @@ pub const DIRENT_NAME: usize = DIRENT_LEN - 2;
 // --- Errnos (mirror kernel/src/userland/syscall.rs) ----------------------
 pub const EINVAL: i64 = -1;
 pub const EFAULT: i64 = -2;
+/// The disk did not take what the call wanted to keep.
+pub const EIO: i64 = -5;
 pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
 /// `gfx_framebuffer_size` found no real framebuffer is active.
@@ -473,14 +478,14 @@ pub fn fs_readdir(fd: i64, out: &mut [u8]) -> i64 {
 }
 
 /// Move a volume descriptor's offset. `whence` is [`SEEK_SET`], [`SEEK_CUR`],
-/// or [`SEEK_END`]. Returns the new offset, bounded to `0..=4096`, or `EINVAL`
+/// or [`SEEK_END`]. Returns the new offset, bounded to `0..=32768`, or `EINVAL`
 /// for an invalid descriptor, overflow, negative result, or invalid whence.
 #[inline]
 pub fn fs_seek(fd: i64, offset: i64, whence: u64) -> i64 {
     arch::syscall3(NR_SEEK, fd as u64, offset as u64, whence)
 }
 
-/// Set a writable regular file's length, up to the 4096-byte volume-slot cap.
+/// Set a writable regular file's length, up to the 32768-byte volume-slot cap.
 /// Growth reads as zeros and shrinking discards the tail. The descriptor's
 /// offset is unchanged. Returns `0`, `EINVAL`, or `EPERM` (read-only fd or a
 /// non-regular file).

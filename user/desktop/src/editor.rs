@@ -242,6 +242,7 @@ impl Editor {
             let _ = sys::fs_close(fd);
             return Err(sys::EINVAL);
         }
+        let temporary = stat[9] & sys::STAT_TEMPORARY != 0;
         let over_cap = size > DOC_CAP as u64;
         let scratch = scratch();
         let mut total = 0usize;
@@ -260,7 +261,9 @@ impl Editor {
         if read_error != 0 {
             return Err(read_error);
         }
-        if close_result != 0 {
+        // Not on the disk, but still a file to work on.
+        let temporary = temporary || close_result == sys::EIO;
+        if close_result != 0 && close_result != sys::EIO {
             return Err(close_result);
         }
         if !self.set_path(path) {
@@ -279,6 +282,10 @@ impl Editor {
             b"archivo > 8 KiB: solo lectura"
         } else if !writable {
             b"solo lectura"
+        } else if temporary {
+            // For whoever reads the serial port.
+            let _ = sys::write(1, b"desktop: files are temporary\n");
+            b"archivo temporal: se pierde al apagar"
         } else {
             b"-- INSERT --"
         };
@@ -416,7 +423,8 @@ impl Editor {
         }
     }
 
-    fn readback_matches(path: &[u8], expected: &[u8]) -> Result<(), i64> {
+    /// `Ok(true)` when the file is only in memory.
+    fn readback_matches(path: &[u8], expected: &[u8]) -> Result<bool, i64> {
         let fd = sys::fs_open(path, sys::O_RDONLY);
         if fd <= 0 {
             return Err(fd);
@@ -452,13 +460,17 @@ impl Editor {
                 });
             }
         }
+        let mut stat = [0u8; sys::STAT_LEN];
+        if sys::fs_stat(fd, &mut stat) != sys::STAT_LEN as i64 && result.is_ok() {
+            result = Err(sys::EINVAL);
+        }
         let closed = sys::fs_close(fd);
         if closed != 0 && result.is_ok() {
             result = Err(closed);
         }
         result?;
         if offset == expected.len() {
-            Ok(())
+            Ok(stat[9] & sys::STAT_TEMPORARY != 0)
         } else {
             Err(sys::EINVAL)
         }
@@ -467,7 +479,7 @@ impl Editor {
     /// Write and freshly read back one explicit path. Save-As uses this before
     /// changing the editor's current path, so a failure cannot strand the UI
     /// on a destination whose bytes were not verified.
-    fn write_document(path: &[u8], out: &[u8]) -> Result<(), i64> {
+    fn write_document(path: &[u8], out: &[u8]) -> Result<bool, i64> {
         if !valid_path(path) {
             return Err(sys::EINVAL);
         }
@@ -523,9 +535,9 @@ impl Editor {
             return;
         };
         match Self::write_document(self.path(), &out[..len]) {
-            Ok(()) => {
+            Ok(temporary) => {
                 self.dirty = false;
-                self.note = b"guardado y releido";
+                self.note = saved_note(temporary);
                 self.log_saved();
             }
             Err(errno) => self.note = errno_note(errno),
@@ -570,7 +582,7 @@ impl Editor {
             return;
         };
         match Self::write_document(&path[..len], &out[..document_len]) {
-            Ok(()) => {
+            Ok(temporary) => {
                 if !self.set_path(&path[..len]) {
                     self.dialog_note = errno_note(sys::EINVAL);
                     return;
@@ -578,7 +590,7 @@ impl Editor {
                 self.dirty = false;
                 self.read_only = false;
                 self.mode = Mode::Edit;
-                self.note = b"guardado como y releido";
+                self.note = saved_note(temporary);
                 self.log_saved();
             }
             Err(errno) => self.dialog_note = errno_note(errno),
@@ -898,8 +910,17 @@ fn cursor_row(doc: &[u8], count: usize, cursor: usize) -> usize {
     row.min(count - 1)
 }
 
+fn saved_note(temporary: bool) -> &'static [u8] {
+    if temporary {
+        b"guardado en memoria: se pierde al apagar"
+    } else {
+        b"guardado en el disco"
+    }
+}
+
 fn errno_note(errno: i64) -> &'static [u8] {
     match errno {
+        sys::EIO => b"EIO: el disco no pudo guardar el archivo",
         sys::EINVAL => b"EINVAL: ruta, fd o registro invalido",
         sys::EFAULT => b"EFAULT: buffer de usuario invalido",
         sys::ENOMEM => b"ENOMEM: documento o tabla sin capacidad",

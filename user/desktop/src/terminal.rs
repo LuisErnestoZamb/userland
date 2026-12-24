@@ -147,6 +147,14 @@ impl Terminal {
         self.output_bytes(b" ms since boot)\n");
     }
 
+    fn file_result(&mut self, result: i64) {
+        if result == 0 {
+            self.output_line(b"ok");
+        } else {
+            self.output_errno(b"errno ", result);
+        }
+    }
+
     fn execute(&mut self) {
         let mut command = [b' '; INPUT_CAP];
         let length = self.input_len;
@@ -170,6 +178,7 @@ impl Terminal {
         match name {
             b"help" => {
                 self.output_line(b"help | echo <text> | uptime | ping <a.b.c.d> | resolve <host>");
+                self.output_line(b"rm <file> | mv <file> <new name>");
                 self.output_line(
                     b"ping uses TCP/80 reachability because this ABI has no ICMP syscall",
                 );
@@ -178,6 +187,12 @@ impl Terminal {
             b"uptime" => self.uptime(),
             b"ping" => self.ping(argument),
             b"resolve" => self.resolve(argument),
+            b"rm" => self.file_result(sys::fs_unlink(argument)),
+            b"mv" => {
+                let split = argument.iter().position(|b| b.is_ascii_whitespace());
+                let (old, new) = argument.split_at(split.unwrap_or(argument.len()));
+                self.file_result(sys::fs_rename(old, trim(new)));
+            }
             _ => self.output_line(b"unknown command; type help"),
         }
     }
@@ -274,7 +289,7 @@ pub fn render(screen: &Screen) {
     screen.text(
         0,
         1,
-        b" terminal  help echo uptime ping resolve  |  Esc: chat",
+        b" terminal  help echo uptime ping resolve rm mv  |  Esc: chat",
         ATTR_TITLE,
     );
     let height = (screen.rows as usize).saturating_sub(3).max(1);
