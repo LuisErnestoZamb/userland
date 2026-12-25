@@ -694,10 +694,21 @@ fn connect_mock(port: u16) -> i64 {
 }
 
 fn send_request(handle: i64, request: &[u8]) {
-    expect(
-        sys::sock_send(handle, request) == request.len() as i64,
-        b"SockSend request",
-    );
+    let mut left = request;
+    let mut waits = 0u32;
+    while !left.is_empty() {
+        match sys::sock_send(handle, left) {
+            // It may take only a part.
+            n @ 1.. => left = left.get(n as usize..).unwrap_or(&[]),
+            // No room, or another program is using the network.
+            0 | sys::EAGAIN => {
+                waits += 1;
+                expect(waits < MAX_WAITS, b"SockSend request retries");
+                let _ = sys::yield_now();
+            }
+            _ => die(b"SockSend request"),
+        }
+    }
 }
 
 /// All three operations that could consume, corrupt, or abort a connection.

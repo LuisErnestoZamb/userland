@@ -16,6 +16,7 @@
 //! | End | `end` | the same, asks for TLS on it, and answers nothing meanwhile | `testapp: tls start`, `testapp: tls errno=<n>` |
 //! | PgDn | `pgdn` | computes for 5 s without a system call, and answers nothing | `testapp: cpu loop start`, `testapp: cpu loop end` |
 //! | PgUp | `pgup` | sleeps 10 s in one `clock_sleep`, and answers nothing | `testapp: sleep start`, `testapp: sleep end` |
+//! | Backspace | `backspace` | starts DRIVERS, ends it 0.2 s later and ends itself, with an error | `testapp: abandoned errno=0` |
 //! | Delete | `delete` | writes to address 0 | `testapp: page fault now` |
 //!
 //! The desktop ends a program that does not answer in 2 s, so the end line of
@@ -53,6 +54,8 @@ const PORT: u16 = 80;
 
 const CPU_MS: i64 = 5_000;
 const SLEEP_NS: i64 = 10_000_000_000;
+/// Until a program that was just started waits for the disk.
+const STARTED_NS: i64 = 200_000_000;
 
 type Line = Text<96>;
 
@@ -245,6 +248,17 @@ fn page_fault() -> ! {
     sys::exit(1)
 }
 
+/// End a program while it loads, and end before it has noticed: nobody is left
+/// to wait for it.
+fn abandon_a_program() -> ! {
+    const PATH: &[u8] = b"/APPS/DRIVERS.ELF";
+    let pid = sys::spawn_path(PATH, b"DRIVERS\0");
+    let _ = sys::clock_sleep_until(sys::clock_monotonic_ns().saturating_add(STARTED_NS));
+    let killed = if pid > 0 { sys::kill(pid as u32) } else { pid };
+    sys::write_str(Text::<97>::of(format_args!("testapp: abandoned errno={killed}\n")).as_str());
+    sys::exit(1)
+}
+
 impl App for TestApp {
     fn paint(&mut self, canvas: &mut Canvas<'_>) {
         canvas.clear(widgets::SUNKEN);
@@ -288,6 +302,7 @@ impl App for TestApp {
                     errno => self.say(format_args!("testapp: sleep end errno={errno}")),
                 }
             }
+            sys::KEY_BACKSPACE => abandon_a_program(),
             sys::KEY_DELETE => {
                 self.say(format_args!("testapp: page fault now"));
                 page_fault()
