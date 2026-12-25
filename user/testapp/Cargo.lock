@@ -58,6 +58,7 @@ dependencies = [
 name = "user-testapp"
 version = "0.1.0"
 dependencies = [
+ "mmpolicy",
  "user-app",
  "user-gpui",
  "userlib",

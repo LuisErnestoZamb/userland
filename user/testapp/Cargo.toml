@@ -17,6 +17,7 @@ test = false
 userlib = { path = "../../userlib" }
 user-app = { path = "../app" }
 user-gpui = { path = "../gpui" }
+mmpolicy = { path = "../../../reemplazo/mmpolicy" }
 
 [profile.release]
 panic = "abort"

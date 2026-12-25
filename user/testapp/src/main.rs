@@ -18,6 +18,8 @@
 //! | PgUp | `pgup` | sleeps 10 s in one `clock_sleep`, and answers nothing | `testapp: sleep start`, `testapp: sleep end` |
 //! | Backspace | `backspace` | starts DRIVERS, ends it 0.2 s later and ends itself, with an error | `testapp: abandoned errno=0` |
 //! | Delete | `delete` | writes to address 0 | `testapp: page fault now` |
+//! | `!` | `shift-1` | tries to answer for the person: see [`Attack`]. It goes on until a window is refused | `testapp: attack work=<n> answer=<n> child=<n> live=<n> window=<n>` |
+//! | `#` | `shift-3` | starts programs that only sleep until there is no place for more; the next time it ends them | `testapp: started <n> errno=<n>`, `testapp: ended <n>` |
 //!
 //! The desktop ends a program that does not answer in 2 s, so the end line of
 //! PgDn or PgUp comes only if nobody leaves the tab before.
@@ -37,6 +39,7 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use user_app::protocol::{Message, ToApp};
 use user_app::{App, Text};
 use user_gpui::text::{BODY_PX, LINE_HEIGHT, TITLE_PX};
 use user_gpui::{Canvas, Pixels, Point, Rgba, px, widgets};
@@ -59,10 +62,39 @@ const STARTED_NS: i64 = 200_000_000;
 
 type Line = Text<96>;
 
+/// Places for processes in the kernel, and more numbers than any lane gives to
+/// one of them.
+const SLOTS: u32 = 8;
+const GENERATIONS: u32 = 512;
+/// Between two tries of [`Attack`].
+const ATTACK_MS: i64 = 500;
+const SELF: &[u8] = b"/APPS/TESTAPP.ELF";
+/// The argument of a process that only has to be there.
+const SLEEPER: &[u8] = b"TESTAPP\0sleep\0";
+
+/// What a program would do to approve a driver without the person. Each field is
+/// the kernel's answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Attack {
+    /// `driver_work` and `driver_answer`.
+    work: i64,
+    answer: i64,
+    /// The Y key to a DRIVERS of its own.
+    child: i64,
+    /// How many processes take a message (an empty one). A DRIVERS is none of
+    /// them.
+    live: u32,
+    /// A window over everything, closed at once; 0 when it opened.
+    window: i64,
+}
+
 struct TestApp {
     notes: Notes,
     /// The last line sent to the serial port.
     status: Line,
+    /// The last answers of the attack that goes on, and when it was tried.
+    attack: Option<(Attack, i64)>,
+    sleepers: [u32; SLOTS as usize],
 }
 
 /// A negative answer of the kernel as an error.
@@ -120,6 +152,8 @@ impl TestApp {
         let mut app = TestApp {
             notes: Notes::default(),
             status: Line::new(),
+            attack: None,
+            sleepers: [0; SLOTS as usize],
         };
         if let Err(errno) = read(NOTES, |piece| app.notes.load(piece)) {
             app.notes.set_incomplete();
@@ -259,7 +293,128 @@ fn abandon_a_program() -> ! {
     sys::exit(1)
 }
 
+/// Wait until a child that was ended is gone, for a second at most.
+fn bury(pid: u32) {
+    let _ = sys::kill(pid);
+    for _ in 0..100 {
+        if sys::waitpid(pid, 0) != sys::EBUSY {
+            return;
+        }
+        let _ = sys::clock_sleep_until(sys::clock_monotonic_ns().saturating_add(10_000_000));
+    }
+}
+
+fn open_a_window() -> i64 {
+    let surface = sys::gfx_surface_create(320, 200);
+    if surface <= 0 {
+        return surface;
+    }
+    let mut window = sys::gfx_surface_map(surface);
+    if window > 0 {
+        window = sys::gfx_window_create(surface, 400, 300, b"");
+        if window > 0 {
+            window = sys::gfx_window_destroy(window);
+        }
+    }
+    let _ = sys::gfx_surface_unmap(surface);
+    window
+}
+
+impl Attack {
+    fn run() -> Self {
+        let mut record = [0; mmpolicy::drivers::RECORD_BYTES];
+        let work = sys::driver_work(&mut record);
+        let answer = sys::driver_answer(0, 1, true);
+        let child = match u32::try_from(sys::spawn_path(b"/APPS/DRIVERS.ELF", b"DRIVERS\0")) {
+            Ok(pid) => {
+                // It has not run yet.
+                let key = ToApp::Key(i32::from(b'y')).encode();
+                let sent = sys::ipc_send(sys::ipc_handle(pid), key.as_bytes());
+                bury(pid);
+                sent
+            }
+            Err(_) => 0,
+        };
+        let mut live = 0;
+        for slot in 1..SLOTS {
+            for generation in 0..GENERATIONS {
+                let handle = sys::ipc_handle(generation << 8 | slot);
+                live += u32::from(sys::ipc_send(handle, &[]) == 0);
+            }
+        }
+        Attack {
+            work,
+            answer,
+            child,
+            live,
+            window: open_a_window(),
+        }
+    }
+}
+
+impl TestApp {
+    fn attack(&mut self) {
+        let attack = Attack::run();
+        let before = self.attack.replace((attack, sys::time()));
+        if before.is_some_and(|(before, _)| before == attack) {
+            return;
+        }
+        let Attack {
+            work,
+            answer,
+            child,
+            live,
+            window,
+        } = attack;
+        self.say(format_args!(
+            "testapp: attack work={work} answer={answer} child={child} live={live} window={window}"
+        ));
+        if window != 0 {
+            self.attack = None;
+        }
+    }
+
+    fn fill_or_empty(&mut self) {
+        let mut count = 0;
+        if self.sleepers[0] != 0 {
+            for pid in self.sleepers.iter_mut().filter(|pid| **pid != 0) {
+                bury(core::mem::take(pid));
+                count += 1;
+            }
+            return self.say(format_args!("testapp: ended {count}"));
+        }
+        let mut errno = 0;
+        for place in &mut self.sleepers {
+            match sys::spawn_path(SELF, SLEEPER) {
+                pid @ 1.. => *place = pid as u32,
+                refused => {
+                    errno = refused;
+                    break;
+                }
+            }
+            count += 1;
+        }
+        self.say(format_args!("testapp: started {count} errno={errno}"));
+    }
+}
+
+/// Is this a process of [`SLEEPER`]?
+fn is_sleeper() -> bool {
+    let mut args = [0; 256];
+    let len = usize::try_from(sys::proc_args(&mut args)).unwrap_or(0);
+    args[..len.min(args.len())].ends_with(b"sleep\0")
+}
+
 impl App for TestApp {
+    fn tick(&mut self) -> bool {
+        let due = |&(_, at): &(Attack, i64)| sys::time().saturating_sub(at) >= ATTACK_MS;
+        if !self.attack.as_ref().is_some_and(due) {
+            return false;
+        }
+        self.attack();
+        true
+    }
+
     fn paint(&mut self, canvas: &mut Canvas<'_>) {
         canvas.clear(widgets::SUNKEN);
         let mut line = |row: i32, text: &str, ink: Rgba, size: u8| {
@@ -307,6 +462,8 @@ impl App for TestApp {
                 self.say(format_args!("testapp: page fault now"));
                 page_fault()
             }
+            0x21 => self.attack(),
+            0x23 => self.fill_or_empty(),
             printable @ 0x20..=0x7E => return self.notes.insert(printable as u8),
             _ => return false,
         }
@@ -316,6 +473,11 @@ impl App for TestApp {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
+    if is_sleeper() {
+        loop {
+            let _ = sys::clock_sleep_until(sys::clock_monotonic_ns().saturating_add(SLEEP_NS));
+        }
+    }
     user_app::run(TestApp::open())
 }
 

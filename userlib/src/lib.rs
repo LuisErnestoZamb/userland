@@ -144,6 +144,11 @@ pub const NR_DRIVER_INFO: u64 = 78;
 /// `app_list(out: *mut u8, len: u64) -> bytes` (81): the programs in the
 /// store, one `<NAME>\n` line each (see [`app_list`]).
 pub const NR_APP_LIST: u64 = 81;
+/// `driver_work(out: *mut u8, len: u64) -> bytes` (82): see [`driver_work`].
+pub const NR_DRIVER_WORK: u64 = 82;
+/// `driver_answer(location: u64, build: u64, yes: u64) -> 0` (83): see
+/// [`driver_answer`].
+pub const NR_DRIVER_ANSWER: u64 = 83;
 /// Size of one driver info entry in bytes (must match kernel).
 pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
@@ -759,6 +764,27 @@ pub fn driver_info(out: &mut [u8], count_out: &mut u64) -> i64 {
         *count_out = (ret as usize / DRIVER_INFO_ENTRY_SIZE) as u64;
     }
     ret
+}
+
+/// What the system does to get the drivers that are missing: one record of
+/// `mmpolicy::drivers` for each device, in the order of [`driver_info`].
+/// Returns the bytes written, 0 when nobody looks for any, [`EINVAL`] when not
+/// one record fits, or [`EPERM`] to every program but the
+/// `/APPS/DRIVERS.ELF` that the desktop started.
+#[inline]
+pub fn driver_work(out: &mut [u8]) -> i64 {
+    arch::syscall2(NR_DRIVER_WORK, out.as_mut_ptr() as u64, out.len() as u64)
+}
+
+/// The person's answer about what [`driver_work`] shows for the device at
+/// `location` (`mmpolicy::drivers::location_word`), in the record with this
+/// `revision`. Yes to a
+/// waiting one stores it, and yes to a declined one asks for it again. Returns
+/// 0, [`EAGAIN`] when that is not what is being asked (any more), or [`EPERM`]
+/// as [`driver_work`].
+#[inline]
+pub fn driver_answer(location: u64, revision: u64, yes: bool) -> i64 {
+    arch::syscall3(NR_DRIVER_ANSWER, location, revision, u64::from(yes))
 }
 
 /// Replace the global clipboard selection with `bytes` (`74`). Returns `0` on

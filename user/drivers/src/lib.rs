@@ -1,9 +1,12 @@
 //! The table of PCI devices and the state of their drivers, as `driver_info`
-//! (syscall 78) reports them. Read once, when the program starts.
+//! (syscall 78) reports them. That is read once, when the program starts. What
+//! the system does to get the missing ones (`driver_work`, 82) is read all the
+//! time, and before one is stored this program asks the person.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+use mmpolicy::drivers::{MAX_RECORDS, RECORD_BYTES, Reason, Record, State, location_word};
 use mmpolicy::theme;
 use user_app::{App, Text};
 use user_gpui::text::{self, LINE_HEIGHT};
@@ -62,6 +65,10 @@ impl<'a> Device<'a> {
         self.0[12]
     }
 
+    fn is_at(self, location: [u8; 3]) -> bool {
+        self.0[..3] == location
+    }
+
     fn state_name(self) -> &'static str {
         match self.state() {
             0 => "detected",
@@ -79,9 +86,101 @@ impl<'a> Device<'a> {
     }
 }
 
+/// Why a driver is refused, or the search stands still.
+fn reason(reason: Reason) -> &'static str {
+    match reason {
+        Reason::None => "",
+        Reason::NoAnswer => "the service does not answer yet",
+        Reason::SignIn => "the session is not valid any more",
+        Reason::Service => "the service has a problem",
+        Reason::NoKey => "this system has no key to check drivers with",
+        Reason::NoPlace => "the disk has no place for drivers",
+        Reason::NoRoom => "no room for it on the disk",
+        Reason::Disk => "the disk failed",
+        Reason::Size => "its size is wrong",
+        Reason::Revocations => "there is a newer list of withdrawn drivers",
+        Reason::Other => "it is not the driver that was offered",
+        Reason::Format => "it is not a driver package",
+        Reason::Key => "signed with an unknown key",
+        Reason::Signature => "its signature is wrong",
+        Reason::System => "it is for another system",
+        Reason::Device => "it is for another device",
+        Reason::Revoked => "it was withdrawn",
+        Reason::SetAside => "it failed here before",
+        Reason::Old => "it is not newer than the one already here",
+        Reason::Damaged => "it is damaged",
+    }
+}
+
+/// How a missing driver comes along. Never that it works: none is loaded yet.
+fn progress(record: &Record<'_>) -> Text<112> {
+    let (name, build) = (record.name, record.build);
+    let experimental = if record.experimental {
+        " (experimental)"
+    } else {
+        ""
+    };
+    let why = reason(record.reason);
+    match (record.state, record.reason) {
+        (State::NotAsked, _) => Text::of(format_args!("no driver")),
+        (State::Searching | State::Preparing, Reason::SignIn) => {
+            Text::of(format_args!("search stopped: {why}"))
+        }
+        (State::Searching, Reason::None) => Text::of(format_args!("searching")),
+        (State::Searching, _) => Text::of(format_args!("searching: {why}")),
+        (State::Preparing, Reason::None) => Text::of(format_args!("being prepared")),
+        (State::Preparing, _) => Text::of(format_args!("being prepared: {why}")),
+        (State::Downloading, _) => Text::of(format_args!("downloading: {}%", record.percent)),
+        (State::Checking, _) => Text::of(format_args!("checking")),
+        (State::Waiting, Reason::None) => Text::of(format_args!("waiting for your approval")),
+        (State::Waiting, _) => Text::of(format_args!("waiting for your approval: {why}")),
+        (State::Stored, _) => Text::of(format_args!(
+            "{name} {build}{experimental}: stored, not loaded"
+        )),
+        (State::Refused, _) => Text::of(format_args!("refused: {why}")),
+        (State::Unsupported, _) if record.note.is_empty() => {
+            Text::of(format_args!("not supported"))
+        }
+        (State::Unsupported, _) => Text::of(format_args!("not supported: {}", record.note)),
+        (State::Declined, _) => Text::of(format_args!("{name} {build}: declined")),
+    }
+}
+
+/// What the status bar asks, and about which device and build.
+fn question(record: &Record<'_>) -> Option<Text<160>> {
+    let (name, build) = (record.name, record.build);
+    let channel = if record.experimental {
+        "EXPERIMENTAL: nobody has seen it work on this device"
+    } else {
+        "channel stable"
+    };
+    match record.state {
+        State::Waiting => Some(Text::of(format_args!(
+            "Store the driver {name}, build {build}, {channel}?   Y: yes   N: no"
+        ))),
+        State::Declined => Some(Text::of(format_args!(
+            "You declined {name}, build {build}.   Y: ask me again"
+        ))),
+        _ => None,
+    }
+}
+
+/// A question on the screen. An answer is only about this.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    location: [u8; 3],
+    /// Of the record: another one if it is about anything else by now.
+    revision: u64,
+    state: State,
+}
+
 pub struct Drivers {
     records: [[u8; ENTRY_SIZE]; MAX_ENTRIES],
     count: usize,
+    /// The records of `driver_work`, zero after the last one.
+    work: [[u8; RECORD_BYTES]; MAX_RECORDS],
+    working: usize,
+    asked: Option<Asked>,
     /// Why there is no table.
     errno: Option<i64>,
     /// The first row on the screen, and how many fit.
@@ -95,6 +194,9 @@ impl Drivers {
         let mut drivers = Drivers {
             records: [[0; ENTRY_SIZE]; MAX_ENTRIES],
             count: 0,
+            work: [[0; RECORD_BYTES]; MAX_RECORDS],
+            working: 0,
+            asked: None,
             errno: None,
             first: 0,
             fit: 1,
@@ -110,6 +212,48 @@ impl Drivers {
 
     fn devices(&self) -> impl Iterator<Item = Device<'_>> {
         self.records[..self.count].iter().map(Device)
+    }
+
+    fn work(&self) -> impl Iterator<Item = Record<'_>> {
+        self.work[..self.working].iter().filter_map(Record::decode)
+    }
+
+    /// Take a new answer of `driver_work`. True if anything changed.
+    fn update(&mut self, work: &[[u8; RECORD_BYTES]; MAX_RECORDS], written: i64) -> bool {
+        // An errno leaves the table as it was before anybody looked for them.
+        let working = usize::try_from(written).map_or(0, |bytes| bytes / RECORD_BYTES);
+        let working = working.min(MAX_RECORDS);
+        if working == self.working && work[..working] == self.work[..working] {
+            return false;
+        }
+        self.work = *work;
+        self.working = working;
+        true
+    }
+
+    /// The question to ask now: a driver that waits goes before one declined.
+    fn to_ask(&self) -> Option<(Asked, Text<160>)> {
+        let ask = |state: State| {
+            let record = self.work().find(|record| record.state == state)?;
+            let asked = Asked {
+                location: record.location,
+                revision: record.revision,
+                state,
+            };
+            Some((asked, question(&record)?))
+        };
+        ask(State::Waiting).or_else(|| ask(State::Declined))
+    }
+
+    /// The answer that a key gives to what is on the screen.
+    fn answer(&self, key: i32) -> Option<(Asked, bool)> {
+        let asked = self.asked?;
+        let yes = match u8::try_from(key).ok()? {
+            b'y' | b'Y' => true,
+            b'n' | b'N' if asked.state == State::Waiting => false,
+            _ => return None,
+        };
+        Some((asked, yes))
     }
 
     fn last_first(&self) -> usize {
@@ -178,12 +322,19 @@ impl App for Drivers {
                 widgets::MUTED
             };
             let (location, ids) = (device.location(), device.ids());
+            let work = self.work().find(|work| device.is_at(work.location));
+            let progress = work
+                .filter(|_| device.state() == STATE_MISSING)
+                .map(|work| progress(&work));
+            let state = progress
+                .as_ref()
+                .map_or(device.state_name(), |text| text.as_str());
             let texts = [
                 location.as_str(),
                 ids.as_str(),
                 device.class(),
                 device.name(),
-                device.state_name(),
+                state,
             ];
             cells(canvas, y, texts, ink, ground, text::BODY_PX);
         }
@@ -191,10 +342,28 @@ impl App for Drivers {
         let table = row(HEADER_Y, width, height - HEADER_Y - widgets::BAR_H);
         widgets::scrollbar(canvas, table, self.count, self.fit, self.first);
         let whole = row(0, width, height);
-        widgets::status_bar(canvas, whole, self.summary().as_str(), "");
+        let question = self.to_ask();
+        self.asked = question.as_ref().map(|(asked, _)| *asked);
+        let summary = self.summary();
+        match &question {
+            Some((_, text)) => widgets::status_bar(canvas, whole, text.as_str(), summary.as_str()),
+            None => widgets::status_bar(canvas, whole, summary.as_str(), ""),
+        };
+    }
+
+    fn tick(&mut self) -> bool {
+        let mut work = [[0; RECORD_BYTES]; MAX_RECORDS];
+        let written = sys::driver_work(work.as_flattened_mut());
+        self.update(&work, written)
     }
 
     fn key(&mut self, key: i32) -> bool {
+        if let Some((asked, yes)) = self.answer(key) {
+            // Refused if it is not what is being asked any more. The next
+            // `tick` shows what became of it.
+            let _ = sys::driver_answer(location_word(asked.location), asked.revision, yes);
+            return false;
+        }
         let first = match i64::from(key) {
             sys::KEY_UP => self.first.saturating_sub(1),
             sys::KEY_DOWN => self.first + 1,
@@ -225,6 +394,9 @@ mod tests {
         let mut drivers = Drivers {
             records: [[0; ENTRY_SIZE]; MAX_ENTRIES],
             count: states.len(),
+            work: [[0; RECORD_BYTES]; MAX_RECORDS],
+            working: 0,
+            asked: None,
             errno: None,
             first: 0,
             fit: 1,
@@ -288,5 +460,121 @@ mod tests {
         let mut few = drivers(&[2; 3]);
         render(&mut few);
         assert_eq!(press(&mut few, sys::KEY_END), (false, 0));
+    }
+
+    fn work(state: State, reason: Reason, experimental: bool) -> [u8; RECORD_BYTES] {
+        Record {
+            location: [0, 0x1F, 2],
+            state,
+            reason,
+            experimental,
+            percent: 40,
+            build: 17,
+            revision: 3,
+            name: "hda",
+            note: "",
+        }
+        .encode()
+    }
+
+    fn tell(drivers: &mut Drivers, records: &[[u8; RECORD_BYTES]]) -> bool {
+        let mut all = [[0; RECORD_BYTES]; MAX_RECORDS];
+        all[..records.len()].copy_from_slice(records);
+        drivers.update(&all, (records.len() * RECORD_BYTES) as i64)
+    }
+
+    #[test]
+    fn no_state_says_that_a_driver_works() {
+        let text = |state, why, experimental| {
+            let bytes = work(state, why, experimental);
+            progress(&Record::decode(&bytes).unwrap())
+                .as_str()
+                .to_owned()
+        };
+        let no = Reason::None;
+        assert_eq!(text(State::NotAsked, no, false), "no driver");
+        assert_eq!(text(State::Downloading, no, false), "downloading: 40%");
+        assert_eq!(
+            text(State::Stored, no, true),
+            "hda 17 (experimental): stored, not loaded"
+        );
+        assert_eq!(
+            text(State::Refused, Reason::Signature, false),
+            "refused: its signature is wrong"
+        );
+        assert_eq!(
+            text(State::Preparing, Reason::SignIn, false),
+            "search stopped: the session is not valid any more"
+        );
+        assert_eq!(text(State::Unsupported, no, false), "not supported");
+    }
+
+    #[test]
+    fn the_table_follows_the_search() {
+        let mut one = drivers(&[STATE_MISSING]);
+        let before = render(&mut one);
+        assert!(tell(
+            &mut one,
+            &[work(State::Preparing, Reason::None, false)]
+        ));
+        assert!(!tell(
+            &mut one,
+            &[work(State::Preparing, Reason::None, false)]
+        ));
+        assert_ne!(render(&mut one), before);
+        // A program that may not ask shows the plain table.
+        assert!(one.update(&[[0; RECORD_BYTES]; MAX_RECORDS], -13));
+        assert_eq!(render(&mut one), before);
+        // Only a device without a driver has a search.
+        let mut fine = drivers(&[STATE_OK]);
+        let before = render(&mut fine);
+        tell(&mut fine, &[work(State::Preparing, Reason::None, false)]);
+        assert_eq!(render(&mut fine), before);
+    }
+
+    #[test]
+    fn a_key_answers_only_the_question_on_the_screen() {
+        let (y, n) = (i32::from(b'y'), i32::from(b'n'));
+        let mut one = drivers(&[STATE_MISSING]);
+        tell(&mut one, &[work(State::Waiting, Reason::None, true)]);
+        assert!(one.answer(y).is_none(), "it is not on the screen yet");
+        render(&mut one);
+        let (asked, yes) = one.answer(y).unwrap();
+        assert_eq!(
+            (asked.location, asked.revision, yes),
+            ([0, 0x1F, 2], 3, true)
+        );
+        // Another package with the same build came, and is not on the screen
+        // yet: the answer is still about the one that is.
+        let bytes = work(State::Waiting, Reason::None, true);
+        let newer = Record {
+            revision: 4,
+            ..Record::decode(&bytes).unwrap()
+        };
+        assert!(tell(&mut one, &[newer.encode()]));
+        assert_eq!(one.answer(y).unwrap().0.revision, 3);
+        render(&mut one);
+        assert_eq!(one.answer(y).unwrap().0.revision, 4);
+        assert!(!one.answer(n).unwrap().1);
+        assert!(one.answer(i32::from(b'x')).is_none());
+        let (_, text) = one.to_ask().unwrap();
+        assert_eq!(
+            text.as_str(),
+            "Store the driver hda, build 17, EXPERIMENTAL: nobody has seen it work \
+             on this device?   Y: yes   N: no"
+        );
+        // A declined one can only be asked for again, after those that wait.
+        let declined = work(State::Declined, Reason::None, false);
+        tell(&mut one, &[declined]);
+        render(&mut one);
+        assert!(one.answer(y).unwrap().1 && one.answer(n).is_none());
+        tell(
+            &mut one,
+            &[declined, work(State::Waiting, Reason::None, false)],
+        );
+        assert_eq!(one.to_ask().unwrap().0.state, State::Waiting);
+        tell(&mut one, &[work(State::Stored, Reason::None, false)]);
+        render(&mut one);
+        assert!(one.answer(y).is_none());
     }
 }
