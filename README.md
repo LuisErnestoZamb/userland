@@ -3,8 +3,8 @@
 Ring-3 tenants of the [reemplazo](https://github.com/LuisErnestoZamb/reemplazo) OS.
 
 This repository holds the userspace: `userlib` (the syscall ABI mirror) and
-the ring-3 crates under `user/` (the `hello` canary plus the tab shell,
-desktop, editor, gpui, git, logger, net, shell, stdhello and stdpal).
+the ring-3 crates under `user/` (the `hello` canary plus the desktop,
+editor, gpui, git, logger, net, shell, stdhello and stdpal).
 
 `user/desktop` shows each program in a tab, with a process of its own. Such a
 program is an ELF in the program store (`/APPS/<NAME>.ELF`) that implements

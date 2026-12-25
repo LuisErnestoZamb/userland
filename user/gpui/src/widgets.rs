@@ -1,5 +1,5 @@
-//! Reusable ring-3 widgets: toolbar, status bar, input bar, button, list row,
-//! scrollbar and glyph-free icons — all painted over the bounded [`Canvas`]
+//! Reusable ring-3 widgets: toolbar, status bar, scrollbar and
+//! glyph-free icons — all painted over the bounded [`Canvas`]
 //! with the ratified theme's palette, spacing and type scale.
 //!
 //! The compositor's surface has **no alpha channel** (`kernel/src/gfx/surface.rs`
@@ -38,10 +38,6 @@ pub const BAR_H: i32 = 28;
 pub const PAD: i32 = theme::SPACE_M as i32;
 /// Default gap between sibling controls.
 pub const GAP: i32 = theme::SPACE_S as i32;
-/// Input field height (one 13 px line box plus a hairline on each side).
-pub const FIELD_H: i32 = 18;
-/// Send button width.
-pub const SEND_W: i32 = 40;
 /// Scrollbar track width.
 pub const TRACK_W: i32 = 3;
 
@@ -53,7 +49,6 @@ pub const TEXT: Rgba = Rgba::from_rgb(theme::TEXT);
 pub const MUTED: Rgba = Rgba::from_rgb(theme::TEXT_MUTED);
 pub const BORDER: Rgba = Rgba::from_rgb(theme::BORDER);
 pub const ACCENT: Rgba = Rgba::from_rgb(theme::ACCENT);
-pub const TERMINAL_TEXT: Rgba = Rgba::from_rgb(theme::TERMINAL_TEXT);
 pub const FOCUS_RING: Rgba = Rgba::from_rgb(theme::FOCUS_RING);
 /// The active tab chip (blue accent).
 pub const CHIP_ACTIVE: Rgba = Rgba::from_rgb(theme::CHIP_ACTIVE);
@@ -63,8 +58,6 @@ pub const ADDR_BG: Rgba = SUNKEN;
 pub const ADDR_BORDER: Rgba = BORDER;
 /// Toolbar button base (panel color for neutral chrome).
 pub const TOOLBAR_BG: Rgba = PANEL;
-/// The current/selected list row band (used by [`list_row`]).
-pub const ROW: Rgba = Rgba::from_rgb(theme::blend(theme::PANEL, theme::PANEL_RAISED, 70));
 
 /// Interactive visual state. The caller supplies the state explicitly: the
 /// small GPUI window has no pointer route yet, so its widgets use semantic
@@ -79,19 +72,6 @@ pub enum State {
 }
 
 impl State {
-    /// Derive a button state from pointer edges and an enabled flag.
-    pub const fn from_pointer(hovered: bool, pressed: bool, enabled: bool) -> Self {
-        if !enabled {
-            Self::Disabled
-        } else if pressed {
-            Self::Pressed
-        } else if hovered {
-            Self::Hover
-        } else {
-            Self::Normal
-        }
-    }
-
     /// The fill word for a role at this state.
     pub const fn surface(self, base: u32) -> Rgba {
         let word = match self {
@@ -149,54 +129,6 @@ pub fn paint_icon(canvas: &mut Canvas<'_>, at: Point<Pixels>, icon: Icon, color:
             canvas.fill_rect(rect(x + 2, y + 5, 1, 1), color);
             canvas.fill_rect(rect(x + 4, y + 6, 3, 1), color);
         }
-    }
-}
-
-/// A labelled button. `primary` uses the accent role; otherwise the raised
-/// panel role. Labels use the caption size and are centred.
-pub struct Button<'a> {
-    pub label: &'a str,
-    pub state: State,
-    pub primary: bool,
-}
-
-impl<'a> Button<'a> {
-    pub const fn new(label: &'a str, state: State, primary: bool) -> Self {
-        Self {
-            label,
-            state,
-            primary,
-        }
-    }
-
-    pub fn paint(&self, canvas: &mut Canvas<'_>, frame: Rect<Pixels>) {
-        let base = if self.primary {
-            theme::ACCENT
-        } else {
-            theme::PANEL_RAISED
-        };
-        let fill = self.state.surface(base);
-        canvas.fill_rect(frame, fill);
-        let edge = if self.state == State::Hover {
-            Rgba::from_rgb(theme::FOCUS_RING)
-        } else {
-            BORDER
-        };
-        canvas.stroke_rect(frame, edge);
-        let width = canvas.measure_text_sized(self.label, text::CAPTION_PX) as i32;
-        let line = font_line(text::CAPTION_PX);
-        let x = frame.origin.x.0 + (frame.size.width.0.saturating_sub(width)) / 2;
-        let y = frame.origin.y.0 + (frame.size.height.0.saturating_sub(line)) / 2;
-        canvas.draw_text_sized(
-            Point {
-                x: Pixels(x),
-                y: Pixels(y),
-            },
-            self.label,
-            TEXT,
-            fill,
-            text::CAPTION_PX,
-        );
     }
 }
 
@@ -302,70 +234,6 @@ pub fn status_bar(canvas: &mut Canvas<'_>, bounds: Bounds<Pixels>, left: &str, r
         );
     }
     y
-}
-
-/// Paint the bottom input bar: raised band, sunken bordered field with an
-/// accent prompt marker, and a primary send button.
-pub fn input_bar(
-    canvas: &mut Canvas<'_>,
-    bounds: Bounds<Pixels>,
-    prompt: &str,
-    value: &str,
-    send: State,
-) {
-    let x0 = bounds.origin.x.0;
-    let width = bounds.size.width.0;
-    let y = bounds.origin.y.0 + bounds.size.height.0 - BAR_H;
-    canvas.fill_rect(rect(x0, y, width, BAR_H), RAISED);
-    canvas.fill_rect(rect(x0, y, width, 1), BORDER);
-
-    let field_y = y + (BAR_H - FIELD_H) / 2;
-    let field_x = x0 + PAD;
-    let field_w = (width - 2 * PAD - SEND_W - GAP).max(24);
-    canvas.fill_rect(rect(field_x, field_y, field_w, FIELD_H), SUNKEN);
-    canvas.stroke_rect(rect(field_x, field_y, field_w, FIELD_H), BORDER);
-    // Accent prompt marker: a 2 px vertical bar inside the field's left edge.
-    canvas.fill_rect(rect(field_x + 3, field_y + 3, 2, FIELD_H - 6), ACCENT);
-
-    let text_y = field_y + (FIELD_H - font_line(text::BODY_PX)) / 2;
-    let prompt_x = field_x + 9;
-    let advance = canvas.draw_text_sized(
-        Point {
-            x: Pixels(prompt_x),
-            y: Pixels(text_y),
-        },
-        prompt,
-        MUTED,
-        SUNKEN,
-        text::BODY_PX,
-    ) as i32;
-    if !value.is_empty() {
-        canvas.draw_text_sized(
-            Point {
-                x: Pixels(prompt_x + advance + GAP),
-                y: Pixels(text_y),
-            },
-            value,
-            TEXT,
-            SUNKEN,
-            text::BODY_PX,
-        );
-    }
-
-    let button_x = x0 + width - PAD - SEND_W;
-    let button_y = y + (BAR_H - FIELD_H) / 2;
-    Button::new("send", send, true).paint(canvas, rect(button_x, button_y, SEND_W, FIELD_H));
-}
-
-/// A list row: an optional selection highlight band behind the caller's text.
-pub fn list_row(canvas: &mut Canvas<'_>, frame: Rect<Pixels>, selected: bool) {
-    if selected {
-        canvas.fill_rect(frame, ROW);
-        canvas.fill_rect(
-            rect(frame.origin.x.0, frame.origin.y.0, 2, frame.size.height.0),
-            Rgba::from_rgb(theme::FOCUS_RING),
-        );
-    }
 }
 
 /// A vertical scrollbar with a proportional thumb, drawn on `body`'s right

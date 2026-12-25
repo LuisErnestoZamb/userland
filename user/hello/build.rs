@@ -1,10 +1,9 @@
 //! Link args for the first userland ELF. Absolute paths so the build works
 //! from any working directory (same pattern as `kernel/build.rs`).
 //!
-//! The script is **target-gated** (same pattern as `user/desktop` and
-//! `user/tabshell`): the ring-3 link contract (`-T user.ld`,
-//! `-z max-page-size`) is only valid for `x86_64-unknown-none` — the macOS
-//! host linker rejects those flags (`ld: unknown options: -z -T`).
+//! The script is **target-gated** (same pattern as `user/desktop`):
+//! the ring-3 link contract (`-T user.ld`, `-z max-page-size`) is only valid
+//! for `x86_64-unknown-none` — the macOS host linker rejects those flags (`ld: unknown options: -z -T`).
 
 fn main() {
     println!("cargo:rerun-if-changed=user.ld");
