@@ -8,6 +8,7 @@
 //! |---|---|---|---|
 //! | printable | `a`, `spc`, … | inserts it after what was typed so far, before the text that the file had | — |
 //! | Enter | `ret` | saves `/NOTES.TXT` and reads it again | `testapp: saved /NOTES.TXT readback=ok` |
+//! | Home | `home` | writes `/NOTES.TXT` and leaves it open | `testapp: left open /NOTES.TXT` |
 //! | Left | `left` | drops what was typed and saves the shorter file (`O_TRUNC`) | `testapp: shortened /NOTES.TXT readback=ok` |
 //! | Up | `up` | renames `/HELLO.TXT` over `/DOC/README.TXT` | `testapp: renamed /HELLO.TXT to /DOC/README.TXT` |
 //! | Down | `down` | deletes `/DOC/README.TXT` | `testapp: deleted /DOC/README.TXT` |
@@ -81,8 +82,8 @@ fn read(path: &str, mut each: impl FnMut(&[u8])) -> Result<(), i64> {
     result
 }
 
-/// Replace a file; true when it is on a disk.
-fn write(path: &str, bytes: &[u8]) -> Result<bool, i64> {
+/// Replace what a file has, and leave it open.
+fn write_open(path: &str, bytes: &[u8]) -> Result<i64, i64> {
     let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC;
     let fd = check(sys::fs_open(path.as_bytes(), flags))?;
     let mut left = bytes;
@@ -95,6 +96,12 @@ fn write(path: &str, bytes: &[u8]) -> Result<bool, i64> {
             }
         }
     }
+    Ok(fd)
+}
+
+/// Replace a file; true when it is on a disk.
+fn write(path: &str, bytes: &[u8]) -> Result<bool, i64> {
+    let fd = write_open(path, bytes)?;
     let mut stat = [0; sys::STAT_LEN];
     let known = sys::fs_stat(fd, &mut stat) == sys::STAT_LEN as i64;
     let temporary = known && stat[9] & sys::STAT_TEMPORARY != 0;
@@ -151,6 +158,19 @@ impl TestApp {
                 }
             }
             Err(errno) => self.say(format_args!("testapp: {done} {NOTES} errno={errno}")),
+        }
+    }
+
+    /// The kernel saves it when the program ends.
+    fn leave_open(&mut self) {
+        if self.notes.is_incomplete() {
+            return self.say(format_args!(
+                "testapp: not saving {NOTES}, it was not read whole"
+            ));
+        }
+        match write_open(NOTES, self.notes.bytes()) {
+            Ok(_) => self.say(format_args!("testapp: left open {NOTES}")),
+            Err(errno) => self.say(format_args!("testapp: left open {NOTES} errno={errno}")),
         }
     }
 
@@ -243,6 +263,7 @@ impl App for TestApp {
     fn key(&mut self, key: i32) -> bool {
         match i64::from(key) {
             sys::KEY_ENTER => self.save("saved"),
+            sys::KEY_HOME => self.leave_open(),
             sys::KEY_LEFT => {
                 if self.notes.is_incomplete() || self.notes.shorten() {
                     self.save("shortened");
