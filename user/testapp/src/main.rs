@@ -12,6 +12,7 @@
 //! | Up | `up` | renames `/HELLO.TXT` over `/DOC/README.TXT` | `testapp: renamed /HELLO.TXT to /DOC/README.TXT` |
 //! | Down | `down` | deletes `/DOC/README.TXT` | `testapp: deleted /DOC/README.TXT` |
 //! | Right | `right` | opens a TCP connection to 10.0.2.2:80 and closes it | `testapp: tcp 10.0.2.2:80 connected` |
+//! | End | `end` | the same, asks for TLS on it, and answers nothing meanwhile | `testapp: tls start`, `testapp: tls errno=<n>` |
 //! | PgDn | `pgdn` | computes for 5 s without a system call, and answers nothing | `testapp: cpu loop start`, `testapp: cpu loop end` |
 //! | PgUp | `pgup` | sleeps 10 s in one `clock_sleep`, and answers nothing | `testapp: sleep start`, `testapp: sleep end` |
 //! | Delete | `delete` | writes to address 0 | `testapp: page fault now` |
@@ -180,6 +181,20 @@ impl TestApp {
     }
 }
 
+impl TestApp {
+    /// The lane's server accepts and never says a word.
+    fn secure(&mut self) {
+        let handle = sys::sock_connect(&HOST, PORT);
+        if handle < 0 {
+            return self.say(format_args!("testapp: tls errno={handle}"));
+        }
+        self.say(format_args!("testapp: tls start"));
+        let answer = sys::tls_upgrade(handle, b"github.com");
+        let _ = sys::sock_close(handle);
+        self.say(format_args!("testapp: tls errno={answer}"));
+    }
+}
+
 /// Keep the processor for [`CPU_MS`], asking for the time only now and then.
 fn compute() {
     let start = sys::time();
@@ -238,6 +253,7 @@ impl App for TestApp {
             sys::KEY_UP => self.rename(),
             sys::KEY_DOWN => self.delete(),
             sys::KEY_RIGHT => self.connect(),
+            sys::KEY_END => self.secure(),
             sys::KEY_PGDN => {
                 self.say(format_args!("testapp: cpu loop start"));
                 compute();

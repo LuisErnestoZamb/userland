@@ -33,9 +33,8 @@ pub const OPEN_MS: i64 = 5_000;
 pub const ANSWER_MS: i64 = 2_000;
 /// How long the kernel may take to report a process that was ended.
 const REAP_MS: i64 = 2_000;
-/// A call that blocks in the kernel, like opening a connection, stops every
-/// process while the clock goes on. So no time is over before the programs had
-/// this many turns.
+/// When the computer is slow the clock goes on without the programs. So no time
+/// is over before they had this many turns.
 const MIN_TURNS: u32 = 50;
 /// A turn without input, for a machine without a clock.
 const TURN_MS: i64 = 10;
@@ -140,6 +139,18 @@ enum End {
     Refused(i64),
 }
 
+impl End {
+    /// A process reads its program itself, after `spawn_path` answered. If it
+    /// cannot, it ends with the errno, and nobody has seen its window.
+    fn of(tab: &Tab, code: i64) -> Self {
+        if code < 0 && !tab.opened {
+            End::Refused(code)
+        } else {
+            End::Exit(code)
+        }
+    }
+}
+
 type Ends = [Option<(u32, End)>; MAX_TABS];
 
 pub struct Shell {
@@ -231,7 +242,7 @@ impl Shell {
         for (end, tab) in ends.iter_mut().zip(self.tabs.iter()) {
             if let Some(pid) = tab.pid {
                 let code = system.waitpid(pid);
-                *end = (code != sys::EBUSY).then_some((pid, End::Exit(code)));
+                *end = (code != sys::EBUSY).then_some((pid, End::of(&tab, code)));
             }
         }
         let mut budget = INBOX_BUDGET;
@@ -578,7 +589,8 @@ impl Shell {
         self.ask(system, pid, Phase::Showing);
     }
 
-    /// Start a new tab's program. The kernel may take long to read it.
+    /// Start a new tab's program. It reads itself from the disk, so this does
+    /// not wait for that.
     fn start(&mut self, system: &mut impl System, tab: Tab) -> Option<u32> {
         let (path, argv) = (tab.name.path(), tab.name.argv());
         let spawned = system.spawn_path(path.as_str().as_bytes(), argv.as_str().as_bytes());

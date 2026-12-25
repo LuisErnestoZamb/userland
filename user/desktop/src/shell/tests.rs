@@ -581,7 +581,12 @@ fn a_menu_that_cannot_be_shown_is_a_notice() {
 
 #[test]
 fn a_refused_program_leaves_the_screen_as_it_was() {
-    let mut desk = Desk::new(&[("A", Good), ("B", Good), ("F", Fails(-12))]);
+    let mut desk = Desk::new(&[
+        ("A", Good),
+        ("B", Good),
+        ("F", Fails(-12)),
+        ("U", EndsAtStart(sys::EIO)),
+    ]);
     desk.open("A");
     for errno in [
         sys::EAGAIN,
@@ -605,8 +610,21 @@ fn a_refused_program_leaves_the_screen_as_it_was() {
     }
     assert_eq!(desk.tabs(), ["A"]);
 
-    // The program starts and cannot get its window.
+    // The process starts and cannot read its program.
     desk.machine.spawn_errno = None;
+    desk.machine.take_log();
+    desk.open("U");
+    assert_eq!(
+        desk.shell.notice(),
+        Some(Notice::Refused(named("U"), sys::EIO))
+    );
+    assert_eq!(
+        desk.machine.take_log(),
+        [format!("desktop: cannot open U errno={}", sys::EIO)]
+    );
+    assert_eq!(desk.tabs(), ["A"]);
+
+    // The program starts and cannot get its window.
     desk.open("F");
     assert_eq!(desk.shell.notice(), Some(Notice::Refused(named("F"), -12)));
     assert_eq!(
