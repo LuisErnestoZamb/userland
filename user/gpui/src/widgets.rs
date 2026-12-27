@@ -49,6 +49,8 @@ pub const TEXT: Rgba = Rgba::from_rgb(theme::TEXT);
 pub const MUTED: Rgba = Rgba::from_rgb(theme::TEXT_MUTED);
 pub const BORDER: Rgba = Rgba::from_rgb(theme::BORDER);
 pub const ACCENT: Rgba = Rgba::from_rgb(theme::ACCENT);
+/// The ground of what failed.
+pub const DANGER: Rgba = Rgba::from_rgb(theme::DANGER);
 pub const FOCUS_RING: Rgba = Rgba::from_rgb(theme::FOCUS_RING);
 /// The active tab chip (blue accent).
 pub const CHIP_ACTIVE: Rgba = Rgba::from_rgb(theme::CHIP_ACTIVE);
@@ -264,6 +266,18 @@ pub fn scrollbar(
         .checked_div(max_offset)
         .unwrap_or(0);
     canvas.fill_rect(rect(x, y + pos as i32, TRACK_W, thumb as i32), BORDER);
+}
+
+/// An on/off switch: a pill with its knob at the right while it is on.
+pub fn switch(canvas: &mut Canvas<'_>, frame: Rect<Pixels>, on: bool) {
+    let (width, height) = (frame.size.width.0, frame.size.height.0);
+    let (track, knob) = if on { (ACCENT, TEXT) } else { (RAISED, MUTED) };
+    canvas.fill_rounded(frame, height / 2, height / 2, track);
+    canvas.stroke_rounded(frame, height / 2, BORDER);
+    let side = height - 6;
+    let left = if on { width - 3 - side } else { 3 };
+    let place = rect(frame.origin.x.0 + left, frame.origin.y.0 + 3, side, side);
+    canvas.fill_rounded(place, side / 2, side / 2, knob);
 }
 
 /// Toolbar button: a simple icon or label button.

@@ -7,6 +7,7 @@ use userlib as sys;
 struct Obedient {
     pids: i64,
     inbox: Vec<u8>,
+    steps: &'static str,
 }
 
 impl System for Obedient {
@@ -36,6 +37,24 @@ impl System for Obedient {
         out[..count].copy_from_slice(&self.inbox);
         self.inbox.clear();
         count as i64
+    }
+    fn driver_info(&mut self, out: &mut [u8]) -> i64 {
+        let names = ["Ethernet controller", "Multimedia audio controller"];
+        for ((entry, name), state) in out.chunks_mut(80).zip(names).zip(2..) {
+            entry[12] = state;
+            entry[13..13 + name.len()].copy_from_slice(name.as_bytes());
+        }
+        160
+    }
+    fn log_read(&mut self, _: u32, _: &mut [u8; 512]) -> i64 {
+        sys::EINVAL
+    }
+    fn steplog_read(&mut self, out: &mut [u8]) -> i64 {
+        out[..self.steps.len()].copy_from_slice(self.steps.as_bytes());
+        self.steps.len() as i64
+    }
+    fn driver_retry(&mut self) -> i64 {
+        0
     }
     fn time(&mut self) -> i64 {
         0
@@ -84,12 +103,12 @@ fn with_tabs(count: u8) -> (Shell, Obedient) {
 }
 
 #[test]
-fn the_window_is_the_content_panel() {
+fn the_window_is_the_content_panel_without_the_band_below() {
     let expected = Client {
         x: 4,
         y: 70,
         width: 1272,
-        height: 726,
+        height: 578,
     };
     assert_eq!(client(SIZE), expected);
 }
@@ -151,4 +170,113 @@ fn the_menu_is_above_the_strip_and_the_content() {
     assert!(!first.contains(&0x00FF_00FF));
     assert_ne!(first, scene(2));
     dump("menu.ppm", size, &first);
+}
+
+#[test]
+fn the_system_menu_and_every_section_are_painted() {
+    let (mut shell, mut system) = with_tabs(1);
+    assert_eq!(
+        target(&shell, SIZE, 1279, 0),
+        Target::Strip(Hit::System),
+        "the corner of the screen"
+    );
+    shell.press(&mut system, Target::Strip(Hit::System));
+    let place = menu(&shell, SIZE);
+    let rows = place.rows();
+    assert_eq!(rows.len(), 3);
+    let (x, y) = (rows[2].origin.x.0 + 5, rows[2].origin.y.0 + 5);
+    let size = place.frame.size;
+    let picture = render(size, |canvas| paint_menu(canvas, &shell, &place, 0));
+    dump("system-menu.ppm", size, &picture);
+    dump(
+        "strip.ppm",
+        SIZE,
+        &render(SIZE, |canvas| paint(canvas, &shell, None)),
+    );
+    let settings = target(&shell, SIZE, x, y);
+    assert_eq!(settings, Target::MenuRow(2));
+    shell.press(&mut system, settings);
+
+    let mut pictures = Vec::new();
+    for (name, on) in [("ssh", true), ("drivers", false), ("logs", true)] {
+        pictures.push(render(SIZE, |canvas| paint(canvas, &shell, None)));
+        if on {
+            shell.key(&mut system, sys::KEY_ENTER);
+            pictures.push(render(SIZE, |canvas| paint(canvas, &shell, None)));
+        }
+        dump(&format!("{name}.ppm"), SIZE, pictures.last().unwrap());
+        shell.key(&mut system, sys::KEY_DOWN);
+    }
+    for (at, picture) in pictures.iter().enumerate() {
+        assert!(!picture.contains(&0x00FF_00FF));
+        assert!(!pictures[..at].contains(picture), "{at}");
+    }
+}
+
+const STEPS: &str = concat!(
+    "listo    Cuenta verificada\n",
+    "         Enviando la lista de dispositivos sin driver...\n",
+    "listo    Lista enviada (3 dispositivos)\n",
+    "         Descargando el driver de Audio (version 8)...\n",
+    "         Comprobando la firma...\n",
+    "error    Rechazado: Red inalambrica, la firma no es valida\n",
+    "en curso Esperando al servicio, nuevo intento en 60 s\n",
+);
+
+/// At each size: over the home screen, below a program and below the settings,
+/// and nothing of it while the log is empty.
+#[test]
+fn the_panel_says_what_the_system_does() {
+    for (width, height) in [(864, 600), (1024, 768), (1280, 800)] {
+        let size = Size {
+            width: px(width),
+            height: px(height),
+        };
+        let mut system = Obedient::default();
+        let mut shell = Shell::new(client(size));
+        let picture = |shell: &Shell| render(size, |canvas| paint(canvas, shell, None));
+        let band = |pixels: &[u32]| {
+            let top = steps::Place::new(size).frame.origin.y.0;
+            pixels[(top * width) as usize..].to_vec()
+        };
+        let retry = steps::Place::new(size).retry.origin;
+        let (x, y) = (retry.x.0 + 5, retry.y.0 + 5);
+        let quiet = picture(&shell);
+        assert_eq!(target(&shell, size, x, y), Target::Elsewhere);
+
+        system.steps = STEPS;
+        shell.poll(&mut system);
+        let home = picture(&shell);
+        assert_ne!(band(&home), band(&quiet));
+        assert_eq!(target(&shell, size, x, y), Target::Retry);
+        let corner = target(&shell, size, width - 1, 0);
+        assert_eq!(corner, Target::Strip(Hit::System));
+
+        shell.press(&mut system, Target::Retry);
+        let retrying = picture(&shell);
+        assert_eq!(band(&retrying), band(&home));
+        assert_ne!(retrying, home, "the notice");
+
+        shell.press(&mut system, Target::Strip(Hit::Plus));
+        shell.key(&mut system, i64::from(b'1'));
+        for _ in 0..4 {
+            shell.take_changed();
+            shell.poll(&mut system);
+        }
+        let program = picture(&shell);
+        assert_eq!(band(&program), band(&home));
+        shell.press(&mut system, Target::Strip(Hit::System));
+        shell.press(&mut system, Target::MenuRow(2));
+        let settings = picture(&shell);
+        assert_eq!(band(&settings), band(&home));
+        for (name, pixels) in [
+            ("home", &home),
+            ("retrying", &retrying),
+            ("program", &program),
+            ("settings", &settings),
+        ] {
+            assert!(!pixels.contains(&0x00FF_00FF), "{name}");
+            dump(&format!("steps-{name}-{width}.ppm"), size, pixels);
+        }
+    }
 }

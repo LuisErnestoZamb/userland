@@ -149,6 +149,10 @@ pub const NR_DRIVER_WORK: u64 = 82;
 /// `driver_answer(location: u64, build: u64, yes: u64) -> 0` (83): see
 /// [`driver_answer`].
 pub const NR_DRIVER_ANSWER: u64 = 83;
+/// `steplog_read(out: *mut u8, len: u64) -> bytes` (84): see [`steplog_read`].
+pub const NR_STEPLOG_READ: u64 = 84;
+/// `driver_retry() -> 0` (85): see [`driver_retry`].
+pub const NR_DRIVER_RETRY: u64 = 85;
 /// Size of one driver info entry in bytes (must match kernel).
 pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
@@ -787,6 +791,26 @@ pub fn driver_answer(location: u64, revision: u64, yes: bool) -> i64 {
     arch::syscall3(NR_DRIVER_ANSWER, location, revision, u64::from(yes))
 }
 
+/// What the system did last for the person: the lines of the account console,
+/// newest last. Each is the mark (`en curso`, `listo`, `error` or blank) in
+/// eight columns, a space, ASCII text and a line feed. Returns the bytes
+/// written: the newest lines that fit whole, and
+/// `mmpolicy::steps::LOG_BYTES` hold them all. [`EINVAL`] when `out` is shorter
+/// than `mmpolicy::steps::LINE_BYTES`, or [`EPERM`] to every program but the
+/// desktop.
+#[inline]
+pub fn steplog_read(out: &mut [u8]) -> i64 {
+    arch::syscall2(NR_STEPLOG_READ, out.as_mut_ptr() as u64, out.len() as u64)
+}
+
+/// The person wants the drivers tried again now. A wait that the service asked
+/// for still counts. Returns 0, [`EAGAIN`] when nobody looks for drivers (any
+/// more), or [`EPERM`] to every program but the desktop.
+#[inline]
+pub fn driver_retry() -> i64 {
+    arch::syscall0(NR_DRIVER_RETRY)
+}
+
 /// Replace the global clipboard selection with `bytes` (`74`). Returns `0` on
 /// success, `-1` `EINVAL` when the payload is larger than the 4 KiB cap (the
 /// previous selection is unchanged), or `-2` `EFAULT` for a bad buffer. Access
@@ -1118,7 +1142,7 @@ pub fn spawn_path(path: &[u8], argv: &[u8]) -> i64 {
 }
 
 /// Most programs [`app_list`] names.
-pub const APP_LIST_MAX: usize = 16;
+pub const APP_LIST_MAX: usize = 64;
 /// Longest program name.
 pub const APP_NAME_CAP: usize = 8;
 /// A buffer this long is always enough for [`app_list`].

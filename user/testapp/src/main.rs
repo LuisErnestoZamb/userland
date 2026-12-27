@@ -14,12 +14,15 @@
 //! | Down | `down` | deletes `/DOC/README.TXT` | `testapp: deleted /DOC/README.TXT` |
 //! | Right | `right` | opens a TCP connection to 10.0.2.2:80 and closes it | `testapp: tcp 10.0.2.2:80 connected` |
 //! | End | `end` | the same, asks for TLS on it, and answers nothing meanwhile | `testapp: tls start`, `testapp: tls errno=<n>` |
-//! | PgDn | `pgdn` | computes for 5 s without a system call, and answers nothing | `testapp: cpu loop start`, `testapp: cpu loop end` |
+//! | PgDn | `pgdn` | computes for 12 s without a system call, and answers nothing | `testapp: cpu loop start`, `testapp: cpu loop end` |
 //! | PgUp | `pgup` | sleeps 10 s in one `clock_sleep`, and answers nothing | `testapp: sleep start`, `testapp: sleep end` |
 //! | Backspace | `backspace` | starts DRIVERS, ends it 0.2 s later and ends itself, with an error | `testapp: abandoned errno=0` |
 //! | Delete | `delete` | writes to address 0 | `testapp: page fault now` |
 //! | `!` | `shift-1` | tries to answer for the person: see [`Attack`]. It goes on until a window is refused | `testapp: attack work=<n> answer=<n> child=<n> live=<n> window=<n>` |
 //! | `#` | `shift-3` | starts programs that only sleep until there is no place for more; the next time it ends them | `testapp: started <n> errno=<n>`, `testapp: ended <n>` |
+//! | `$` | `shift-4` | starts two threads, one that sleeps 6 s and one that waits 5 s for a server, and computes for 1 s; the next time it waits for their end | `testapp: computed beside 2 threads`, `testapp: thread slept errno=0`, `testapp: thread connect errno=<n>`, `testapp: joined 11 12` |
+//! | `%` | `shift-5` | 50 times: starts a program whose four threads all wait in the kernel, and ends it | `testapp: ended 50 with waiting threads errno=0` |
+//! | `&` | `shift-7` | starts 4 programs and a thread that compute and never stop; the next time it ends them | `testapp: 4 programs and a thread compute`, `testapp: computes <which>` for each piece of work, `testapp: stopped 5` |
 //!
 //! The desktop ends a program that does not answer in 2 s, so the end line of
 //! PgDn or PgUp comes only if nobody leaves the tab before.
@@ -39,12 +42,18 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod threads;
+
+use core::sync::atomic::Ordering;
+
 use user_app::protocol::{Message, ToApp};
 use user_app::{App, Text};
 use user_gpui::text::{BODY_PX, LINE_HEIGHT, TITLE_PX};
 use user_gpui::{Canvas, Pixels, Point, Rgba, px, widgets};
 use user_testapp::Notes;
 use userlib as sys;
+
+use threads::Worker;
 
 #[cfg(target_os = "none")]
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
@@ -55,7 +64,7 @@ const README: &str = "/DOC/README.TXT";
 const HOST: [u8; 4] = [10, 0, 2, 2];
 const PORT: u16 = 80;
 
-const CPU_MS: i64 = 5_000;
+const CPU_MS: i64 = 12_000;
 const SLEEP_NS: i64 = 10_000_000_000;
 /// Until a program that was just started waits for the disk.
 const STARTED_NS: i64 = 200_000_000;
@@ -64,13 +73,26 @@ type Line = Text<96>;
 
 /// Places for processes in the kernel, and more numbers than any lane gives to
 /// one of them.
-const SLOTS: u32 = 8;
+const SLOTS: u32 = 64;
 const GENERATIONS: u32 = 512;
 /// Between two tries of [`Attack`].
 const ATTACK_MS: i64 = 500;
 const SELF: &[u8] = b"/APPS/TESTAPP.ELF";
 /// The argument of a process that only has to be there.
 const SLEEPER: &[u8] = b"TESTAPP\0sleep\0";
+/// And of one whose threads all wait.
+const WAITER: &[u8] = b"TESTAPP\0wait\0";
+/// And of those that only compute.
+const COMPUTERS: [&[u8]; 4] = [
+    b"TESTAPP\0compute1\0",
+    b"TESTAPP\0compute2\0",
+    b"TESTAPP\0compute3\0",
+    b"TESTAPP\0compute4\0",
+];
+/// How many of those the `%` key ends.
+const WAITERS: u32 = 50;
+/// Until all its threads wait.
+const WAITER_MS: i64 = 150;
 
 /// What a program would do to approve a driver without the person. Each field is
 /// the kernel's answer.
@@ -95,6 +117,12 @@ struct TestApp {
     /// The last answers of the attack that goes on, and when it was tried.
     attack: Option<(Attack, i64)>,
     sleepers: [u32; SLOTS as usize],
+    /// The threads of the `$` key.
+    workers: Option<[Worker; 2]>,
+    /// Of the `&` key.
+    computers: Option<([u32; COMPUTERS.len()], Worker)>,
+    /// Of the `%` key.
+    waiter: Option<Waiter>,
 }
 
 /// A negative answer of the kernel as an error.
@@ -154,6 +182,9 @@ impl TestApp {
             status: Line::new(),
             attack: None,
             sleepers: [0; SLOTS as usize],
+            workers: None,
+            waiter: None,
+            computers: None,
         };
         if let Err(errno) = read(NOTES, |piece| app.notes.load(piece)) {
             app.notes.set_incomplete();
@@ -252,21 +283,26 @@ impl TestApp {
     }
 }
 
-/// Keep the processor for [`CPU_MS`], asking for the time only now and then.
-fn compute() {
-    let start = sys::time();
+/// Some work that the compiler cannot leave out.
+fn work(times: u32) {
     let mut value = 1u64;
+    for _ in 0..times {
+        value = core::hint::black_box(
+            value
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1),
+        );
+    }
+}
+
+/// Keep the processor for `ms`, asking for the time only now and then.
+fn compute(ms: i64) {
+    let start = sys::time();
     // The count ends it if the clock does not go on.
     for _ in 0..100_000u32 {
-        for _ in 0..100_000u32 {
-            value = core::hint::black_box(
-                value
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1),
-            );
-        }
+        work(100_000);
         let now = sys::time();
-        if now < 0 || now - start >= CPU_MS {
+        if now < 0 || now - start >= ms {
             return;
         }
     }
@@ -398,15 +434,119 @@ impl TestApp {
     }
 }
 
-/// Is this a process of [`SLEEPER`]?
-fn is_sleeper() -> bool {
+impl TestApp {
+    fn threads(&mut self) {
+        if let Some(workers) = self.workers.take() {
+            let [slept, connected] = workers.map(Worker::join);
+            return self.say(format_args!("testapp: joined {slept} {connected}"));
+        }
+        match (
+            Worker::start(threads::sleeps),
+            Worker::start(threads::connects),
+        ) {
+            (Ok(one), Ok(two)) => self.workers = Some([one, two]),
+            _ => return self.say(format_args!("testapp: no threads")),
+        }
+        compute(1_000);
+        self.say(format_args!("testapp: computed beside 2 threads"));
+    }
+
+    fn everybody_computes(&mut self) {
+        if let Some((pids, worker)) = self.computers.take() {
+            pids.into_iter().for_each(bury);
+            threads::STOP.store(true, Ordering::Relaxed);
+            let joined = usize::from(worker.join() == 14);
+            return self.say(format_args!(
+                "testapp: stopped {}",
+                COMPUTERS.len() + joined
+            ));
+        }
+        threads::STOP.store(false, Ordering::Relaxed);
+        let pids = COMPUTERS.map(|args| sys::spawn_path(SELF, args));
+        let worker = Worker::start(threads::computes);
+        match worker {
+            Ok(worker) if pids.iter().all(|pid| *pid > 0) => {
+                self.computers = Some((pids.map(|pid| pid as u32), worker));
+                self.say(format_args!(
+                    "testapp: {} programs and a thread compute",
+                    COMPUTERS.len()
+                ));
+            }
+            _ => self.say(format_args!("testapp: no place to compute {pids:?}")),
+        }
+    }
+
+    /// Start the first of [`WAITERS`]. The rest goes on in [`App::tick`].
+    fn end_waiters(&mut self) {
+        self.waiter = Some(Waiter::start(0));
+    }
+
+    fn next_waiter(&mut self) -> bool {
+        let Some(waiter) = &self.waiter else {
+            return false;
+        };
+        if waiter.pid > 0 && sys::time().saturating_sub(waiter.since) < WAITER_MS {
+            return false;
+        }
+        let (ended, errno) = (waiter.ended, waiter.end());
+        self.waiter = None;
+        if errno == 0 && ended + 1 < WAITERS {
+            self.waiter = Some(Waiter::start(ended + 1));
+            return false;
+        }
+        let ended = ended + u32::from(errno == 0);
+        self.say(format_args!(
+            "testapp: ended {ended} with waiting threads errno={errno}"
+        ));
+        true
+    }
+}
+
+/// A program of [`WAITER`] that runs.
+struct Waiter {
+    /// Or the errno.
+    pid: i64,
+    since: i64,
+    /// How many were ended before.
+    ended: u32,
+}
+
+impl Waiter {
+    fn start(ended: u32) -> Self {
+        Waiter {
+            pid: sys::spawn_path(SELF, WAITER),
+            since: sys::time(),
+            ended,
+        }
+    }
+
+    /// End it. An errno when it was not there any more.
+    fn end(&self) -> i64 {
+        let Ok(pid) = u32::try_from(self.pid) else {
+            return self.pid;
+        };
+        if sys::waitpid(pid, 0) != sys::EBUSY {
+            return sys::EINVAL;
+        }
+        bury(pid);
+        0
+    }
+}
+
+/// Is this a process that was started with the argument `role`?
+fn is(role: &[u8]) -> bool {
     let mut args = [0; 256];
     let len = usize::try_from(sys::proc_args(&mut args)).unwrap_or(0);
-    args[..len.min(args.len())].ends_with(b"sleep\0")
+    let args = &args[..len.min(args.len())];
+    args.strip_suffix(b"\0")
+        .is_some_and(|args| args.ends_with(role))
 }
 
 impl App for TestApp {
     fn tick(&mut self) -> bool {
+        if self.next_waiter() {
+            return true;
+        }
         let due = |&(_, at): &(Attack, i64)| sys::time().saturating_sub(at) >= ATTACK_MS;
         if !self.attack.as_ref().is_some_and(due) {
             return false;
@@ -446,7 +586,7 @@ impl App for TestApp {
             sys::KEY_END => self.secure(),
             sys::KEY_PGDN => {
                 self.say(format_args!("testapp: cpu loop start"));
-                compute();
+                compute(CPU_MS);
                 self.say(format_args!("testapp: cpu loop end"));
             }
             sys::KEY_PGUP => {
@@ -464,6 +604,9 @@ impl App for TestApp {
             }
             0x21 => self.attack(),
             0x23 => self.fill_or_empty(),
+            0x24 => self.threads(),
+            0x25 => self.end_waiters(),
+            0x26 => self.everybody_computes(),
             printable @ 0x20..=0x7E => return self.notes.insert(printable as u8),
             _ => return false,
         }
@@ -473,7 +616,16 @@ impl App for TestApp {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
-    if is_sleeper() {
+    if is(b"wait") {
+        threads::wait_for_the_end();
+    }
+    if let Some(which) = COMPUTERS
+        .iter()
+        .position(|args| is(&args[8..args.len() - 1]))
+    {
+        threads::computes(which as u64 + 1);
+    }
+    if is(b"sleep") {
         loop {
             let _ = sys::clock_sleep_until(sys::clock_monotonic_ns().saturating_add(SLEEP_NS));
         }

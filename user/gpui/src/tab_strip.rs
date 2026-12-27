@@ -5,7 +5,9 @@
 //! row's colour and no line under it, so tab and toolbar read as one surface.
 //! Inactive tabs are flat on the band. The `+` button sits right after the
 //! last tab and opens a [`Menu`]. Tabs are a list: any number up to
-//! [`MAX_TABS`], none included, in the order the caller gives.
+//! [`MAX_TABS`], none included, in the order the caller gives. When they do
+//! not all fit, the strip shows the ones around the active tab, and an arrow
+//! at each side goes to the others.
 //!
 //! [`Layout`] and [`Menu`] are the only source of geometry. The painter and
 //! [`Layout::hit`] / [`Menu::row_at`] read the same rectangles, so what is
@@ -32,10 +34,16 @@ pub const CONTENT_MARGIN: i32 = 4;
 /// Corner radius of the content panel.
 pub const CONTENT_RADIUS: i32 = 8;
 
-/// Most tabs on the strip.
-pub const MAX_TABS: usize = 8;
+/// Most tabs of one strip. The kernel has 64 places for processes: one is its
+/// own and one the desktop's.
+pub const MAX_TABS: usize = 62;
+/// Most tabs in sight at once.
+const MAX_SHOWN: usize = 10;
 /// Most rows in the menu.
 pub const MAX_ROWS: usize = 16;
+/// A menu with fewer rows is as tall as one with these, so that the short ones
+/// can share a surface.
+pub const MIN_ROOM: usize = 3;
 
 /// Left inset of the first tab: room for the active tab's left flare.
 const TABS_LEFT: i32 = 10;
@@ -43,8 +51,8 @@ const TABS_LEFT: i32 = 10;
 const TAB_TOP: i32 = 4;
 /// Width of a tab while every tab fits.
 pub const TAB_MAX_W: i32 = 240;
-/// Narrowest tab: icon and close button, no title.
-pub const TAB_MIN_W: i32 = 66;
+/// Narrowest tab: it still has room for the name of most programs.
+pub const TAB_MIN_W: i32 = 132;
 /// Radius of the top corners and of the base flares.
 const TAB_RADIUS: i32 = 8;
 /// Row through the middle of icons, titles, close marks and the plus. It is
@@ -60,7 +68,13 @@ const CLOSE_INSET: i32 = 8;
 const PLUS: i32 = 29;
 const PLUS_GAP: i32 = 8;
 const PLUS_ARM: i32 = 7;
+/// Side of the button at the right end, and its distance from the edge.
+const SYSTEM: i32 = 29;
+const SYSTEM_GAP: i32 = 8;
 const SEPARATOR_H: i32 = 18;
+/// An arrow's square, and the room the strip gives it.
+const ARROW: i32 = 20;
+const ARROW_ROOM: i32 = ARROW + TAB_RADIUS;
 
 const MENU_W: i32 = 240;
 const MENU_ROW_H: i32 = 32;
@@ -68,6 +82,8 @@ const MENU_PAD: i32 = 6;
 
 const BAND: Rgba = Rgba::from_rgb(theme::TAB_STRIP);
 const ACTIVE: Rgba = Rgba::from_rgb(theme::TAB_ACTIVE);
+/// The colour around the content panel, the toolbar's.
+pub const SURROUND: Rgba = ACTIVE;
 const HOVER: Rgba = Rgba::from_rgb(theme::TAB_HOVER);
 const LINE: Rgba = Rgba::from_rgb(theme::TAB_SEPARATOR);
 const MENU: Rgba = Rgba::from_rgb(theme::PANEL_RAISED);
@@ -79,7 +95,11 @@ const MUTED: Rgba = Rgba::from_rgb(theme::TEXT_MUTED);
 pub enum Hit {
     Tab(usize),
     Close(usize),
+    /// An arrow. It goes to this tab, the nearest one out of sight.
+    Page(usize),
     Plus,
+    /// The square at the right end.
+    System,
 }
 
 /// The rectangles of one open tab.
@@ -95,41 +115,79 @@ pub struct TabSlot {
 /// Geometry of the strip for a list of tabs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout {
-    slots: [TabSlot; MAX_TABS],
+    slots: [TabSlot; MAX_SHOWN],
+    /// The tab in the first slot.
+    first: usize,
+    /// How many are in sight, and how many there are.
+    shown: usize,
     count: usize,
     pub plus: Rect<Pixels>,
+    pub system: Rect<Pixels>,
 }
 
 impl Layout {
     /// Lay `count` tabs (at most [`MAX_TABS`]) out left to right in a client
-    /// `width` pixels wide. They share one width, [`TAB_MAX_W`] until they
-    /// stop fitting.
-    pub fn new(width: i32, count: usize) -> Self {
+    /// `width` pixels wide. They share one width, between [`TAB_MAX_W`] and
+    /// [`TAB_MIN_W`]. When they do not fit, only the `active` one's group is in
+    /// sight.
+    pub fn new(width: i32, count: usize, active: Option<usize>) -> Self {
         let count = count.min(MAX_TABS);
-        let room = width - TABS_LEFT - PLUS_GAP - PLUS - PLUS_GAP;
-        let tab_w = (room / (count as i32).max(1)).clamp(TAB_MIN_W, TAB_MAX_W);
-        let left = |index: usize| TABS_LEFT + index as i32 * tab_w;
+        let system_x = width - SYSTEM_GAP - SYSTEM;
+        let room = system_x - TABS_LEFT - PLUS_GAP - PLUS - PLUS_GAP;
+        let fit = |room: i32| ((room / TAB_MIN_W).max(1) as usize).min(MAX_SHOWN);
+        let all = count <= fit(room);
+        let (left, room, group) = if all {
+            (TABS_LEFT, room, count.max(1))
+        } else {
+            let room = room - 2 * ARROW_ROOM;
+            (TABS_LEFT + ARROW_ROOM, room, fit(room))
+        };
+        let tab_w = (room / group as i32).clamp(TAB_MIN_W, TAB_MAX_W);
+        let first = active.filter(|at| *at < count).unwrap_or(0) / group * group;
+        let shown = (count - first).min(group);
+        let x = |slot: usize| left + slot as i32 * tab_w;
+        let after = if first + shown < count { ARROW_ROOM } else { 0 };
         Layout {
-            slots: core::array::from_fn(|index| TabSlot::new(left(index), tab_w)),
+            slots: core::array::from_fn(|slot| TabSlot::new(x(slot), tab_w)),
+            first,
+            shown,
             count,
-            plus: area(left(count) + PLUS_GAP, MIDDLE - PLUS / 2, PLUS, PLUS),
+            plus: area(x(shown) + after + PLUS_GAP, MIDDLE - PLUS / 2, PLUS, PLUS),
+            system: area(system_x, MIDDLE - SYSTEM / 2, SYSTEM, SYSTEM),
         }
     }
 
-    /// The tabs' rectangles, left to right.
-    pub fn tabs(&self) -> &[TabSlot] {
-        &self.slots[..self.count]
+    /// The tabs in sight, left to right, each with its number.
+    pub fn tabs(&self) -> impl Iterator<Item = (usize, &TabSlot)> {
+        (self.first..).zip(&self.slots[..self.shown])
     }
 
-    /// What is at `(x, y)`. Tabs and the plus answer over the band's whole
-    /// height, so the screen's top edge is a target; a close button answers
+    /// The rectangles of the tab `index`, if it is in sight.
+    pub fn tab(&self, index: usize) -> Option<&TabSlot> {
+        self.tabs()
+            .find(|(at, _)| *at == index)
+            .map(|(_, slot)| slot)
+    }
+
+    /// The arrows there are, each with the tab it goes to.
+    pub fn arrows(&self) -> impl Iterator<Item = (usize, Rect<Pixels>)> {
+        let arrow = |x: i32| area(x, MIDDLE - ARROW / 2, ARROW, ARROW);
+        let before = self.first.checked_sub(1).map(|at| (at, arrow(TABS_LEFT)));
+        let next = self.first + self.shown;
+        let x = self.plus.origin.x.0 - PLUS_GAP - ARROW;
+        let after = (next < self.count).then(|| (next, arrow(x)));
+        before.into_iter().chain(after)
+    }
+
+    /// What is at `(x, y)`. Tabs, arrows and the buttons answer over the band's
+    /// whole height, so the screen's top edge is a target; a close button answers
     /// only inside its own square.
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         if !(0..STRIP_H).contains(&y) {
             return None;
         }
         let spans = |frame: Rect<Pixels>| frame.contains(Pixels(x), frame.origin.y);
-        for (index, slot) in self.tabs().iter().enumerate() {
+        for (index, slot) in self.tabs() {
             if spans(slot.frame) {
                 return Some(if slot.close.contains(Pixels(x), Pixels(y)) {
                     Hit::Close(index)
@@ -138,7 +196,17 @@ impl Layout {
                 });
             }
         }
-        spans(self.plus).then_some(Hit::Plus)
+        if let Some((index, _)) = self.arrows().find(|(_, frame)| spans(*frame)) {
+            return Some(Hit::Page(index));
+        }
+        if spans(self.plus) {
+            return Some(Hit::Plus);
+        }
+        // To the corner of the screen, which is the easiest place to hit.
+        let right = self.system.right().0 + SYSTEM_GAP;
+        (self.system.origin.x.0..right)
+            .contains(&x)
+            .then_some(Hit::System)
     }
 }
 
@@ -184,6 +252,9 @@ pub enum TabIcon {
     Terminal,
     /// Any other program.
     Program,
+    Power,
+    Pause,
+    Sliders,
 }
 
 /// What a tab shows.
@@ -210,7 +281,10 @@ pub fn paint(
     let hovered = |index| matches!(hover, Some(Hit::Tab(i) | Hit::Close(i)) if i == index);
     let flat = |index| Some(index) != active && !hovered(index);
     let mut previous: Option<usize> = None;
-    for (index, (slot, tab)) in layout.tabs().iter().zip(tabs).enumerate() {
+    for (index, slot) in layout.tabs() {
+        let Some(tab) = tabs.get(index) else {
+            continue;
+        };
         // A separator stands only between two tabs that have no shape.
         if previous.is_some_and(flat) && flat(index) {
             separator(canvas, slot.frame.origin.x.0);
@@ -235,11 +309,13 @@ pub fn paint(
         }
     }
     if previous.is_some_and(flat) {
-        separator(canvas, layout.plus.origin.x.0 - PLUS_GAP);
+        let last = layout.tabs().last();
+        let right = last.map_or(0, |(_, slot)| slot.frame.right().0);
+        separator(canvas, right);
     }
     // Last, because its flares reach over the neighbouring tabs.
     if let Some(active) = active
-        && let (Some(slot), Some(tab)) = (layout.tabs().get(active), tabs.get(active))
+        && let (Some(slot), Some(tab)) = (layout.tab(active), tabs.get(active))
     {
         let (x, right) = (slot.frame.origin.x.0, slot.frame.right().0);
         canvas.fill_rounded(slot.frame, TAB_RADIUS, 0, ACTIVE);
@@ -266,6 +342,22 @@ pub fn paint(
         paint_tab(canvas, slot, tab, TEXT, ACTIVE, close_hovered);
     }
 
+    for (index, frame) in layout.arrows() {
+        let ink = if hover == Some(Hit::Page(index)) {
+            canvas.fill_rounded(frame, 5, 5, HOVER);
+            TEXT
+        } else {
+            MUTED
+        };
+        // The first arrow is the only one before the tabs in sight.
+        let side = if index < layout.first { 1 } else { -1 };
+        let (x, y) = middle(frame);
+        let point = |dx: i32, dy: i32| (q8(x) + side * q8(dx), q8(y + dy));
+        let stroke = ONE + ONE / 4;
+        canvas.stroke_line(point(2, -5), point(-3, 0), stroke, ink);
+        canvas.stroke_line(point(-3, 0), point(2, 5), stroke, ink);
+    }
+
     let plus_ink = if menu_open || hover == Some(Hit::Plus) {
         canvas.fill_rounded(layout.plus, 6, 6, if menu_open { ACTIVE } else { HOVER });
         TEXT
@@ -276,6 +368,24 @@ pub fn paint(
     canvas.fill_rect(area(x - PLUS_ARM, y, 2 * PLUS_ARM + 1, 1), plus_ink);
     canvas.fill_rect(area(x, y - PLUS_ARM, 1, PLUS_ARM), plus_ink);
     canvas.fill_rect(area(x, y + 1, 1, PLUS_ARM), plus_ink);
+
+    let lit = hover == Some(Hit::System);
+    if lit {
+        canvas.fill_rounded(layout.system, 6, 6, HOVER);
+    }
+    paint_square(canvas, layout, if lit { TEXT } else { MUTED });
+}
+
+/// Paint the square at the right end again, for its menu being open.
+pub fn paint_system_open(canvas: &mut Canvas<'_>, layout: &Layout) {
+    canvas.fill_rect(layout.system, BAND);
+    canvas.fill_rounded(layout.system, 6, 6, ACTIVE);
+    paint_square(canvas, layout, TEXT);
+}
+
+fn paint_square(canvas: &mut Canvas<'_>, layout: &Layout, ink: Rgba) {
+    let (x, y) = middle(layout.system);
+    canvas.stroke_rounded(area(x - 7, y - 7, 15, 15), 3, ink);
 }
 
 fn separator(canvas: &mut Canvas<'_>, x: i32) {
@@ -418,7 +528,7 @@ pub fn round_client(canvas: &mut Canvas<'_>) {
     );
 }
 
-/// Geometry of the menu the plus opens: one row per program.
+/// Geometry of a menu that a button of the strip opens, one row per entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Menu {
     pub frame: Rect<Pixels>,
@@ -428,8 +538,9 @@ pub struct Menu {
 
 impl Menu {
     /// Hang a menu of `count` rows (at most [`MAX_ROWS`]) under the plus, moved
-    /// left when it would leave a client `width` pixels wide. An empty menu
-    /// keeps the room of one row, for [`paint_menu_note`].
+    /// left when it would leave a client `width` pixels wide. A short menu
+    /// keeps the room of [`MIN_ROOM`] rows, an empty one for
+    /// [`paint_menu_note`].
     pub fn new(width: i32, layout: &Layout, count: usize) -> Self {
         let x = layout
             .plus
@@ -441,13 +552,24 @@ impl Menu {
         Self::at(x, STRIP_H + 2, count.min(MAX_ROWS))
     }
 
+    /// Hang a menu of `count` rows under the square at the right end.
+    pub fn system(width: i32, count: usize) -> Self {
+        let x = (width - MENU_W - 2 * CONTENT_MARGIN).max(0);
+        Self::at(x, STRIP_H + 2, count.min(MAX_ROWS))
+    }
+
+    /// How many rows it is tall.
+    pub fn room(&self) -> usize {
+        self.count.max(MIN_ROOM)
+    }
+
     /// The same menu in the coordinates of a surface that is only the menu.
     pub fn on_own_surface(&self) -> Self {
         Self::at(0, 0, self.count)
     }
 
     fn at(x: i32, y: i32, count: usize) -> Self {
-        let height = 2 * MENU_PAD + count.max(1) as i32 * MENU_ROW_H;
+        let height = 2 * MENU_PAD + count.max(MIN_ROOM) as i32 * MENU_ROW_H;
         Menu {
             frame: area(x, y, MENU_W, height),
             slots: core::array::from_fn(|row| {
@@ -575,6 +697,21 @@ pub fn paint_icon(canvas: &mut Canvas<'_>, at: Point<Pixels>, icon: TabIcon, ink
             canvas.stroke_rounded(area(x + 1, y + 2, 14, 12), 2, ink);
             canvas.fill_rect(area(x + 2, y + 5, 12, 1), ink);
         }
+        TabIcon::Power => {
+            canvas.stroke_rounded(area(x + 2, y + 3, 12, 12), 6, ink);
+            canvas.fill_rect(area(x + 7, y, 2, 8), ink);
+        }
+        TabIcon::Pause => {
+            canvas.stroke_rounded(area(x + 1, y + 1, 14, 14), 7, ink);
+            canvas.fill_rect(area(x + 6, y + 5, 1, 6), ink);
+            canvas.fill_rect(area(x + 9, y + 5, 1, 6), ink);
+        }
+        TabIcon::Sliders => {
+            for (row, knob) in [(3, 10), (8, 4), (13, 8)] {
+                canvas.fill_rect(area(x + 1, y + row, 14, 1), ink);
+                canvas.fill_rect(area(x + knob, y + row - 2, 3, 5), ink);
+            }
+        }
     }
 }
 
@@ -611,7 +748,7 @@ mod tests {
     }
 
     fn strip(width: i32, active: Option<usize>, hover: Option<Hit>) -> Vec<u32> {
-        let layout = Layout::new(width, TABS.len());
+        let layout = Layout::new(width, TABS.len(), active);
         render(width, STRIP_H, |canvas| {
             paint(canvas, &layout, &TABS, active, hover, false);
         })
@@ -619,8 +756,8 @@ mod tests {
 
     #[test]
     fn tabs_have_one_constant_width_and_the_plus_follows_the_last() {
-        let layout = Layout::new(1276, 4);
-        let frames: Vec<_> = layout.tabs().iter().map(|slot| slot.frame).collect();
+        let layout = Layout::new(1276, 4, None);
+        let frames: Vec<_> = layout.tabs().map(|(_, slot)| slot.frame).collect();
         assert_eq!(
             frames,
             [10, 250, 490, 730].map(|x| area(x, 4, 240, 36)).to_vec()
@@ -630,32 +767,31 @@ mod tests {
 
     #[test]
     fn tabs_shrink_together_when_they_do_not_fit() {
-        let layout = Layout::new(860, 4);
+        let layout = Layout::new(860, 4, None);
         let widths: Vec<_> = layout
             .tabs()
-            .iter()
-            .map(|slot| slot.frame.size.width.0)
+            .map(|(_, slot)| slot.frame.size.width.0)
             .collect();
-        assert_eq!(widths, [201; 4]);
-        assert!(layout.plus.right().0 <= 860);
+        assert_eq!(widths, [192; 4]);
+        assert!(layout.plus.right() < layout.system.origin.x);
     }
 
     /// Closing a tab is one tab less: the others move together.
     #[test]
     fn fewer_tabs_leave_no_gap() {
-        let layout = Layout::new(1276, 3);
-        assert_eq!(layout.tabs().len(), 3);
-        assert_eq!(layout.tabs()[1].frame, area(250, 4, 240, 36));
-        assert_eq!(layout.tabs()[2].frame, area(490, 4, 240, 36));
+        let layout = Layout::new(1276, 3, None);
+        assert_eq!(layout.tabs().count(), 3);
+        assert_eq!(layout.tab(1).unwrap().frame, area(250, 4, 240, 36));
+        assert_eq!(layout.tab(2).unwrap().frame, area(490, 4, 240, 36));
         assert_eq!(layout.plus.origin.x.0, 738);
         assert_eq!(layout.hit(300, 20), Some(Hit::Tab(1)));
         assert_eq!(layout.hit(800, 20), None);
     }
 
     #[test]
-    fn without_tabs_only_the_plus_is_there() {
-        let layout = Layout::new(1276, 0);
-        assert!(layout.tabs().is_empty());
+    fn without_tabs_only_the_buttons_are_there() {
+        let layout = Layout::new(1276, 0, None);
+        assert_eq!(layout.tabs().count(), 0);
         assert_eq!(layout.plus, area(18, 7, 29, 29));
         assert_eq!(layout.hit(30, 20), Some(Hit::Plus));
         assert_eq!(layout.hit(10, 20), None);
@@ -664,7 +800,7 @@ mod tests {
         });
         for (at, pixel) in pixels.iter().enumerate() {
             let x = at as i32 % 1276;
-            if !(18..18 + PLUS).contains(&x) {
+            if !(18..18 + PLUS).contains(&x) && !(1239..1239 + SYSTEM).contains(&x) {
                 assert_eq!(*pixel, theme::TAB_STRIP);
             }
         }
@@ -674,48 +810,124 @@ mod tests {
     #[test]
     fn every_tab_has_a_close_button() {
         for count in 1..=MAX_TABS {
-            let layout = Layout::new(1276, count);
-            for (index, slot) in layout.tabs().iter().enumerate() {
+            for active in 0..count {
+                let layout = Layout::new(1276, count, Some(active));
+                let slot = layout.tab(active).expect("the active tab is in sight");
                 let (x, y) = middle(slot.close);
-                assert_eq!(layout.hit(x, y), Some(Hit::Close(index)));
+                assert_eq!(layout.hit(x, y), Some(Hit::Close(active)));
             }
         }
     }
 
     #[test]
     fn more_tabs_or_rows_than_fit_are_left_out() {
-        let layout = Layout::new(1276, MAX_TABS + 1);
-        assert_eq!(layout, Layout::new(1276, MAX_TABS));
+        let layout = Layout::new(1276, MAX_TABS + 1, None);
+        assert_eq!(layout, Layout::new(1276, MAX_TABS, None));
         assert_eq!(Menu::new(1276, &layout, 99).rows().len(), MAX_ROWS);
     }
 
     /// Nothing overlaps or leaves the client at any usable width. The desktop
-    /// needs 864 pixels; the narrowest that holds every tab is 583.
+    /// needs 864 pixels.
     #[test]
     fn every_width_and_count_is_well_formed() {
         for width in 583..=1280 {
-            for count in 0..=MAX_TABS {
-                let layout = Layout::new(width, count);
+            for (count, active) in (0..=MAX_TABS).flat_map(|n| [(n, 0), (n, n / 2), (n, n)]) {
+                let layout = Layout::new(width, count, active.checked_sub(1));
                 let mut edge = TAB_RADIUS;
-                for slot in layout.tabs() {
+                let arrows: Vec<_> = layout.arrows().collect();
+                if let Some((_, before)) = arrows.first().filter(|(to, _)| to + 1 == layout.first) {
+                    edge = before.right().0 + TAB_RADIUS;
+                }
+                for (_, slot) in layout.tabs() {
                     assert!(slot.frame.origin.x.0 >= edge);
                     edge = slot.frame.right().0;
                     assert!(slot.icon.right() <= slot.title.origin.x);
                     assert!(slot.title.right() <= slot.close.origin.x);
                     assert!(slot.close.right() < slot.frame.right());
                 }
+                if let Some((_, after)) = arrows.last().filter(|(to, _)| *to > layout.first) {
+                    assert!(after.origin.x.0 >= edge + TAB_RADIUS);
+                    edge = after.right().0;
+                }
                 assert!(layout.plus.origin.x.0 >= edge + TAB_RADIUS);
-                assert!(layout.plus.right().0 <= width, "{width} {count}");
+                assert!(layout.plus.right() < layout.system.origin.x);
+                assert!(layout.system.right().0 < width, "{width} {count}");
+                assert_eq!(layout.hit(width - 1, 0), Some(Hit::System));
                 let menu = Menu::new(width, &layout, 3);
                 assert!(menu.frame.origin.x.0 >= 0 && menu.frame.right().0 <= width);
             }
         }
     }
 
+    /// Whatever their number, the arrows lead to every tab, in order.
+    #[test]
+    fn the_arrows_reach_every_tab() {
+        for (width, count) in [(864, 7), (1024, 8), (1280, 40), (1280, MAX_TABS)] {
+            let mut active = 0;
+            let mut seen = Vec::new();
+            loop {
+                let layout = Layout::new(width, count, Some(active));
+                seen.extend(layout.tabs().map(|(index, _)| index));
+                for (index, frame) in layout.arrows() {
+                    let (x, y) = middle(frame);
+                    assert_eq!(layout.hit(x, y), Some(Hit::Page(index)));
+                    assert!(layout.tab(index).is_none());
+                }
+                // Back from here is the group before.
+                if active > 0 {
+                    let (back, _) = layout.arrows().next().unwrap();
+                    assert_eq!(back, active - 1);
+                }
+                match layout.arrows().last() {
+                    Some((next, _)) if next > active => active = next,
+                    _ => break,
+                }
+            }
+            assert_eq!(seen, (0..count).collect::<Vec<_>>());
+        }
+        let layout = Layout::new(1280, 9, Some(8));
+        assert_eq!((layout.tabs().count(), layout.arrows().count()), (9, 0));
+    }
+
+    #[test]
+    fn an_arrow_is_painted_and_lights_up() {
+        let tabs = [TABS[0]; 20];
+        let picture = |active, hover| {
+            let layout = Layout::new(1276, tabs.len(), Some(active));
+            render(1276, STRIP_H, |canvas| {
+                paint(canvas, &layout, &tabs, Some(active), hover, false);
+            })
+        };
+        let layout = Layout::new(1276, tabs.len(), Some(10));
+        let arrows: Vec<_> = layout.arrows().collect();
+        assert_eq!(arrows.len(), 2);
+        let plain = picture(10, None);
+        for (index, frame) in arrows {
+            let lit = picture(10, Some(Hit::Page(index)));
+            let changed = plain
+                .iter()
+                .zip(&lit)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b);
+            let mut count = 0;
+            for (at, _) in changed {
+                let at = at as i32;
+                assert!(frame.contains(Pixels(at % 1276), Pixels(at / 1276)));
+                count += 1;
+            }
+            assert!(count > 200, "{count}");
+            let (x, y) = (frame.origin.x.0, frame.origin.y.0);
+            let ink = (y..y + ARROW)
+                .flat_map(|y| (x..x + ARROW).map(move |x| (y * 1276 + x) as usize))
+                .filter(|at| plain[*at] != theme::TAB_STRIP);
+            assert!(ink.count() > 10);
+        }
+    }
+
     #[test]
     fn hits_tell_the_tab_from_its_close_button_and_the_plus() {
-        let layout = Layout::new(1276, 4);
-        for (index, slot) in layout.tabs().iter().enumerate() {
+        let layout = Layout::new(1276, 4, None);
+        for (index, slot) in layout.tabs() {
             let (left, right) = (slot.frame.origin.x.0, slot.frame.right().0);
             assert_eq!(layout.hit(left, 20), Some(Hit::Tab(index)));
             assert_eq!(layout.hit(right - 1, 20), Some(Hit::Tab(index)));
@@ -749,7 +961,7 @@ mod tests {
 
     #[test]
     fn menu_rows_answer_in_order_and_the_padding_does_not() {
-        let layout = Layout::new(860, 4);
+        let layout = Layout::new(860, 4, None);
         let menu = Menu::new(860, &layout, 4);
         for (index, row) in menu.rows().iter().enumerate() {
             let (x, y) = middle(*row);
@@ -769,7 +981,7 @@ mod tests {
     /// The menu is a surface of its own: same shape, from its own corner.
     #[test]
     fn the_menu_on_its_own_surface_keeps_its_shape() {
-        let layout = Layout::new(860, 2);
+        let layout = Layout::new(860, 2, None);
         for count in [0, 1, MAX_ROWS] {
             let menu = Menu::new(860, &layout, count);
             let own = menu.on_own_surface();
@@ -790,13 +1002,13 @@ mod tests {
     #[test]
     fn the_active_tab_merges_with_the_toolbar() {
         for active in 0..4 {
-            let layout = Layout::new(1276, 4);
+            let layout = Layout::new(1276, 4, None);
             let pixels = render(1276, CHROME_H, |canvas| {
                 paint(canvas, &layout, &TABS, Some(active), None, false);
                 paint_toolbar(canvas, "a", "1", "b");
             });
             let at = |x: i32, y: i32| pixels[(y * 1276 + x) as usize];
-            let frame = layout.tabs()[active].frame;
+            let frame = layout.tab(active).unwrap().frame;
             let (left, right) = (frame.origin.x.0, frame.right().0);
             for x in left..right {
                 assert_eq!(at(x, STRIP_H - 1), theme::TAB_ACTIVE);
@@ -826,7 +1038,7 @@ mod tests {
     /// itself must give the same pixels (no blend may pile up).
     #[test]
     fn repainting_is_idempotent() {
-        let layout = Layout::new(860, 4);
+        let layout = Layout::new(860, 4, None);
         let menu = Menu::new(860, &layout, 4);
         let entries = TABS.map(|tab| MenuEntry { tab, state: "open" });
         let scene = |canvas: &mut Canvas<'_>| {
@@ -854,6 +1066,7 @@ mod tests {
             Some(Hit::Tab(1)),
             Some(Hit::Close(1)),
             Some(Hit::Plus),
+            Some(Hit::System),
         ];
         let frames: Vec<_> = hovers
             .iter()
@@ -900,6 +1113,9 @@ mod tests {
             TabIcon::Document,
             TabIcon::Terminal,
             TabIcon::Program,
+            TabIcon::Power,
+            TabIcon::Pause,
+            TabIcon::Sliders,
         ];
         let drawn: Vec<_> = icons
             .iter()

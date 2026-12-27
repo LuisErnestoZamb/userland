@@ -14,6 +14,11 @@ name = "user-desktop"
 path = "src/main.rs"
 test = false
 
+[features]
+# The menu lists DRIVERS too. Only for the image of `smoke-drivers`; `iso-user`
+# refuses a desktop with it.
+lane-drivers = []
+
 [dependencies]
 userlib = { path = "../../userlib" }
 user-gpui = { path = "../gpui" }

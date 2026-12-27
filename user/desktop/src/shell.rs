@@ -24,7 +24,10 @@ use userlib as sys;
 
 use crate::launcher::{self, Choice};
 use crate::notice::{Notice, Status};
-use crate::programs::{Name, Programs};
+use crate::programs::{Name, Programs, Row};
+use crate::settings::{self, Section, Settings};
+use crate::steps::{self, Steps};
+use crate::system_menu::SystemItem;
 use crate::tabs::{Tab, Tabs};
 
 /// How long a program may take to start and show its first window.
@@ -42,6 +45,11 @@ const TURN_MS: i64 = 10;
 /// stops sending does not stop the shell. The inbox holds half of it.
 const INBOX_BUDGET: usize = 2 * sys::IPC_CAP;
 
+/// How often the kernel is asked for new lines of the log.
+const LOG_MS: i64 = 500;
+/// The same for what the system is doing.
+const STEPS_MS: i64 = 500;
+
 /// The system calls the shell needs, each answering like `userlib`'s.
 pub trait System {
     fn app_list(&mut self, out: &mut [u8]) -> i64;
@@ -51,6 +59,10 @@ pub trait System {
     fn kill(&mut self, pid: u32) -> i64;
     fn send(&mut self, pid: u32, message: &[u8]) -> i64;
     fn receive(&mut self, out: &mut [u8]) -> i64;
+    fn driver_info(&mut self, out: &mut [u8]) -> i64;
+    fn log_read(&mut self, number: u32, out: &mut [u8; 512]) -> i64;
+    fn steplog_read(&mut self, out: &mut [u8]) -> i64;
+    fn driver_retry(&mut self) -> i64;
     /// Milliseconds since boot, negative when there is no clock.
     fn time(&mut self) -> i64;
     /// A line for the serial port.
@@ -65,7 +77,19 @@ pub trait System {
 pub enum Target {
     Strip(Hit),
     MenuRow(usize),
+    Settings(settings::Hit),
+    /// The button of the panel that says what the system is doing.
+    Retry,
     Elsewhere,
+}
+
+/// The two menus. At most one is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuKind {
+    /// The plus: what [`Shell::programs`] lists.
+    Programs,
+    /// The square at the top right: [`SystemItem::ALL`].
+    System,
 }
 
 /// When something was asked, in time and in turns of the programs.
@@ -164,8 +188,18 @@ pub struct Shell {
     ending: [Option<Ending>; MAX_TABS],
     /// The program on the screen has used half of its time to answer.
     slow: bool,
-    /// The row selected in the menu, while it is open.
-    menu: Option<usize>,
+    /// The menu that is open, and the row selected in it.
+    menu: Option<(MenuKind, usize)>,
+    /// The page the menu of programs is on.
+    page: usize,
+    /// The settings window is open. No program shows its window meanwhile.
+    settings_open: bool,
+    settings: Settings,
+    /// When the log was read, or `None` to read it at once.
+    log_read: Option<Since>,
+    /// What the system is doing, and when it was read.
+    steps: Steps,
+    steps_read: Option<Since>,
     notice: Option<Notice>,
     inbox: Inbox<ToShell>,
     /// How many times the programs ran.
@@ -184,6 +218,12 @@ impl Shell {
             ending: [None; MAX_TABS],
             slow: false,
             menu: None,
+            page: 0,
+            settings_open: false,
+            settings: Settings::new(),
+            log_read: None,
+            steps: Steps::default(),
+            steps_read: None,
             notice: None,
             inbox: Inbox::new(),
             turns: 0,
@@ -200,9 +240,41 @@ impl Shell {
         &self.programs
     }
 
-    /// The selected row, while the menu is open.
+    /// The selected row, while a menu is open.
     pub fn menu(&self) -> Option<usize> {
-        self.menu
+        self.menu.map(|(_, row)| row)
+    }
+
+    /// Which menu is open.
+    pub fn menu_kind(&self) -> Option<MenuKind> {
+        self.menu.map(|(kind, _)| kind)
+    }
+
+    /// How many rows the open menu has now.
+    pub fn menu_rows(&self) -> usize {
+        match self.menu_kind() {
+            Some(MenuKind::System) => SystemItem::ALL.len(),
+            _ => self.programs.rows(self.page),
+        }
+    }
+
+    /// What the settings window shows, while it is open.
+    pub fn settings(&self) -> Option<&Settings> {
+        self.settings_open.then_some(&self.settings)
+    }
+
+    pub fn steps(&self) -> &Steps {
+        &self.steps
+    }
+
+    /// What a row of the menu of programs does.
+    pub fn menu_row(&self, row: usize) -> Option<Row> {
+        self.programs.row(self.page, row)
+    }
+
+    /// What the menu shows: its page and the selected row.
+    pub fn menu_view(&self) -> Option<(usize, usize)> {
+        self.menu().map(|row| (self.page, row))
     }
 
     pub fn notice(&self) -> Option<Notice> {
@@ -217,7 +289,8 @@ impl Shell {
         {
             return Some(Status::Slow(tab.name));
         }
-        let active = self.tabs.active()?;
+        // Behind the settings no program is opening.
+        let active = self.tabs.active().filter(|_| !self.settings_open)?;
         (!active.opened).then_some(Status::Opening(active.name))
     }
 
@@ -258,19 +331,29 @@ impl Shell {
         self.reap(system);
         self.check_time(system);
         self.settle(system);
+        self.follow_log(system);
+        self.follow_steps(system);
     }
 
-    /// One key. The menu takes them all while it is open; Tab is always the
-    /// shell's. The rest is for the active tab's program, also while its window
+    /// One key. A menu takes them all while it is open, and so do the settings;
+    /// Tab is always the shell's. The rest is for the active tab's program, also while its window
     /// is not back yet: the key goes to its inbox, behind the ones typed
     /// before. A program that is still opening takes none: Esc cancels it, and
     /// the others are dropped, because nobody saw what they would do.
     pub fn key(&mut self, system: &mut impl System, key: i64) {
-        if let Some(selected) = self.menu {
-            match launcher::key(key, selected, self.programs.len()) {
+        if let Some((_, selected)) = self.menu {
+            match launcher::key(key, selected, self.menu_rows()) {
                 Choice::Select(row) => self.select_row(row),
                 Choice::Open(row) => self.open_row(system, row),
                 Choice::Close => self.close_menu(system),
+            }
+        } else if self.settings_open {
+            self.changed = true;
+            if key == sys::KEY_ESC {
+                self.close_settings();
+            } else {
+                self.settings.key(system, key);
+                self.log_read = None;
             }
         } else if let Some(tab) = self.tabs.active() {
             if key == sys::KEY_TAB {
@@ -292,14 +375,15 @@ impl Shell {
 
     /// The left button went down on `target`.
     pub fn press(&mut self, system: &mut impl System, target: Target) {
-        let menu_was_open = self.menu.is_some();
+        let menu_was_open = self.menu_kind();
         if let Target::MenuRow(row) = target {
             return self.open_row(system, row);
         }
         self.close_menu(system);
         match target {
-            Target::Strip(Hit::Tab(index)) => {
+            Target::Strip(Hit::Tab(index) | Hit::Page(index)) => {
                 self.notice = None;
+                self.close_settings();
                 self.tabs.activate(index);
                 self.changed = true;
             }
@@ -308,7 +392,17 @@ impl Shell {
                     self.close(system, tab);
                 }
             }
-            Target::Strip(Hit::Plus) if !menu_was_open => self.open_menu(system),
+            Target::Strip(Hit::Plus) if menu_was_open != Some(MenuKind::Programs) => {
+                self.open_menu(system);
+            }
+            Target::Strip(Hit::System) if menu_was_open != Some(MenuKind::System) => {
+                self.notice = None;
+                self.menu = Some((MenuKind::System, 0));
+                self.changed = true;
+            }
+            // A click that closed a menu does nothing else.
+            Target::Settings(hit) if menu_was_open.is_none() => self.press_settings(system, hit),
+            Target::Retry if menu_was_open.is_none() => self.retry(system),
             _ => {}
         }
     }
@@ -316,8 +410,8 @@ impl Shell {
     /// The pointer is over a row of the menu, or a key moved the selection.
     /// Only the menu's own window changes, so this is not [`Self::take_changed`]'s.
     pub fn select_row(&mut self, row: usize) {
-        if self.menu.is_some() {
-            self.menu = Some(row);
+        if let Some((_, selected)) = &mut self.menu {
+            *selected = row;
         }
     }
 
@@ -331,6 +425,7 @@ impl Shell {
         let mut list = [0; sys::APP_LIST_CAP];
         let written = system.app_list(&mut list);
         self.programs = Programs::default();
+        self.page = 0;
         match usize::try_from(written) {
             Ok(written) => self.programs = Programs::parse(&list[..written.min(list.len())]),
             Err(_) => {
@@ -345,12 +440,15 @@ impl Shell {
         self.read_programs(system);
         let active = self.tabs.active().map(|tab| tab.name);
         let row = self.programs.iter().position(|name| Some(name) == active);
-        self.menu = Some(row.unwrap_or(0));
+        let (page, row) = self.programs.place(row.unwrap_or(0));
+        self.page = page;
+        self.menu = Some((MenuKind::Programs, row));
         self.changed = true;
     }
 
     fn close_menu(&mut self, system: &mut impl System) {
         self.programs = Programs::default();
+        self.page = 0;
         if self.menu.take().is_some() {
             system.close_menu();
             self.changed = true;
@@ -358,11 +456,111 @@ impl Shell {
     }
 
     fn open_row(&mut self, system: &mut impl System, row: usize) {
-        let name = self.programs.get(row);
-        self.close_menu(system);
-        if let Some(name) = name {
-            self.open(system, name);
+        if self.menu_kind() == Some(MenuKind::System) {
+            self.close_menu(system);
+            match SystemItem::ALL.get(row) {
+                Some(SystemItem::Settings) => self.open_settings(system),
+                Some(item) => self.notice = Some(Notice::Unavailable(*item)),
+                None => {}
+            }
+            return;
         }
+        match self.menu_row(row) {
+            Some(Row::More) => {
+                self.page = (self.page + 1) % self.programs.pages();
+                self.menu = Some((MenuKind::Programs, 0));
+            }
+            Some(Row::Open(name)) => {
+                self.close_menu(system);
+                self.open(system, name);
+            }
+            None => self.close_menu(system),
+        }
+    }
+
+    /// The window is on the desktop, below every program's. So the program on
+    /// the screen is asked to hide its own, as when a person goes to another
+    /// tab, and comes back when this closes.
+    fn open_settings(&mut self, system: &mut impl System) {
+        self.notice = None;
+        self.settings_open = true;
+        self.changed = true;
+        self.show_section(system, self.settings.section());
+    }
+
+    fn close_settings(&mut self) {
+        self.changed |= core::mem::take(&mut self.settings_open);
+    }
+
+    fn show_section(&mut self, system: &mut impl System, section: Section) {
+        self.settings.show(system, section);
+        self.log_read = None;
+    }
+
+    fn press_settings(&mut self, system: &mut impl System, hit: settings::Hit) {
+        self.changed = true;
+        match hit {
+            settings::Hit::Section(section) => self.show_section(system, section),
+            settings::Hit::Switch => {
+                self.settings.toggle();
+                self.log_read = None;
+            }
+            settings::Hit::Close => self.close_settings(),
+            settings::Hit::Inside => {}
+        }
+    }
+
+    /// Read the new lines of the log while they are in sight, a few at a time.
+    /// It is the one step that may wait for the disk, and only a person who
+    /// turned it on has it.
+    fn follow_log(&mut self, system: &mut impl System) {
+        if !self.settings_open || !self.settings.wants_log() {
+            return;
+        }
+        let now = self.now(system);
+        if self.log_read.is_some_and(|last| !last.is_over(now, LOG_MS)) {
+            return;
+        }
+        let before = self.settings.log().next();
+        let more = self.settings.read_log(system);
+        self.log_read = (!more).then_some(now);
+        self.changed |= self.settings.log().next() != before;
+    }
+
+    /// Read what the system is doing, whatever is on the screen: the panel is
+    /// always in sight.
+    fn follow_steps(&mut self, system: &mut impl System) {
+        let now = self.now(system);
+        if self
+            .steps_read
+            .is_some_and(|last| !last.is_over(now, STEPS_MS))
+        {
+            return;
+        }
+        self.steps_read = Some(now);
+        let mut log = [0; steps::LOG_BYTES];
+        // An error leaves nothing to show.
+        let written = usize::try_from(system.steplog_read(&mut log)).unwrap_or(0);
+        let steps = Steps::parse(&log[..written.min(log.len())]);
+        if steps != self.steps {
+            self.steps = steps;
+            self.changed = true;
+            if self.notice == Some(Notice::Retrying) {
+                // The panel says how it goes.
+                self.notice = None;
+            }
+        }
+    }
+
+    fn retry(&mut self, system: &mut impl System) {
+        self.notice = Some(if system.driver_retry() == 0 {
+            Notice::Retrying
+        } else {
+            Notice::CannotRetry
+        });
+        // The notice stays in sight for one period at least.
+        self.steps_read = Some(self.now(system));
+        self.changed = true;
     }
 
     /// Open `name` in a new tab, or go to the one it has. The tab is there at
@@ -371,6 +569,7 @@ impl Shell {
     pub fn open(&mut self, system: &mut impl System, name: Name) {
         self.notice = None;
         self.changed = true;
+        self.close_settings();
         if let Some(index) = self.tabs.position(|tab| tab.name == name) {
             self.tabs.activate(index);
             return;
@@ -552,7 +751,7 @@ impl Shell {
     /// Ask for the next step towards the active tab's window alone on the
     /// screen.
     fn settle(&mut self, system: &mut impl System) {
-        let wanted = self.tabs.active();
+        let wanted = self.tabs.active().filter(|_| !self.settings_open);
         if let Some(screen) = self.screen {
             let stays = wanted.is_some_and(|tab| tab.pid == Some(screen.pid));
             match screen.phase {

@@ -222,7 +222,7 @@ fn parts(frame: Rect<Pixels>) -> (i32, i32, i32, i32) {
 }
 
 /// A rectangle from plain integers.
-pub(crate) const fn area(x: i32, y: i32, width: i32, height: i32) -> Rect<Pixels> {
+pub const fn area(x: i32, y: i32, width: i32, height: i32) -> Rect<Pixels> {
     Rect {
         origin: Point {
             x: Pixels(x),

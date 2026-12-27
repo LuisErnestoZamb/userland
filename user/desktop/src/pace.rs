@@ -77,7 +77,9 @@ mod tests {
     }
 
     fn pages(rows: usize) -> usize {
-        let size = Menu::new(1280, &Layout::new(1280, 0), rows).frame.size;
+        let size = Menu::new(1280, &Layout::new(1280, 0, None), rows)
+            .frame
+            .size;
         (size.width.0 as usize * size.height.0 as usize * 4).div_ceil(4096)
     }
 

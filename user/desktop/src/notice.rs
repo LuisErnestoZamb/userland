@@ -5,6 +5,7 @@ use core::fmt;
 use userlib as sys;
 
 use crate::programs::Name;
+use crate::system_menu::SystemItem;
 
 /// What the shell is waiting for, while it does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +37,12 @@ pub enum Notice {
     Silent(Name),
     /// The list of programs could not be read, or its menu not shown.
     NoMenu(i64),
+    /// The kernel cannot do this yet.
+    Unavailable(SystemItem),
+    /// The kernel looks for the drivers again.
+    Retrying,
+    /// Nobody looks for them any more.
+    CannotRetry,
 }
 
 impl fmt::Display for Notice {
@@ -49,6 +56,11 @@ impl fmt::Display for Notice {
             Notice::Silent(name) => {
                 return write!(f, "{} no respondía y se ha cerrado.", name.title());
             }
+            Notice::Unavailable(item) => {
+                return write!(f, "{}: no disponible todavía.", item.title());
+            }
+            Notice::Retrying => return f.write_str("Reintentando…"),
+            Notice::CannotRetry => return f.write_str("No se puede reintentar ahora"),
             Notice::NoMenu(errno) => {
                 return write!(
                     f,
@@ -97,6 +109,10 @@ mod tests {
             Notice::Ended(name),
             Notice::Silent(name),
             Notice::NoMenu(sys::ENOMEM),
+            Notice::Unavailable(SystemItem::PowerOff),
+            Notice::Unavailable(SystemItem::Suspend),
+            Notice::Retrying,
+            Notice::CannotRetry,
         ] {
             texts.push(notice.to_string());
         }

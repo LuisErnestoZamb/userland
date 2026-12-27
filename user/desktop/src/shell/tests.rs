@@ -58,6 +58,14 @@ struct Machine {
     list_errno: Option<i64>,
     /// How many times the list of programs was read.
     lists: u32,
+    /// How many records the kernel's log has, and how often it was asked.
+    log_records: u32,
+    log_reads: u32,
+    /// What the system did, how often it was asked, and the answer to a retry.
+    steps: &'static str,
+    step_reads: u32,
+    retry: i64,
+    retries: u32,
 }
 
 impl Machine {
@@ -80,6 +88,12 @@ impl Machine {
             log: Vec::new(),
             list_errno: None,
             lists: 0,
+            log_records: 0,
+            log_reads: 0,
+            steps: "",
+            step_reads: 0,
+            retry: 0,
+            retries: 0,
         }
     }
 
@@ -252,6 +266,33 @@ impl System for Machine {
         count as i64
     }
 
+    fn driver_info(&mut self, out: &mut [u8]) -> i64 {
+        out[12] = 3;
+        sys::DRIVER_INFO_ENTRY_SIZE as i64
+    }
+
+    fn log_read(&mut self, number: u32, out: &mut [u8; 512]) -> i64 {
+        self.log_reads += 1;
+        if number >= self.log_records {
+            return sys::EINVAL;
+        }
+        out[..8].copy_from_slice(b"RLOGv1\0\0");
+        out[8..10].copy_from_slice(&(number as u16).to_le_bytes());
+        out[24] = b'x';
+        512
+    }
+
+    fn steplog_read(&mut self, out: &mut [u8]) -> i64 {
+        self.step_reads += 1;
+        out[..self.steps.len()].copy_from_slice(self.steps.as_bytes());
+        self.steps.len() as i64
+    }
+
+    fn driver_retry(&mut self) -> i64 {
+        self.retries += 1;
+        self.retry
+    }
+
     fn time(&mut self) -> i64 {
         self.clock
     }
@@ -409,6 +450,15 @@ impl Desk {
         assert_eq!(self.machine.program("A").keys.last(), Some(&b'k'.into()));
         assert_eq!(self.shell.notice(), None);
     }
+}
+
+/// `P` and each number.
+fn names(numbers: impl Iterator<Item = usize>) -> Vec<&'static str> {
+    numbers.map(|n| &*format!("P{n}").leak()).collect()
+}
+
+fn good(names: &[&'static str]) -> Vec<(&'static str, Behaviour)> {
+    names.iter().map(|name| (*name, Good)).collect()
 }
 
 fn named(name: &str) -> Name {
@@ -637,17 +687,53 @@ fn a_refused_program_leaves_the_screen_as_it_was() {
 
 #[test]
 fn a_full_strip_opens_nothing() {
-    let names = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
-    let mut desk = Desk::new(&names.map(|name| (name, Good)));
-    for name in names {
+    let names = names(0..=MAX_TABS);
+    let mut desk = Desk::new(&good(&names));
+    for name in &names {
         desk.open(name);
     }
-    assert_eq!(desk.tabs().len(), 8);
-    assert_eq!(desk.machine.programs.len(), 8);
+    assert_eq!(desk.tabs().len(), MAX_TABS);
+    assert_eq!(desk.machine.programs.len(), MAX_TABS);
+    let last = named(names[MAX_TABS]);
     assert_eq!(
         desk.shell.notice(),
-        Some(Notice::Refused(named("I"), sys::EAGAIN))
+        Some(Notice::Refused(last, sys::EAGAIN))
     );
+    // Every one of them answers, and all end.
+    for _ in 0..MAX_TABS {
+        desk.key(sys::KEY_TAB);
+    }
+    assert!(desk.machine.programs.iter().all(|p| p.shows == 2));
+    while !desk.shell.tabs().is_empty() {
+        desk.press(Target::Strip(Hit::Close(0)));
+    }
+    assert!(desk.machine.programs.iter().all(|p| p.reaped));
+}
+
+/// More programs than rows: the last row shows the others, and the menu opens
+/// where the active program is.
+#[test]
+fn a_long_menu_has_pages() {
+    let mut desk = Desk::new(&good(&names(10..50)));
+    desk.press(Target::Strip(Hit::Plus));
+    assert_eq!((desk.shell.menu_rows(), desk.shell.menu()), (16, Some(0)));
+    desk.press(Target::MenuRow(15));
+    assert_eq!(desk.shell.menu_view(), Some((1, 0)));
+    assert!(desk.machine.menu_window && desk.tabs().is_empty());
+    desk.press(Target::MenuRow(4));
+    assert_eq!(desk.tabs(), ["P29"]);
+    desk.press(Target::Strip(Hit::Plus));
+    assert_eq!(desk.shell.menu_view(), Some((1, 4)));
+    // With the keys, to the last page and round to the first.
+    for page in [2, 0] {
+        desk.key(sys::KEY_END);
+        desk.key(sys::KEY_ENTER);
+        assert_eq!(desk.shell.menu_view(), Some((page, 0)));
+    }
+    desk.key(b'2'.into());
+    assert_eq!(desk.tabs(), ["P29", "P11"]);
+    desk.press(Target::Strip(Hit::Page(0)));
+    assert_eq!(desk.active().as_deref(), Some("P29"));
 }
 
 #[test]
@@ -1220,23 +1306,23 @@ fn a_process_that_never_ends_is_said_once_and_left_behind() {
 /// remember one more.
 #[test]
 fn closing_and_opening_quickly_loses_no_process() {
-    let names = ["A", "B", "C", "D", "E", "F", "G", "H"];
-    let mut desk = Desk::new(&names.map(|name| (name, Good)));
+    let names = names(0..MAX_TABS);
+    let mut desk = Desk::new(&good(&names));
     desk.machine.dying_turns = 30;
-    for name in names {
+    for name in &names {
         desk.open(name);
     }
     for _ in 0..names.len() {
         desk.click(Target::Strip(Hit::Close(0)));
     }
-    desk.ask("A");
+    desk.ask("P0");
     assert_eq!(
         desk.shell.notice(),
-        Some(Notice::Refused(named("A"), sys::EAGAIN))
+        Some(Notice::Refused(named("P0"), sys::EAGAIN))
     );
     desk.rest();
-    desk.open("A");
-    assert_eq!(desk.tabs(), ["A"]);
+    desk.open("P0");
+    assert_eq!(desk.tabs(), ["P0"]);
 }
 
 /// Late, repeated and invented answers during a switch.
@@ -1296,6 +1382,18 @@ fn a_flood_of_messages_does_not_hold_the_shell() {
         }
         fn send(&mut self, pid: u32, message: &[u8]) -> i64 {
             self.0.send(pid, message)
+        }
+        fn driver_info(&mut self, out: &mut [u8]) -> i64 {
+            self.0.driver_info(out)
+        }
+        fn log_read(&mut self, number: u32, out: &mut [u8; 512]) -> i64 {
+            self.0.log_read(number, out)
+        }
+        fn steplog_read(&mut self, out: &mut [u8]) -> i64 {
+            self.0.steplog_read(out)
+        }
+        fn driver_retry(&mut self) -> i64 {
+            self.0.driver_retry()
         }
         fn time(&mut self) -> i64 {
             self.0.time()
@@ -1501,4 +1599,149 @@ fn a_program_that_shows_and_ends_at_once_never_opened() {
     desk.rest();
     assert_eq!(desk.machine.take_log(), ["desktop: X crashed"]);
     assert_eq!(desk.active().as_deref(), Some("A"));
+}
+
+fn open_settings(desk: &mut Desk) {
+    desk.click(Target::Strip(Hit::System));
+    desk.click(Target::MenuRow(2));
+    desk.turns(10);
+}
+
+#[test]
+fn the_square_opens_and_closes_its_own_menu() {
+    let mut desk = Desk::new(&[("A", Good)]);
+    desk.press(Target::Strip(Hit::System));
+    assert_eq!(desk.shell.menu_kind(), Some(MenuKind::System));
+    assert_eq!((desk.shell.menu_rows(), desk.machine.lists), (3, 0));
+    desk.press(Target::Strip(Hit::Plus));
+    assert_eq!(desk.shell.menu_kind(), Some(MenuKind::Programs));
+    desk.press(Target::Strip(Hit::System));
+    assert_eq!(desk.shell.menu_kind(), Some(MenuKind::System));
+    desk.press(Target::Strip(Hit::System));
+    assert_eq!(desk.shell.menu_kind(), None);
+}
+
+#[test]
+fn power_off_and_suspend_say_that_they_are_not_available() {
+    let mut desk = Desk::new(&[("A", Good)]);
+    desk.open("A");
+    for (row, item) in [(0, SystemItem::PowerOff), (1, SystemItem::Suspend)] {
+        desk.press(Target::Strip(Hit::System));
+        desk.press(Target::MenuRow(row));
+        assert_eq!(desk.shell.notice(), Some(Notice::Unavailable(item)));
+        assert!(desk.shell.settings().is_none());
+    }
+    assert_eq!(desk.active().as_deref(), Some("A"));
+}
+
+/// The settings are below every program's window, so there must be none.
+#[test]
+fn the_settings_hide_the_program_and_give_it_back() {
+    let mut desk = Desk::new(&[("A", Good), ("B", Good)]);
+    desk.open("A");
+    open_settings(&mut desk);
+    assert!(desk.shell.settings().is_some() && desk.machine.on_screen().is_empty());
+    desk.type_key(b'k'.into());
+    desk.key(sys::KEY_ESC);
+    assert!(desk.shell.settings().is_none());
+    assert_eq!(desk.machine.on_screen(), ["A"]);
+    assert!(desk.machine.program("A").keys.is_empty());
+
+    open_settings(&mut desk);
+    desk.press(Target::Settings(settings::Hit::Close));
+    assert_eq!(desk.machine.on_screen(), ["A"]);
+    open_settings(&mut desk);
+    desk.press(Target::Strip(Hit::Tab(0)));
+    assert_eq!(desk.machine.on_screen(), ["A"]);
+    open_settings(&mut desk);
+    desk.open("B");
+    assert_eq!(desk.machine.on_screen(), ["B"]);
+}
+
+#[test]
+fn the_switches_stay_when_the_settings_close() {
+    let mut desk = Desk::new(&[]);
+    open_settings(&mut desk);
+    assert!(!desk.shell.settings().unwrap().ssh());
+    desk.click(Target::Settings(settings::Hit::Switch));
+    desk.type_key(sys::KEY_ESC);
+    open_settings(&mut desk);
+    assert!(desk.shell.settings().unwrap().ssh());
+    desk.type_key(sys::KEY_DOWN);
+    let settings = desk.shell.settings().unwrap();
+    assert_eq!(settings.section(), Section::Drivers);
+    assert_eq!(settings.devices().all()[0].state(), "sin driver");
+}
+
+#[test]
+fn the_log_is_read_only_while_it_is_in_sight_and_on() {
+    let mut desk = Desk::new(&[]);
+    desk.machine.log_records = 30;
+    open_settings(&mut desk);
+    let logs = Target::Settings(settings::Hit::Section(Section::Logs));
+    desk.click(logs);
+    desk.turns(200);
+    assert_eq!(desk.machine.log_reads, 0);
+    desk.click(Target::Settings(settings::Hit::Switch));
+    desk.turns(10);
+    assert_eq!(desk.shell.settings().unwrap().log().next(), 30);
+    let reads = desk.machine.log_reads;
+    desk.turns(30);
+    assert_eq!(desk.machine.log_reads, reads, "not at every turn");
+    desk.machine.log_records = 31;
+    desk.turns(60);
+    assert_eq!(desk.shell.settings().unwrap().log().next(), 31);
+    desk.type_key(sys::KEY_ESC);
+    let reads = desk.machine.log_reads;
+    desk.turns(200);
+    assert_eq!(desk.machine.log_reads, reads);
+}
+
+#[test]
+fn what_the_system_does_is_read_twice_a_second() {
+    let mut desk = Desk::new(&[("A", Good)]);
+    desk.turn();
+    assert!(desk.shell.steps().is_empty());
+    desk.open("A");
+    desk.machine.steps = "listo    uno\n";
+    let before = desk.machine.step_reads;
+    desk.turns(200);
+    let reads = desk.machine.step_reads - before;
+    assert!((3..=4).contains(&reads), "{reads} in 2 s");
+    assert_eq!(desk.shell.steps().lines()[0].text(), "uno");
+    assert_eq!(desk.machine.on_screen(), ["A"]);
+
+    // Only news is painted.
+    for _ in 0..200 {
+        desk.shell.poll(&mut desk.machine);
+        desk.machine.clock += 10;
+        desk.shell.programs_ran();
+        assert!(!desk.shell.take_changed());
+    }
+}
+
+#[test]
+fn trying_again_says_what_came_of_it() {
+    let mut desk = Desk::new(&[("A", Good)]);
+    desk.machine.steps = "error    uno\n";
+    desk.open("A");
+    assert!(desk.shell.steps().can_retry());
+    desk.machine.retry = sys::EAGAIN;
+    desk.press(Target::Retry);
+    assert_eq!(desk.shell.notice(), Some(Notice::CannotRetry));
+
+    desk.machine.retry = 0;
+    desk.press(Target::Retry);
+    assert_eq!(desk.shell.notice(), Some(Notice::Retrying));
+    desk.machine.steps = "error    uno\nen curso dos\n";
+    desk.turns(40);
+    assert_eq!(desk.shell.notice(), Some(Notice::Retrying), "to be read");
+    desk.turns(40);
+    assert_eq!(desk.shell.notice(), None, "the panel says it");
+
+    // A click that closes a menu does nothing else.
+    desk.press(Target::Strip(Hit::System));
+    desk.press(Target::Retry);
+    assert_eq!(desk.machine.retries, 2);
+    assert_eq!(desk.machine.on_screen(), ["A"]);
 }

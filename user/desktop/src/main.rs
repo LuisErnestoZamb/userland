@@ -65,6 +65,23 @@ impl System for Machine {
         sys::ipc_recv(out)
     }
 
+    fn driver_info(&mut self, out: &mut [u8]) -> i64 {
+        let mut count = 0;
+        sys::driver_info(out, &mut count)
+    }
+
+    fn log_read(&mut self, number: u32, out: &mut [u8; 512]) -> i64 {
+        sys::log_read(number, out)
+    }
+
+    fn steplog_read(&mut self, out: &mut [u8]) -> i64 {
+        sys::steplog_read(out)
+    }
+
+    fn driver_retry(&mut self) -> i64 {
+        sys::driver_retry()
+    }
+
     fn time(&mut self) -> i64 {
         sys::time()
     }
@@ -129,8 +146,9 @@ struct Desktop {
     pointer: Pointer,
     /// What the strip on the screen was painted with.
     painted_hover: Option<Hit>,
-    /// The selected row that the menu on the screen was painted with.
-    painted_row: Option<usize>,
+    /// The page and the selected row that the menu on the screen was painted
+    /// with.
+    painted_row: Option<(usize, usize)>,
 }
 
 impl Desktop {
@@ -186,9 +204,9 @@ impl Desktop {
                 fatal("cannot paint", errno);
             }
         }
-        let row = self.shell.menu();
+        let row = self.shell.menu_view();
         let shown = self.machine.menu.as_ref().is_some_and(Pane::is_shown);
-        if let Some(selected) = row
+        if let Some((_, selected)) = row
             && (!shown || row != self.painted_row)
             && let Err(errno) = self.paint_menu(selected)
         {
@@ -201,7 +219,7 @@ impl Desktop {
     fn paint_menu(&mut self, selected: usize) -> Result<(), i64> {
         let place = view::menu(&self.shell, self.size);
         let at = place.frame.origin;
-        let rows = self.shell.programs().len();
+        let rows = place.room();
         if let Some(rows) = self.machine.menu_surface.replace(rows) {
             // First, because both together are more than the kernel gives.
             self.machine.menu = None;
@@ -278,6 +296,9 @@ pub extern "C" fn main() -> ! {
     if sys::console_dims().is_none() {
         sys::write_str("FATAL: desktop: no VGA console\n");
         sys::exit(1);
+    }
+    if cfg!(feature = "lane-drivers") {
+        sys::write_str("lane: the menu lists DRIVERS\n");
     }
     let mut desktop = Desktop::new();
     desktop.paint();

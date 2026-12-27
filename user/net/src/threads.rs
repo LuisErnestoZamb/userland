@@ -92,6 +92,62 @@ extern "C" fn worker(tls_base: u64) -> ! {
     sys::thread_exit(WORKER_EXIT);
 }
 
+extern "C" fn ends_soon(_: u64) -> ! {
+    let _ = sys::clock_sleep_until(sys::clock_monotonic_ns().saturating_add(50_000_000));
+    sys::thread_exit(0)
+}
+
+extern "C" fn joins_and_wakes(tid: u64) -> ! {
+    let mut code = -1i64;
+    let joined = sys::thread_join(tid as u32, &mut code);
+    write(
+        STAGE,
+        if joined == 0 {
+            STAGE_HANDOFF
+        } else {
+            STAGE_EMPTY
+        },
+    );
+    write(WORD, FUTEX_VALUE);
+    let _ = sys::futex_wake(cell(WORD), 1);
+    sys::thread_exit(0)
+}
+
+/// One thread joins another, and main waits without a limit for the first of
+/// them. The end of the other wakes both, main first, which slept first: the one
+/// that joined can go on then, so main must sleep again and not give up.
+fn prove_an_end_wakes_who_can_go_on() {
+    const ROOM: usize = TLS_BYTES + STACK_BYTES;
+    let start = |entry: extern "C" fn(u64) -> !, arg: u64| {
+        let Ok(room) = sys::mmap(ROOM) else {
+            die(b"waiter mapping refused")
+        };
+        let base = room.as_ptr() as u64;
+        let entry = entry as *const () as usize as u64;
+        let tid = sys::thread_create(entry, arg, base + ROOM as u64, base);
+        expect(tid > 0, b"waiter thread refused");
+        (tid as u32, room)
+    };
+    write(STAGE, STAGE_EMPTY);
+    write(WORD, 0);
+    let (ends, ends_room) = start(ends_soon, 0);
+    let (joins, joins_room) = start(joins_and_wakes, u64::from(ends));
+    expect(
+        sys::futex_wait(cell(WORD), 0, 0) == 0,
+        b"futex wait gave up beside a thread that could go on",
+    );
+    expect(read(WORD) == FUTEX_VALUE, b"futex wait ended early");
+    expect(read(STAGE) == STAGE_HANDOFF, b"join beside a futex wait");
+    let mut code = -1i64;
+    expect(
+        sys::thread_join(joins, &mut code) == 0 && code == 0,
+        b"waiter join",
+    );
+    for room in [ends_room, joins_room] {
+        expect(sys::munmap(room, ROOM) == 0, b"waiter unmap");
+    }
+}
+
 pub fn prove() {
     expect(sys::tls_set(0) == sys::EINVAL, b"zero TLS base accepted");
     expect(
@@ -192,6 +248,7 @@ pub fn prove() {
         b"worker stack unmap",
     );
     expect(sys::munmap(worker_tls, TLS_BYTES) == 0, b"worker TLS unmap");
+    prove_an_end_wakes_who_can_go_on();
     sys::write_str("USER_THREAD_OK\n");
 
     // No runnable sibling remains: the finite path must reach EAGAIN, while

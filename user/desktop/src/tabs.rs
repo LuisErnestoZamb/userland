@@ -19,11 +19,21 @@ pub struct Tab {
 }
 
 /// Empty at start. While there is any tab, one of them is the active one.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Tabs {
     tabs: [Option<Tab>; MAX_TABS],
     count: usize,
     active: usize,
+}
+
+impl Default for Tabs {
+    fn default() -> Self {
+        Tabs {
+            tabs: [None; MAX_TABS],
+            count: 0,
+            active: 0,
+        }
+    }
 }
 
 impl Tabs {
