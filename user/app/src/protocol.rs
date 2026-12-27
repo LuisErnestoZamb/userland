@@ -7,12 +7,14 @@
 //! | `S` show | `pid:u32 x:u16 y:u16 w:u16 h:u16` |
 //! | `H` hide | — |
 //! | `K` key | `key:i32`, a `userlib` key code |
+//! | `F` answer to `a` | `folder:u8 place:u8 errno:i32` |
 //!
 //! | To the shell | Bytes after the opcode |
 //! |---|---|
 //! | `s` shown | `pid:u32` |
 //! | `h` hidden | `pid:u32` |
 //! | `f` could not start | `pid:u32 errno:i32` |
+//! | `a` asks for a folder | `pid:u32 folder:u8` |
 //!
 //! IPC does not say who sent a message, so every message to the shell carries
 //! its sender's pid. No syscall tells a process its own pid; the show message
@@ -33,6 +35,29 @@ pub struct Client {
     pub height: u16,
 }
 
+/// A folder of the person that a program may ask for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Folder {
+    Documents,
+    Downloads,
+}
+
+impl Folder {
+    const ALL: [Folder; 2] = [Folder::Documents, Folder::Downloads];
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        Folder::ALL.get(usize::from(byte)).copied()
+    }
+
+    /// Where it may be; the first one that exists is the folder.
+    pub fn places(self) -> &'static [&'static str] {
+        match self {
+            Folder::Documents => &["/DOCUMENTS", "/DOC"],
+            Folder::Downloads => &["/DOWNLOADS"],
+        }
+    }
+}
+
 /// From the shell to a program.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToApp {
@@ -45,6 +70,13 @@ pub enum ToApp {
     /// Close the window; the program goes on without it.
     Hide,
     Key(i32),
+    /// The answer to [`ToShell::Ask`]. With `errno` 0 the program may use the
+    /// folder, which is at `place` of [`Folder::places`], until it ends.
+    Folder {
+        folder: Folder,
+        place: u8,
+        errno: i32,
+    },
 }
 
 /// From the program `pid` to the shell.
@@ -56,6 +88,8 @@ pub enum ToShell {
     Hidden { pid: u32 },
     /// The program could not start, and exits with code 0.
     Failed { pid: u32, errno: i32 },
+    /// The program wants to use a folder; the shell asks the person.
+    Ask { pid: u32, folder: Folder },
 }
 
 /// One encoded message.
@@ -106,6 +140,7 @@ impl Message for ToApp {
             b'S' => Some(MESSAGE_CAP),
             b'H' => Some(1),
             b'K' => Some(5),
+            b'F' => Some(7),
             _ => None,
         }
     }
@@ -123,6 +158,11 @@ impl Message for ToApp {
             }),
             b'H' => Some(ToApp::Hide),
             b'K' => Some(ToApp::Key(i32::from_le_bytes(word(bytes, 1)?))),
+            b'F' => Some(ToApp::Folder {
+                folder: Folder::from_byte(*bytes.get(1)?)?,
+                place: *bytes.get(2)?,
+                errno: i32::from_le_bytes(word(bytes, 3)?),
+            }),
             _ => None,
         }
     }
@@ -137,6 +177,13 @@ impl Message for ToApp {
                 .with(&client.height.to_le_bytes()),
             ToApp::Hide => Encoded::new(b'H'),
             ToApp::Key(key) => Encoded::new(b'K').with(&key.to_le_bytes()),
+            ToApp::Folder {
+                folder,
+                place,
+                errno,
+            } => Encoded::new(b'F')
+                .with(&[folder as u8, place])
+                .with(&errno.to_le_bytes()),
         }
     }
 }
@@ -146,6 +193,7 @@ impl Message for ToShell {
         match opcode {
             b's' | b'h' => Some(5),
             b'f' => Some(9),
+            b'a' => Some(6),
             _ => None,
         }
     }
@@ -159,6 +207,10 @@ impl Message for ToShell {
                 pid,
                 errno: i32::from_le_bytes(word(bytes, 5)?),
             }),
+            b'a' => Some(ToShell::Ask {
+                pid,
+                folder: Folder::from_byte(*bytes.get(5)?)?,
+            }),
             _ => None,
         }
     }
@@ -170,6 +222,9 @@ impl Message for ToShell {
             ToShell::Failed { pid, errno } => Encoded::new(b'f')
                 .with(&pid.to_le_bytes())
                 .with(&errno.to_le_bytes()),
+            ToShell::Ask { pid, folder } => Encoded::new(b'a')
+                .with(&pid.to_le_bytes())
+                .with(&[folder as u8]),
         }
     }
 }
@@ -304,6 +359,24 @@ mod tests {
             TO_SHELL[2].encode().as_bytes(),
             [b'f', 7, 0, 0, 0, 0xF4, 0xFF, 0xFF, 0xFF]
         );
+    }
+
+    #[test]
+    fn asking_for_a_folder_and_the_answer_survive_the_wire() {
+        for (byte, folder) in (0u8..).zip(Folder::ALL) {
+            let ask = ToShell::Ask { pid: 7, folder };
+            assert_eq!(ask.encode().as_bytes(), [b'a', 7, 0, 0, 0, byte]);
+            assert_eq!(ToShell::decode(ask.encode().as_bytes()), Some(ask));
+            let answer = ToApp::Folder {
+                folder,
+                place: 1,
+                errno: -13,
+            };
+            let bytes = answer.encode();
+            assert_eq!(bytes.as_bytes(), [b'F', byte, 1, 0xF3, 0xFF, 0xFF, 0xFF]);
+            assert_eq!(ToApp::decode(bytes.as_bytes()), Some(answer));
+        }
+        assert_eq!(ToShell::decode(&[b'a', 7, 0, 0, 0, 2]), None);
     }
 
     #[test]

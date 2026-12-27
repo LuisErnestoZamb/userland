@@ -542,6 +542,7 @@ fn git_proof() {
 
     let pid = sys::spawn(IMAGE_PATH, ARGV);
     expect(pid > 0, b"Spawn /GIT.ELF");
+    grant_echo(pid as u32);
     expect(wait_blocking(pid as u32) == 0, b"Waitpid child status");
     expect(
         wait_blocking(pid as u32) == sys::EINVAL,
@@ -564,6 +565,11 @@ fn git_proof() {
     git_net_proof();
 }
 
+/// A program that another one starts may use no file until it is given one.
+fn grant_echo(pid: u32) {
+    expect(sys::fs_grant(pid, ECHO_PATH) == 0, b"FsGrant /GIT.ECHO");
+}
+
 /// Second spawn: two live PID-owned connections, bidirectional foreign-PID
 /// denial, coordinated teardown, then close/replacement generation checks.
 fn git_net_proof() {
@@ -571,6 +577,7 @@ fn git_net_proof() {
     send_request(first, PARENT_REQUEST);
     let pid = sys::spawn(IMAGE_PATH, ARGV_NET);
     expect(pid > 0, b"Spawn /GIT.ELF");
+    grant_echo(pid as u32);
     handle_buf().copy_from_slice(&first.to_le_bytes());
     expect(
         sys::ipc_send(sys::ipc_handle(pid as u32), handle_buf()) == 8,

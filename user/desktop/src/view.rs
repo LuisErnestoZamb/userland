@@ -12,6 +12,7 @@ use crate::programs::{Row, Title};
 use crate::shell::{MenuKind, Shell, Target};
 use crate::system_menu::{PowerOffItem, SystemItem};
 
+pub mod permission;
 pub mod settings;
 pub mod steps;
 
@@ -81,6 +82,12 @@ pub fn target(shell: &Shell, size: Size<Pixels>, x: i32, y: i32) -> Target {
         {
             Target::Retry
         }
+        None if let Some(button) = shell
+            .question()
+            .and_then(|_| permission::Place::new(free(shell, size)).hit(x, y)) =>
+        {
+            Target::Permission(button)
+        }
         None => shell
             .settings()
             .and_then(|state| settings::Place::new(free(shell, size)).hit(state.section(), x, y))
@@ -141,7 +148,11 @@ pub fn paint(canvas: &mut Canvas<'_>, shell: &Shell, hover: Option<Hit>) {
             let text = Text::<64>::of(format_args!("{}", Status::Opening(tab.name)));
             paint_line(canvas, panel, 0, text.as_str(), widgets::MUTED, TITLE_PX);
         }
-        Some(_) => {}
+        Some(_) => {
+            if let Some(question) = shell.question() {
+                permission::paint(canvas, &question, panel);
+            }
+        }
     }
     frame(canvas, panel);
 }

@@ -160,6 +160,12 @@ pub const NR_SSHD_STATE: u64 = 87;
 /// `kernel_log_read(seq: u64, buf: *mut u8, len: u64) -> bytes` (88): see
 /// [`kernel_log_read`].
 pub const NR_KERNEL_LOG_READ: u64 = 88;
+/// `fs_grant(pid: u64, root: *const u8, root_len: u64) -> 0` (89): see
+/// [`fs_grant`].
+pub const NR_FS_GRANT: u64 = 89;
+/// `fs_revoke(pid: u64, root: *const u8, root_len: u64) -> 0` (90): see
+/// [`fs_revoke`].
+pub const NR_FS_REVOKE: u64 = 90;
 /// Size of one driver info entry in bytes (must match kernel).
 pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
@@ -209,6 +215,8 @@ pub const PIPE_FDS_LEN: usize = 16;
 /// `Stat` record size: `size: u64 LE`, `kind: u8` (0 file / 1 dir),
 /// `flags: u8`, six reserved bytes.
 pub const STAT_LEN: usize = 16;
+/// `kind` of a directory.
+pub const KIND_DIR: u8 = 1;
 /// `flags` bit: the file is only in memory and is lost when the machine goes
 /// off.
 pub const STAT_TEMPORARY: u8 = 1;
@@ -867,6 +875,29 @@ pub fn kernel_log_read(seq: u64, out: &mut [u8]) -> i64 {
         out.as_mut_ptr() as u64,
         out.len() as u64,
     )
+}
+
+/// Let the program `pid` use the file or directory `root` and all below it,
+/// until it ends or [`fs_revoke`]. `root` has no slash at the end and at most 64
+/// bytes. A program begins with none, so it can open nothing. [`EINVAL`] when
+/// `pid` does not live or `root` is not such a path, [`ENOMEM`] when the program
+/// has 8, or [`EPERM`] to every program but the desktop.
+#[inline]
+pub fn fs_grant(pid: u32, root: &[u8]) -> i64 {
+    change_roots(NR_FS_GRANT, pid, root)
+}
+
+/// Take back exactly what [`fs_grant`] gave. The files that `pid` has open stay
+/// open. [`EINVAL`] when `root` is none of its roots, or [`EPERM`] to every
+/// program but the desktop.
+#[inline]
+pub fn fs_revoke(pid: u32, root: &[u8]) -> i64 {
+    change_roots(NR_FS_REVOKE, pid, root)
+}
+
+#[inline]
+fn change_roots(nr: u64, pid: u32, root: &[u8]) -> i64 {
+    arch::syscall3(nr, pid.into(), root.as_ptr() as u64, root.len() as u64)
 }
 
 /// Replace the global clipboard selection with `bytes` (`74`). Returns `0` on

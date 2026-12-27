@@ -1,16 +1,17 @@
 //! TESTAPP.ELF: what the test lanes prove from inside a tab. It is never on
 //! the image for people.
 //!
-//! It opens `/NOTES.TXT` and shows its first line. The keys, by their name in
+//! It opens `NOTES.TXT` of its own files, `/APP/<name>`, and shows its first
+//! line; a new one begins with "reemplazo user editor". The keys, by their name in
 //! QEMU's `sendkey`:
 //!
 //! | Key | `sendkey` | What it does | Line on the serial port |
 //! |---|---|---|---|
 //! | printable | `a`, `spc`, … | inserts it after what was typed so far, before the text that the file had | — |
-//! | Enter | `ret` | saves `/NOTES.TXT` and reads it again | `testapp: saved /NOTES.TXT readback=ok` |
-//! | Home | `home` | writes `/NOTES.TXT` and leaves it open | `testapp: left open /NOTES.TXT` |
-//! | Left | `left` | drops what was typed and saves the shorter file (`O_TRUNC`) | `testapp: shortened /NOTES.TXT readback=ok` |
-//! | Up | `up` | renames `/HELLO.TXT` over `/DOC/README.TXT` | `testapp: renamed /HELLO.TXT to /DOC/README.TXT` |
+//! | Enter | `ret` | saves `/APP/TESTAPP/NOTES.TXT` and reads it again | `testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok` |
+//! | Home | `home` | writes `/APP/TESTAPP/NOTES.TXT` and leaves it open | `testapp: left open /APP/TESTAPP/NOTES.TXT` |
+//! | Left | `left` | drops what was typed and saves the shorter file (`O_TRUNC`) | `testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok` |
+//! | Up | `up` | writes `/APP/TESTAPP/HELLO.TXT` and renames it over `/DOC/README.TXT` | `testapp: renamed /APP/TESTAPP/HELLO.TXT to /DOC/README.TXT` |
 //! | Down | `down` | deletes `/DOC/README.TXT` | `testapp: deleted /DOC/README.TXT` |
 //! | Right | `right` | opens a TCP connection to 10.0.2.2:80 and closes it | `testapp: tcp 10.0.2.2:80 connected` |
 //! | End | `end` | the same, asks for TLS on it, and answers nothing meanwhile | `testapp: tls start`, `testapp: tls errno=<n>` |
@@ -23,15 +24,18 @@
 //! | `$` | `shift-4` | starts two threads, one that sleeps 6 s and one that waits 5 s for a server, and computes for 1 s; the next time it waits for their end | `testapp: computed beside 2 threads`, `testapp: thread slept errno=0`, `testapp: thread connect errno=<n>`, `testapp: joined 11 12` |
 //! | `%` | `shift-5` | 50 times: starts a program whose four threads all wait in the kernel, and ends it | `testapp: ended 50 with waiting threads errno=0` |
 //! | `&` | `shift-7` | starts 4 programs and a thread that compute and never stop; the next time it ends them | `testapp: 4 programs and a thread compute`, `testapp: computes <which>` for each piece of work, `testapp: stopped 5` |
+//! | `(` | `shift-9` | tries what is outside its own files: see [`TestApp::outside`] | `testapp: outside read=<n> doc=<n> create=<n> unlink=<n> rename=<n> spawn=<n> roots=<n>` |
+//! | `)` | `shift-0` | asks the person for the downloads | `testapp: folder errno=<n>` |
+//! | `*` | `shift-8` | asks the person for the documents, which Up and Down need | `testapp: folder /DOC errno=0` |
 //!
 //! The desktop ends a program that does not answer in 2 s, so the end line of
 //! PgDn or PgUp comes only if nobody leaves the tab before.
 //!
 //! Left proves something only when the saved file has typed text in it: type,
 //! press Enter, then Left. Otherwise it changes nothing and says
-//! `testapp: nothing to shorten in /NOTES.TXT`. If the file could not be read
+//! `testapp: nothing to shorten in /APP/TESTAPP/NOTES.TXT`. If the file could not be read
 //! whole at the start, Enter and Left save nothing and say
-//! `testapp: not saving /NOTES.TXT, it was not read whole`.
+//! `testapp: not saving /APP/TESTAPP/NOTES.TXT, it was not read whole`.
 //!
 //! Printable keys and Enter also work on the serial port. When something fails
 //! the line ends in ` errno=<n>`, or in `readback=differs`. After a save that
@@ -46,7 +50,7 @@ mod threads;
 
 use core::sync::atomic::Ordering;
 
-use user_app::protocol::{Message, ToApp};
+use user_app::protocol::{Folder, Message, ToApp};
 use user_app::{App, Text};
 use user_gpui::text::{BODY_PX, LINE_HEIGHT, TITLE_PX};
 use user_gpui::{Canvas, Pixels, Point, Rgba, px, widgets};
@@ -58,8 +62,9 @@ use threads::Worker;
 #[cfg(target_os = "none")]
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
-const NOTES: &str = "/NOTES.TXT";
-const HELLO: &str = "/HELLO.TXT";
+/// What a new `NOTES.TXT` begins with, and what is written in `HELLO.TXT`.
+const NEW_NOTES: &[u8] = b"reemplazo user editor\n";
+const NEW_HELLO: &[u8] = b"hello from the userland volume\n";
 const README: &str = "/DOC/README.TXT";
 const HOST: [u8; 4] = [10, 0, 2, 2];
 const PORT: u16 = 80;
@@ -70,6 +75,7 @@ const SLEEP_NS: i64 = 10_000_000_000;
 const STARTED_NS: i64 = 200_000_000;
 
 type Line = Text<96>;
+type Path = Text<24>;
 
 /// Places for processes in the kernel, and more numbers than any lane gives to
 /// one of them.
@@ -112,6 +118,11 @@ struct Attack {
 
 struct TestApp {
     notes: Notes,
+    /// Its two files.
+    notes_path: Path,
+    hello_path: Path,
+    /// To ask for in the next turn.
+    wanted: Option<Folder>,
     /// The last line sent to the serial port.
     status: Line,
     /// The last answers of the attack that goes on, and when it was tried.
@@ -128,6 +139,18 @@ struct TestApp {
 /// A negative answer of the kernel as an error.
 fn check(result: i64) -> Result<i64, i64> {
     if result < 0 { Err(result) } else { Ok(result) }
+}
+
+/// One of the program's own files. The lanes also run it under other names.
+fn own_file(file: &str) -> Path {
+    let mut args = [0; 256];
+    let len = usize::try_from(sys::proc_args(&mut args)).unwrap_or(0);
+    // Eight bytes, the sixth is `argc`, and two for each argument come before.
+    let start = 8 + 2 * usize::from(args[5]);
+    let strings = args[..len.min(args.len())].get(start..).unwrap_or(&[]);
+    let name = strings.split(|byte| *byte == 0).next().unwrap_or(&[]);
+    let name = core::str::from_utf8(name).unwrap_or("");
+    Path::of(format_args!("/APP/{name}/{file}"))
 }
 
 /// Read a file through a descriptor of its own, piece by piece.
@@ -179,6 +202,9 @@ impl TestApp {
     fn open() -> Self {
         let mut app = TestApp {
             notes: Notes::default(),
+            notes_path: own_file("NOTES.TXT"),
+            hello_path: own_file("HELLO.TXT"),
+            wanted: None,
             status: Line::new(),
             attack: None,
             sleepers: [0; SLOTS as usize],
@@ -186,9 +212,16 @@ impl TestApp {
             waiter: None,
             computers: None,
         };
-        if let Err(errno) = read(NOTES, |piece| app.notes.load(piece)) {
-            app.notes.set_incomplete();
-            app.say(format_args!("testapp: cannot read {NOTES} errno={errno}"));
+        let path = app.notes_path;
+        let path = path.as_str();
+        match read(path, |piece| app.notes.load(piece)) {
+            Ok(()) => {}
+            // There is none yet.
+            Err(sys::EINVAL) => app.notes.load(NEW_NOTES),
+            Err(errno) => {
+                app.notes.set_incomplete();
+                app.say(format_args!("testapp: cannot read {path} errno={errno}"));
+            }
         }
         app
     }
@@ -200,16 +233,18 @@ impl TestApp {
     }
 
     fn save(&mut self, done: &str) {
+        let path = self.notes_path;
+        let path = path.as_str();
         if self.notes.is_incomplete() {
             return self.say(format_args!(
-                "testapp: not saving {NOTES}, it was not read whole"
+                "testapp: not saving {path}, it was not read whole"
             ));
         }
         let bytes = self.notes.bytes();
         let mut compared = 0;
         let mut same = true;
-        let result = write(NOTES, bytes).and_then(|on_disk| {
-            read(NOTES, |piece| {
+        let result = write(path, bytes).and_then(|on_disk| {
+            read(path, |piece| {
                 same &= bytes[compared.min(bytes.len())..].starts_with(piece);
                 compared += piece.len();
             })
@@ -220,35 +255,79 @@ impl TestApp {
         match result {
             Ok(on_disk) => {
                 let readback = if same { "ok" } else { "differs" };
-                self.say(format_args!("testapp: {done} {NOTES} readback={readback}"));
+                self.say(format_args!("testapp: {done} {path} readback={readback}"));
                 if !on_disk {
                     sys::write_str("testapp: files are only in memory\n");
                 }
             }
-            Err(errno) => self.say(format_args!("testapp: {done} {NOTES} errno={errno}")),
+            Err(errno) => self.say(format_args!("testapp: {done} {path} errno={errno}")),
         }
     }
 
     /// The kernel saves it when the program ends.
     fn leave_open(&mut self) {
+        let path = self.notes_path;
+        let path = path.as_str();
         if self.notes.is_incomplete() {
             return self.say(format_args!(
-                "testapp: not saving {NOTES}, it was not read whole"
+                "testapp: not saving {path}, it was not read whole"
             ));
         }
-        match write_open(NOTES, self.notes.bytes()) {
-            Ok(_) => self.say(format_args!("testapp: left open {NOTES}")),
-            Err(errno) => self.say(format_args!("testapp: left open {NOTES} errno={errno}")),
+        match write_open(path, self.notes.bytes()) {
+            Ok(_) => self.say(format_args!("testapp: left open {path}")),
+            Err(errno) => self.say(format_args!("testapp: left open {path} errno={errno}")),
         }
     }
 
     fn rename(&mut self) {
-        match sys::fs_rename(HELLO.as_bytes(), README.as_bytes()) {
-            0 => self.say(format_args!("testapp: renamed {HELLO} to {README}")),
-            errno => self.say(format_args!(
-                "testapp: renamed {HELLO} to {README} errno={errno}"
+        let hello = self.hello_path;
+        let hello = hello.as_str();
+        let renamed = write(hello, NEW_HELLO)
+            .and_then(|_| check(sys::fs_rename(hello.as_bytes(), README.as_bytes())));
+        match renamed {
+            Ok(_) => self.say(format_args!("testapp: renamed {hello} to {README}")),
+            Err(errno) => self.say(format_args!(
+                "testapp: renamed {hello} to {README} errno={errno}"
             )),
         }
+    }
+
+    /// Everything here is `EPERM` (-13), but `doc` is 0 once the person has
+    /// allowed the documents. Where there are several tries it is the first
+    /// other answer. Nothing changes while the kernel refuses.
+    fn outside(&mut self) {
+        let open = |path: &str, flags| {
+            let fd = sys::fs_open(path.as_bytes(), flags);
+            if fd > 0 { sys::fs_close(fd) } else { fd }
+        };
+        let other = |answers: &[i64]| {
+            let found = answers.iter().find(|answer| **answer != sys::EPERM);
+            found.copied().unwrap_or(sys::EPERM)
+        };
+        let read = [
+            "/NOTES.TXT",
+            "/HELLO.TXT",
+            "/APP",
+            "/APP/OTHER/X",
+            "/NOTHING",
+        ];
+        let read = other(&read.map(|path| open(path, sys::O_RDONLY)));
+        let doc = open(README, sys::O_RDONLY);
+        let create = ["/NEW.TXT", "/APP/NEW.TXT", "/APP/TESTAPP2/NEW.TXT"];
+        let create = other(&create.map(|path| open(path, sys::O_WRONLY | sys::O_CREAT)));
+        let unlink = sys::fs_unlink(b"/HELLO.TXT");
+        let own = self.notes_path;
+        let own = own.as_str().as_bytes();
+        let rename = other(&[
+            sys::fs_rename(own, b"/NEW.TXT"),
+            sys::fs_rename(b"/HELLO.TXT", own),
+        ]);
+        let spawn = sys::spawn_path(b"/NOTES.TXT", b"NOTES\0");
+        let roots = other(&[sys::fs_grant(1, b"/DOC"), sys::fs_revoke(1, b"/DOC")]);
+        self.say(format_args!(
+            "testapp: outside read={read} doc={doc} create={create} unlink={unlink} \
+             rename={rename} spawn={spawn} roots={roots}"
+        ));
     }
 
     fn delete(&mut self) {
@@ -555,6 +634,18 @@ impl App for TestApp {
         true
     }
 
+    fn wants_folder(&mut self) -> Option<Folder> {
+        self.wanted.take()
+    }
+
+    fn folder(&mut self, _: Folder, answer: Result<&'static str, i64>) -> bool {
+        match answer {
+            Ok(path) => self.say(format_args!("testapp: folder {path} errno=0")),
+            Err(errno) => self.say(format_args!("testapp: folder errno={errno}")),
+        }
+        true
+    }
+
     fn paint(&mut self, canvas: &mut Canvas<'_>) {
         canvas.clear(widgets::SUNKEN);
         let mut line = |row: i32, text: &str, ink: Rgba, size: u8| {
@@ -577,7 +668,9 @@ impl App for TestApp {
                 if self.notes.is_incomplete() || self.notes.shorten() {
                     self.save("shortened");
                 } else {
-                    self.say(format_args!("testapp: nothing to shorten in {NOTES}"));
+                    let path = self.notes_path;
+                    let path = path.as_str();
+                    self.say(format_args!("testapp: nothing to shorten in {path}"));
                 }
             }
             sys::KEY_UP => self.rename(),
@@ -607,6 +700,9 @@ impl App for TestApp {
             0x24 => self.threads(),
             0x25 => self.end_waiters(),
             0x26 => self.everybody_computes(),
+            0x28 => self.outside(),
+            0x29 => self.wanted = Some(Folder::Downloads),
+            0x2A => self.wanted = Some(Folder::Documents),
             printable @ 0x20..=0x7E => return self.notes.insert(printable as u8),
             _ => return false,
         }

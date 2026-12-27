@@ -49,6 +49,21 @@ impl System for Machine {
         sys::spawn_path(path, argv)
     }
 
+    fn fs_grant(&mut self, pid: u32, root: &[u8]) -> i64 {
+        sys::fs_grant(pid, root)
+    }
+
+    fn has_folder(&mut self, path: &[u8]) -> bool {
+        let fd = sys::fs_open(path, sys::O_RDONLY);
+        if fd < 0 {
+            return false;
+        }
+        let mut stat = [0; sys::STAT_LEN];
+        let known = sys::fs_stat(fd, &mut stat) == sys::STAT_LEN as i64;
+        let _ = sys::fs_close(fd);
+        known && stat[8] == sys::KIND_DIR
+    }
+
     fn waitpid(&mut self, pid: u32) -> i64 {
         sys::waitpid(pid, 0)
     }

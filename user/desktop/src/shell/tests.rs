@@ -37,6 +37,9 @@ struct Program {
     /// Killed, and this many turns from its end.
     dying: Option<u32>,
     reaped: bool,
+    /// What it may use, and the answers to its questions.
+    roots: Vec<String>,
+    answers: Vec<(u8, i32)>,
 }
 
 struct Machine {
@@ -73,6 +76,9 @@ struct Machine {
     step_reads: u32,
     retry: i64,
     retries: u32,
+    /// What the next grants answer, and the folders on the disk.
+    grant_errno: Option<i64>,
+    folders: Vec<&'static str>,
 }
 
 impl Machine {
@@ -105,6 +111,8 @@ impl Machine {
             step_reads: 0,
             retry: 0,
             retries: 0,
+            grant_errno: None,
+            folders: vec!["/DOC"],
         }
     }
 
@@ -155,6 +163,10 @@ impl Machine {
                 let answer = match (message, program.behaviour) {
                     (ToApp::Key(key), _) => {
                         program.keys.push(key);
+                        continue;
+                    }
+                    (ToApp::Folder { place, errno, .. }, _) => {
+                        program.answers.push((place, errno));
                         continue;
                     }
                     (ToApp::Show { .. }, Behaviour::Fails(errno)) => {
@@ -231,8 +243,27 @@ impl System for Machine {
             code: None,
             dying: None,
             reaped: false,
+            roots: Vec::new(),
+            answers: Vec::new(),
         });
         pid.into()
+    }
+
+    fn fs_grant(&mut self, pid: u32, root: &[u8]) -> i64 {
+        let root = core::str::from_utf8(root).unwrap();
+        if let Some(errno) = self.grant_errno {
+            return errno;
+        }
+        let program = self.programs.iter_mut().find(|p| p.pid == pid).unwrap();
+        if program.code.is_some() {
+            return sys::EINVAL;
+        }
+        program.roots.push(root.into());
+        0
+    }
+
+    fn has_folder(&mut self, path: &[u8]) -> bool {
+        self.folders.iter().any(|folder| folder.as_bytes() == path)
     }
 
     fn waitpid(&mut self, pid: u32) -> i64 {
@@ -1402,6 +1433,12 @@ fn a_flood_of_messages_does_not_hold_the_shell() {
         fn spawn_path(&mut self, path: &[u8], argv: &[u8]) -> i64 {
             self.0.spawn_path(path, argv)
         }
+        fn fs_grant(&mut self, pid: u32, root: &[u8]) -> i64 {
+            self.0.fs_grant(pid, root)
+        }
+        fn has_folder(&mut self, path: &[u8]) -> bool {
+            self.0.has_folder(path)
+        }
         fn waitpid(&mut self, pid: u32) -> i64 {
             self.0.waitpid(pid)
         }
@@ -1842,4 +1879,151 @@ fn trying_again_says_what_came_of_it() {
     desk.press(Target::Retry);
     assert_eq!(desk.machine.retries, 2);
     assert_eq!(desk.machine.on_screen(), ["A"]);
+}
+
+impl Desk {
+    /// A sends its question, and the desktop reads it.
+    fn asks(&mut self, name: &str, folder: Folder) {
+        let pid = pid(self, name);
+        let ask = ToShell::Ask { pid, folder };
+        self.machine.inbox.extend(ask.encode().as_bytes());
+        self.turn();
+    }
+
+    fn answers(&mut self, name: &str) -> Vec<(u8, i32)> {
+        self.rest();
+        core::mem::take(&mut self.machine.program(name).answers)
+    }
+}
+
+const NO: i32 = sys::EPERM as i32;
+
+#[test]
+fn a_program_starts_with_its_own_files_and_no_other() {
+    let mut desk = Desk::new(&[("A", Good), ("B", Good)]);
+    desk.open("A");
+    desk.open("B");
+    assert_eq!(desk.machine.program("A").roots, ["/APP/A"]);
+    assert_eq!(desk.machine.program("B").roots, ["/APP/B"]);
+}
+
+/// Without its files a program does not run, unless it has ended by itself.
+#[test]
+fn a_program_that_gets_no_files_is_ended() {
+    let mut desk = Desk::new(&[("A", Good), ("B", Good)]);
+    desk.open("A");
+    desk.machine.grant_errno = Some(sys::ENOMEM);
+    desk.ask("B");
+    desk.rest();
+    assert_eq!(desk.tabs(), ["A"]);
+    assert!(desk.shell.notice().is_some());
+    assert!(desk.machine.program("B").reaped);
+    desk.machine.grant_errno = None;
+    desk.still_works();
+}
+
+#[test]
+fn the_person_allows_a_folder_until_the_program_ends() {
+    let mut desk = Desk::new(&[("A", Good)]);
+    desk.open("A");
+    desk.asks("A", Folder::Documents);
+    let question = desk.shell.question().unwrap();
+    assert_eq!((question.selected, question.place), (Button::No, 1));
+    desk.turns(50);
+    assert!(desk.machine.on_screen().is_empty(), "nothing is above it");
+    assert_eq!(desk.machine.program("A").roots, ["/APP/A"], "not yet");
+
+    // What was being typed answers nothing, nor reaches the program.
+    for key in *b"1y s" {
+        desk.type_key(key.into());
+    }
+    desk.click(Target::Permission(Button::Always));
+    assert_eq!(desk.shell.question(), Some(question));
+    desk.type_key(sys::KEY_LEFT);
+    desk.type_key(sys::KEY_ENTER);
+    assert_eq!(desk.shell.question(), None);
+    assert_eq!(desk.answers("A"), [(1, 0)]);
+    assert_eq!(desk.machine.on_screen(), ["A"]);
+    assert_eq!(desk.machine.program("A").roots, ["/APP/A", "/DOC"]);
+    assert!(desk.machine.program("A").keys.is_empty());
+}
+
+#[test]
+fn every_other_way_out_of_the_question_is_a_no() {
+    let ways: [fn(&mut Desk); 6] = [
+        |desk| desk.type_key(sys::KEY_ENTER),
+        |desk| desk.type_key(sys::KEY_ESC),
+        |desk| desk.click(Target::Permission(Button::No)),
+        |desk| desk.click(Target::Strip(Hit::Tab(0))),
+        |desk| desk.ask("B"),
+        |desk| {
+            desk.click(Target::Strip(Hit::System));
+            desk.click(Target::MenuRow(2));
+            desk.turn();
+            desk.click(Target::Strip(Hit::Tab(1)));
+        },
+    ];
+    for (at, way) in ways.into_iter().enumerate() {
+        let mut desk = Desk::new(&[("B", Good), ("A", Good)]);
+        desk.open("B");
+        desk.open("A");
+        desk.asks("A", Folder::Documents);
+        assert!(desk.shell.question().is_some(), "{at}");
+        // It takes an answer once A has hidden its window.
+        desk.turns(3);
+        way(&mut desk);
+        assert_eq!(desk.answers("A"), [(1, NO)], "{at}");
+        assert_eq!(desk.shell.question(), None, "{at}");
+        assert_eq!(desk.machine.program("A").roots, ["/APP/A"], "{at}");
+    }
+}
+
+#[test]
+fn a_question_that_cannot_be_asked_is_answered_at_once() {
+    let mut desk = Desk::new(&[("A", Good), ("B", Good)]);
+    desk.open("A");
+    desk.open("B");
+    desk.asks("A", Folder::Documents);
+    assert_eq!(desk.shell.question(), None, "nobody looks at A");
+    assert_eq!(desk.answers("A"), [(0, sys::EAGAIN as i32)]);
+    desk.asks("B", Folder::Downloads);
+    assert_eq!(desk.answers("B"), [(0, sys::ENOENT as i32)]);
+    desk.asks("B", Folder::Documents);
+    desk.asks("B", Folder::Documents);
+    desk.turns(3);
+    desk.type_key(sys::KEY_ESC);
+    let once = [(0, sys::EAGAIN as i32), (1, NO)];
+    assert_eq!(desk.answers("B"), once);
+}
+
+/// Its answer must not reach the next program.
+#[test]
+fn the_question_goes_away_with_its_program() {
+    let mut desk = Desk::new(&[("A", Good), ("B", Good)]);
+    desk.open("B");
+    desk.open("A");
+    desk.asks("A", Folder::Documents);
+    desk.machine.end("A", 1);
+    desk.rest();
+    assert_eq!(desk.shell.question(), None);
+    assert_eq!(desk.tabs(), ["B"]);
+    assert_eq!(desk.machine.program("B").roots, ["/APP/B"]);
+    desk.still_works();
+}
+
+/// A program that stays above the question cannot have it answered.
+#[test]
+fn a_covered_question_takes_no_answer() {
+    let mut desk = Desk::new(&[("A", KeepsWindow)]);
+    desk.open("A");
+    desk.asks("A", Folder::Documents);
+    assert_eq!(desk.machine.on_screen(), ["A"]);
+    desk.type_key(sys::KEY_LEFT);
+    desk.type_key(sys::KEY_ENTER);
+    desk.click(Target::Permission(Button::Once));
+    assert_eq!(desk.shell.question().unwrap().selected, Button::No);
+    assert_eq!(desk.machine.program("A").roots, ["/APP/A"]);
+    desk.rest();
+    assert!(desk.tabs().is_empty(), "it did not hide in time");
+    assert_eq!(desk.shell.question(), None);
 }

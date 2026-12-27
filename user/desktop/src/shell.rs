@@ -18,12 +18,13 @@
 //! knows no program by name; it reads the list when a person asks for it.
 
 use user_app::Text;
-use user_app::protocol::{Client, Inbox, Message, ToApp, ToShell};
+use user_app::protocol::{Client, Folder, Inbox, Message, ToApp, ToShell};
 use user_gpui::tab_strip::{Hit, MAX_TABS};
 use userlib as sys;
 
 use crate::launcher::{self, Choice};
 use crate::notice::{Notice, Status};
+use crate::permission::{self, Button, Question};
 use crate::programs::{Name, Programs, Row};
 use crate::settings::{self, Section, Settings};
 use crate::steps::{self, Steps};
@@ -55,6 +56,10 @@ const STEPS_MS: i64 = 500;
 pub trait System {
     fn app_list(&mut self, out: &mut [u8]) -> i64;
     fn spawn_path(&mut self, path: &[u8], argv: &[u8]) -> i64;
+    /// Let `pid` use `root` and all below it until it ends.
+    fn fs_grant(&mut self, pid: u32, root: &[u8]) -> i64;
+    /// Is there a directory at `path`?
+    fn has_folder(&mut self, path: &[u8]) -> bool;
     /// `waitpid`: `EBUSY` while `pid` is alive.
     fn waitpid(&mut self, pid: u32) -> i64;
     fn kill(&mut self, pid: u32) -> i64;
@@ -82,6 +87,7 @@ pub enum Target {
     Strip(Hit),
     MenuRow(usize),
     Settings(settings::Hit),
+    Permission(Button),
     /// The button of the panel that says what the system is doing.
     Retry,
     Elsewhere,
@@ -203,6 +209,8 @@ pub struct Shell {
     settings: Settings,
     /// When the settings asked the kernel, or `None` to ask at once.
     settings_read: Option<Since>,
+    /// A program asks for a folder: see [`Self::question`].
+    question: Option<Question>,
     /// What the system is doing, and when it was read.
     steps: Steps,
     steps_read: Option<Since>,
@@ -228,6 +236,7 @@ impl Shell {
             settings_open: false,
             settings: Settings::new(),
             settings_read: None,
+            question: None,
             steps: Steps::default(),
             steps_read: None,
             notice: None,
@@ -268,6 +277,16 @@ impl Shell {
     /// What the settings window shows, while it is open.
     pub fn settings(&self) -> Option<&Settings> {
         self.settings_open.then_some(&self.settings)
+    }
+
+    /// The question on the screen. It is there only while the tab of the program
+    /// that asks is active, and no program shows its window meanwhile. It takes
+    /// no key and no click until the program has hidden its own, which is above
+    /// it and could say anything.
+    pub fn question(&self) -> Option<Question> {
+        let active = self.tabs.active().and_then(|tab| tab.pid);
+        self.question
+            .filter(|question| !self.settings_open && active == Some(question.pid))
     }
 
     pub fn steps(&self) -> &Steps {
@@ -335,6 +354,10 @@ impl Shell {
         for (pid, end) in ends.into_iter().flatten() {
             self.lose(system, pid, end);
         }
+        if self.question.is_some() && self.question().is_none() {
+            // The person went somewhere else.
+            self.answer_question(system, Button::No);
+        }
         self.reap(system);
         self.check_time(system);
         self.settle(system);
@@ -342,8 +365,9 @@ impl Shell {
         self.follow_steps(system);
     }
 
-    /// One key. A menu takes them all while it is open, and so do the settings;
-    /// Tab is always the shell's. The rest is for the active tab's program, also while its window
+    /// One key. A menu takes them all while it is open, and so do the settings
+    /// and the question about a folder; otherwise Tab is always the shell's. The
+    /// rest is for the active tab's program, also while its window
     /// is not back yet: the key goes to its inbox, behind the ones typed
     /// before. A program that is still opening takes none: Esc cancels it, and
     /// the others are dropped, because nobody saw what they would do.
@@ -361,6 +385,16 @@ impl Shell {
             } else {
                 let done = self.settings.key(system, key);
                 self.switched(done);
+            }
+        } else if let Some(mut question) = self.question() {
+            if self.screen.is_some() {
+                return;
+            }
+            let pressed = question.key(key);
+            self.question = Some(question);
+            self.changed = true;
+            if let Some(button) = pressed {
+                self.answer_question(system, button);
             }
         } else if let Some(tab) = self.tabs.active() {
             if key == sys::KEY_TAB {
@@ -411,6 +445,9 @@ impl Shell {
             }
             // A click that closed a menu does nothing else.
             Target::Settings(hit) if menu_was_open.is_none() => self.press_settings(system, hit),
+            Target::Permission(button) if menu_was_open.is_none() && self.screen.is_none() => {
+                self.answer_question(system, button);
+            }
             Target::Retry if menu_was_open.is_none() => self.retry(system),
             _ => {}
         }
@@ -720,7 +757,10 @@ impl Shell {
     /// asked last; anything else is late, repeated or invented.
     fn answer(&mut self, system: &mut impl System, message: ToShell, ends: &mut Ends) {
         let pid = match message {
-            ToShell::Shown { pid } | ToShell::Hidden { pid } | ToShell::Failed { pid, .. } => pid,
+            ToShell::Shown { pid }
+            | ToShell::Hidden { pid }
+            | ToShell::Failed { pid, .. }
+            | ToShell::Ask { pid, .. } => pid,
         };
         let Some(tab) = self.tab_of(pid) else {
             return;
@@ -732,6 +772,12 @@ impl Shell {
                 _ if tab.opened => {}
                 Some((_, end)) => *end = End::Refused(errno),
                 None => self.expel(system, tab, Why::Refused(errno)),
+            }
+            return;
+        }
+        if let ToShell::Ask { folder, .. } = message {
+            if end.is_none() {
+                self.ask_person(system, tab.name, pid, folder);
             }
             return;
         }
@@ -767,6 +813,58 @@ impl Shell {
         }
     }
 
+    /// Put the question on the screen. Only the program that the person looks at
+    /// can ask, one question at a time.
+    fn ask_person(&mut self, system: &mut impl System, name: Name, pid: u32, folder: Folder) {
+        let looked_at = self
+            .screen
+            .is_some_and(|screen| screen.pid == pid && screen.phase == Phase::Shown);
+        if !looked_at || self.question.is_some() {
+            return tell(system, pid, folder, 0, sys::EAGAIN);
+        }
+        let mut places = (0..).zip(folder.places());
+        let Some((place, _)) = places.find(|(_, path)| system.has_folder(path.as_bytes())) else {
+            return tell(system, pid, folder, 0, sys::ENOENT);
+        };
+        self.question = Some(Question {
+            pid,
+            name,
+            folder,
+            place,
+            selected: Button::No,
+        });
+        self.changed = true;
+        let title = permission::title(folder);
+        print(system, format_args!("desktop: {name} asks for {title}\n"));
+    }
+
+    fn answer_question(&mut self, system: &mut impl System, button: Button) {
+        if !button.is_available() {
+            return;
+        }
+        let Some(question) = self.question.take() else {
+            return;
+        };
+        self.changed = true;
+        let Question {
+            pid,
+            name,
+            folder,
+            place,
+            ..
+        } = question;
+        let path = folder.places()[usize::from(place)];
+        let errno = match button {
+            Button::Once => system.fs_grant(pid, path.as_bytes()),
+            _ => sys::EPERM,
+        };
+        print(
+            system,
+            format_args!("desktop: {name} and {path}: errno={errno}\n"),
+        );
+        tell(system, pid, folder, place, errno);
+    }
+
     /// End the program that has not answered in time, and say when one is slow.
     fn check_time(&mut self, system: &mut impl System) {
         let now = self.now(system);
@@ -792,7 +890,8 @@ impl Shell {
     /// Ask for the next step towards the active tab's window alone on the
     /// screen.
     fn settle(&mut self, system: &mut impl System) {
-        let wanted = self.tabs.active().filter(|_| !self.settings_open);
+        let covered = self.settings_open || self.question().is_some();
+        let wanted = self.tabs.active().filter(|_| !covered);
         if let Some(screen) = self.screen {
             let stays = wanted.is_some_and(|tab| tab.pid == Some(screen.pid));
             match screen.phase {
@@ -829,15 +928,23 @@ impl Shell {
         self.ask(system, pid, Phase::Showing);
     }
 
-    /// Start a new tab's program. It reads itself from the disk, so this does
-    /// not wait for that.
+    /// Start a new tab's program, with its own files and no other. It reads
+    /// itself from the disk, so this does not wait for that; the kernel lets it
+    /// run once it has its files.
     fn start(&mut self, system: &mut impl System, tab: Tab) -> Option<u32> {
         let (path, argv) = (tab.name.path(), tab.name.argv());
         let spawned = system.spawn_path(path.as_str().as_bytes(), argv.as_str().as_bytes());
         match u32::try_from(spawned) {
             Ok(pid) if pid != 0 => {
                 self.tabs.update(tab.id, |tab| tab.pid = Some(pid));
-                Some(pid)
+                let errno = system.fs_grant(pid, tab.name.own_files().as_str().as_bytes());
+                // One that has already ended is for the next poll.
+                if errno == 0 || errno == sys::EINVAL {
+                    return Some(pid);
+                }
+                let pid = Some(pid);
+                self.expel(system, Tab { pid, ..tab }, Why::Refused(errno));
+                None
             }
             _ => {
                 self.expel(system, tab, Why::Refused(spawned));
@@ -917,6 +1024,17 @@ fn report(system: &mut impl System, name: Name, why: Why) {
             format_args!("desktop: cannot open {name} errno={errno}\n"),
         ),
     }
+}
+
+/// Answer a program that asked for a folder. One whose inbox is full does not
+/// find out.
+fn tell(system: &mut impl System, pid: u32, folder: Folder, place: u8, errno: i64) {
+    let answer = ToApp::Folder {
+        folder,
+        place,
+        errno: errno as i32,
+    };
+    let _ = send(system, pid, answer);
 }
 
 fn send_key(system: &mut impl System, name: Name, pid: u32, key: i32) {

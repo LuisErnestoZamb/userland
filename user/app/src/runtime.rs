@@ -4,7 +4,7 @@ use user_gpui::{Canvas, tab_strip};
 use userlib as sys;
 
 use crate::pane::Pane;
-use crate::protocol::{Inbox, Message, ToApp, ToShell};
+use crate::protocol::{Folder, Inbox, Message, ToApp, ToShell};
 use crate::text::Text;
 
 /// What a program does; everything else is [`run`]'s.
@@ -21,6 +21,18 @@ pub trait App {
 
     /// Called on every turn, also while hidden. True to repaint.
     fn tick(&mut self) -> bool {
+        false
+    }
+
+    /// A folder to ask the person for, called on every turn. The program has
+    /// only its own files, in `/APP/<NAME>`; every other path is `EPERM`.
+    fn wants_folder(&mut self) -> Option<Folder> {
+        None
+    }
+
+    /// The answer: where the folder is, which the program may use until it
+    /// ends, or the errno. `EPERM` is the person's no. True to repaint.
+    fn folder(&mut self, _folder: Folder, _answer: Result<&'static str, i64>) -> bool {
         false
     }
 }
@@ -148,9 +160,23 @@ pub fn run(mut app: impl App) -> ! {
                     send(shell, ToShell::Hidden { pid });
                 }
                 ToApp::Key(key) => stale |= app.key(key),
+                ToApp::Folder {
+                    folder,
+                    place,
+                    errno,
+                } => {
+                    let answer = match folder.places().get(usize::from(place)) {
+                        Some(path) if errno == 0 => Ok(*path),
+                        _ => Err(errno.into()),
+                    };
+                    stale |= app.folder(folder, answer);
+                }
             }
         }
         stale |= app.tick();
+        if let Some(folder) = app.wants_folder() {
+            send(shell, ToShell::Ask { pid, folder });
+        }
         if stale && pane.is_shown() {
             if let Err(errno) = draw(&mut app, &mut pane) {
                 fail("cannot paint the window", errno);

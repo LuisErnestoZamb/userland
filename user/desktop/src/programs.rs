@@ -50,6 +50,11 @@ impl Name {
         Text::of(format_args!("/APPS/{self}.ELF"))
     }
 
+    /// The directory of the program's own files.
+    pub fn own_files(&self) -> Text<13> {
+        Text::of(format_args!("/APP/{self}"))
+    }
+
     /// `argv` is the name alone.
     pub fn argv(&self) -> Text<9> {
         Text::of(format_args!("{self}\0"))
@@ -191,6 +196,7 @@ mod tests {
     fn the_longest_name_fits_its_path_and_argv() {
         let name = Name::parse(b"X8664NET").unwrap();
         assert_eq!(name.path().as_str(), "/APPS/X8664NET.ELF");
+        assert_eq!(name.own_files().as_str(), "/APP/X8664NET");
         assert_eq!(name.argv().as_str(), "X8664NET\0");
         assert_eq!(name.title().as_str(), "X8664net");
     }

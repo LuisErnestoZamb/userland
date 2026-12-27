@@ -21,6 +21,12 @@ impl System for Obedient {
         self.pids += 1;
         self.pids
     }
+    fn fs_grant(&mut self, _: u32, _: &[u8]) -> i64 {
+        0
+    }
+    fn has_folder(&mut self, _: &[u8]) -> bool {
+        true
+    }
     fn waitpid(&mut self, _: u32) -> i64 {
         sys::EBUSY
     }
@@ -315,4 +321,31 @@ fn the_panel_says_what_the_system_does() {
             dump(&format!("steps-{name}-{width}.ppm"), size, pixels);
         }
     }
+}
+
+/// The question is on the desktop itself, and only its buttons take a click.
+#[test]
+fn the_question_about_a_folder_is_painted() {
+    use user_app::protocol::{Folder, Message, ToShell};
+    let (mut shell, mut system) = with_tabs(1);
+    let before = render(SIZE, |canvas| paint(canvas, &shell, None));
+    let pid = shell.tabs().active().unwrap().pid.unwrap();
+    let folder = Folder::Documents;
+    let ask = ToShell::Ask { pid, folder }.encode();
+    system.inbox.extend(ask.as_bytes());
+    shell.poll(&mut system);
+    // The program has hidden its window.
+    shell.poll(&mut system);
+    let place = permission::Place::new(free(&shell, SIZE));
+    let origin = place.buttons[0].origin;
+    let (x, y) = (origin.x.0 + 5, origin.y.0 + 5);
+    let once = Target::Permission(crate::permission::Button::Once);
+    assert_eq!(target(&shell, SIZE, x, y), once);
+    assert_eq!(target(&shell, SIZE, x, y - 20), Target::Elsewhere);
+    let asked = render(SIZE, |canvas| paint(canvas, &shell, None));
+    assert_ne!(asked, before);
+    assert!(!asked.contains(&0x00FF_00FF));
+    dump("question.ppm", SIZE, &asked);
+    shell.press(&mut system, once);
+    assert_eq!(target(&shell, SIZE, x, y), Target::Elsewhere);
 }
