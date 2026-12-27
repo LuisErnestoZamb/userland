@@ -27,7 +27,7 @@ use crate::notice::{Notice, Status};
 use crate::programs::{Name, Programs, Row};
 use crate::settings::{self, Section, Settings};
 use crate::steps::{self, Steps};
-use crate::system_menu::SystemItem;
+use crate::system_menu::{PowerOffItem, SystemItem};
 use crate::tabs::{Tab, Tabs};
 
 /// How long a program may take to start and show its first window.
@@ -45,8 +45,9 @@ const TURN_MS: i64 = 10;
 /// stops sending does not stop the shell. The inbox holds half of it.
 const INBOX_BUDGET: usize = 2 * sys::IPC_CAP;
 
-/// How often the kernel is asked for new lines of the log.
-const LOG_MS: i64 = 500;
+/// How often the kernel is asked for what the settings show: new lines of the
+/// log, or the state of the SSH server.
+const SETTINGS_MS: i64 = 500;
 /// The same for what the system is doing.
 const STEPS_MS: i64 = 500;
 
@@ -60,9 +61,12 @@ pub trait System {
     fn send(&mut self, pid: u32, message: &[u8]) -> i64;
     fn receive(&mut self, out: &mut [u8]) -> i64;
     fn driver_info(&mut self, out: &mut [u8]) -> i64;
-    fn log_read(&mut self, number: u32, out: &mut [u8; 512]) -> i64;
     fn steplog_read(&mut self, out: &mut [u8]) -> i64;
     fn driver_retry(&mut self) -> i64;
+    /// Returns only if the computer is still on.
+    fn power_off(&mut self) -> i64;
+    fn sshd_state(&mut self, op: u64) -> i64;
+    fn kernel_log_read(&mut self, seq: u64, out: &mut [u8]) -> i64;
     /// Milliseconds since boot, negative when there is no clock.
     fn time(&mut self) -> i64;
     /// A line for the serial port.
@@ -83,13 +87,15 @@ pub enum Target {
     Elsewhere,
 }
 
-/// The two menus. At most one is open.
+/// The menus. At most one is open.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuKind {
     /// The plus: what [`Shell::programs`] lists.
     Programs,
     /// The square at the top right: [`SystemItem::ALL`].
     System,
+    /// In its place, before the computer is turned off: [`PowerOffItem::ALL`].
+    PowerOff,
 }
 
 /// When something was asked, in time and in turns of the programs.
@@ -195,8 +201,8 @@ pub struct Shell {
     /// The settings window is open. No program shows its window meanwhile.
     settings_open: bool,
     settings: Settings,
-    /// When the log was read, or `None` to read it at once.
-    log_read: Option<Since>,
+    /// When the settings asked the kernel, or `None` to ask at once.
+    settings_read: Option<Since>,
     /// What the system is doing, and when it was read.
     steps: Steps,
     steps_read: Option<Since>,
@@ -221,7 +227,7 @@ impl Shell {
             page: 0,
             settings_open: false,
             settings: Settings::new(),
-            log_read: None,
+            settings_read: None,
             steps: Steps::default(),
             steps_read: None,
             notice: None,
@@ -254,6 +260,7 @@ impl Shell {
     pub fn menu_rows(&self) -> usize {
         match self.menu_kind() {
             Some(MenuKind::System) => SystemItem::ALL.len(),
+            Some(MenuKind::PowerOff) => PowerOffItem::ALL.len(),
             _ => self.programs.rows(self.page),
         }
     }
@@ -272,9 +279,9 @@ impl Shell {
         self.programs.row(self.page, row)
     }
 
-    /// What the menu shows: its page and the selected row.
-    pub fn menu_view(&self) -> Option<(usize, usize)> {
-        self.menu().map(|row| (self.page, row))
+    /// What the menu shows: which one it is, its page and the selected row.
+    pub fn menu_view(&self) -> Option<(MenuKind, usize, usize)> {
+        self.menu.map(|(kind, row)| (kind, self.page, row))
     }
 
     pub fn notice(&self) -> Option<Notice> {
@@ -331,7 +338,7 @@ impl Shell {
         self.reap(system);
         self.check_time(system);
         self.settle(system);
-        self.follow_log(system);
+        self.follow_settings(system);
         self.follow_steps(system);
     }
 
@@ -352,8 +359,8 @@ impl Shell {
             if key == sys::KEY_ESC {
                 self.close_settings();
             } else {
-                self.settings.key(system, key);
-                self.log_read = None;
+                let done = self.settings.key(system, key);
+                self.switched(done);
             }
         } else if let Some(tab) = self.tabs.active() {
             if key == sys::KEY_TAB {
@@ -395,7 +402,9 @@ impl Shell {
             Target::Strip(Hit::Plus) if menu_was_open != Some(MenuKind::Programs) => {
                 self.open_menu(system);
             }
-            Target::Strip(Hit::System) if menu_was_open != Some(MenuKind::System) => {
+            Target::Strip(Hit::System)
+                if !matches!(menu_was_open, Some(MenuKind::System | MenuKind::PowerOff)) =>
+            {
                 self.notice = None;
                 self.menu = Some((MenuKind::System, 0));
                 self.changed = true;
@@ -456,14 +465,10 @@ impl Shell {
     }
 
     fn open_row(&mut self, system: &mut impl System, row: usize) {
-        if self.menu_kind() == Some(MenuKind::System) {
-            self.close_menu(system);
-            match SystemItem::ALL.get(row) {
-                Some(SystemItem::Settings) => self.open_settings(system),
-                Some(item) => self.notice = Some(Notice::Unavailable(*item)),
-                None => {}
-            }
-            return;
+        match self.menu_kind() {
+            Some(MenuKind::System) => return self.open_system_row(system, row),
+            Some(MenuKind::PowerOff) => return self.answer_power_off(system, row),
+            _ => {}
         }
         match self.menu_row(row) {
             Some(Row::More) => {
@@ -475,6 +480,32 @@ impl Shell {
                 self.open(system, name);
             }
             None => self.close_menu(system),
+        }
+    }
+
+    fn open_system_row(&mut self, system: &mut impl System, row: usize) {
+        if SystemItem::ALL.get(row) == Some(&SystemItem::PowerOff) {
+            let safe = PowerOffItem::ALL.len() - 1;
+            self.menu = Some((MenuKind::PowerOff, safe));
+            return;
+        }
+        self.close_menu(system);
+        match SystemItem::ALL.get(row) {
+            Some(SystemItem::Settings) => self.open_settings(system),
+            Some(item) => self.notice = Some(Notice::Unavailable(*item)),
+            None => {}
+        }
+    }
+
+    fn answer_power_off(&mut self, system: &mut impl System, row: usize) {
+        match PowerOffItem::ALL.get(row) {
+            Some(PowerOffItem::Question) => {}
+            Some(PowerOffItem::Yes) => {
+                self.close_menu(system);
+                let errno = system.power_off();
+                self.notice = Some(Notice::CannotPowerOff(errno));
+            }
+            Some(PowerOffItem::No) | None => self.close_menu(system),
         }
     }
 
@@ -494,7 +525,7 @@ impl Shell {
 
     fn show_section(&mut self, system: &mut impl System, section: Section) {
         self.settings.show(system, section);
-        self.log_read = None;
+        self.settings_read = None;
     }
 
     fn press_settings(&mut self, system: &mut impl System, hit: settings::Hit) {
@@ -502,29 +533,39 @@ impl Shell {
         match hit {
             settings::Hit::Section(section) => self.show_section(system, section),
             settings::Hit::Switch => {
-                self.settings.toggle();
-                self.log_read = None;
+                let done = self.settings.toggle(system);
+                self.switched(done);
             }
             settings::Hit::Close => self.close_settings(),
             settings::Hit::Inside => {}
         }
     }
 
-    /// Read the new lines of the log while they are in sight, a few at a time.
-    /// It is the one step that may wait for the disk, and only a person who
-    /// turned it on has it.
-    fn follow_log(&mut self, system: &mut impl System) {
-        if !self.settings_open || !self.settings.wants_log() {
+    /// A switch may have moved in the settings.
+    fn switched(&mut self, done: Result<(), i64>) {
+        if let Err(errno) = done {
+            self.notice = Some(Notice::CannotSwitchSsh(errno));
+        } else if let Some(Notice::CannotSwitchSsh(_)) = self.notice {
+            self.notice = None;
+        }
+        self.settings_read = None;
+    }
+
+    /// Ask for what the settings show, while it is in sight. The log only once
+    /// the person turned it on.
+    fn follow_settings(&mut self, system: &mut impl System) {
+        if !self.settings_open || !self.settings.is_live() {
             return;
         }
         let now = self.now(system);
-        if self.log_read.is_some_and(|last| !last.is_over(now, LOG_MS)) {
+        if self
+            .settings_read
+            .is_some_and(|last| !last.is_over(now, SETTINGS_MS))
+        {
             return;
         }
-        let before = self.settings.log().next();
-        let more = self.settings.read_log(system);
-        self.log_read = (!more).then_some(now);
-        self.changed |= self.settings.log().next() != before;
+        self.settings_read = Some(now);
+        self.changed |= self.settings.refresh(system);
     }
 
     /// Read what the system is doing, whatever is on the screen: the panel is

@@ -8,6 +8,7 @@ struct Obedient {
     pids: i64,
     inbox: Vec<u8>,
     steps: &'static str,
+    ssh_stopped: bool,
 }
 
 impl System for Obedient {
@@ -46,8 +47,35 @@ impl System for Obedient {
         }
         160
     }
-    fn log_read(&mut self, _: u32, _: &mut [u8; 512]) -> i64 {
-        sys::EINVAL
+    fn power_off(&mut self) -> i64 {
+        sys::EIO
+    }
+    /// It stops when it is asked to.
+    fn sshd_state(&mut self, op: u64) -> i64 {
+        self.ssh_stopped |= op == sys::SSHD_DISABLE;
+        i64::from(op == sys::SSHD_QUERY && !self.ssh_stopped)
+    }
+    fn kernel_log_read(&mut self, seq: u64, out: &mut [u8]) -> i64 {
+        if seq > 0 {
+            return 0;
+        }
+        let texts = [
+            "BOOT_OK",
+            "hw: desktop: no `sshd3` module — no remote access",
+        ];
+        let long = "W".repeat(160);
+        let mut written = 0;
+        for (number, text) in (1u64..).zip(texts.into_iter().chain([&long[..]])) {
+            let record = [
+                &number.to_le_bytes()[..],
+                &[text.len() as u8],
+                text.as_bytes(),
+            ]
+            .concat();
+            out[written..][..record.len()].copy_from_slice(&record);
+            written += record.len();
+        }
+        written as i64
     }
     fn steplog_read(&mut self, out: &mut [u8]) -> i64 {
         out[..self.steps.len()].copy_from_slice(self.steps.as_bytes());
@@ -193,6 +221,13 @@ fn the_system_menu_and_every_section_are_painted() {
         SIZE,
         &render(SIZE, |canvas| paint(canvas, &shell, None)),
     );
+    shell.press(&mut system, Target::MenuRow(0));
+    assert_eq!(menu(&shell, SIZE).rows(), rows, "in the same place");
+    let question = render(size, |canvas| paint_menu(canvas, &shell, &place, 2));
+    dump("power-off.ppm", size, &question);
+    assert_ne!(question, picture);
+    shell.press(&mut system, Target::Strip(Hit::System));
+    shell.press(&mut system, Target::Strip(Hit::System));
     let settings = target(&shell, SIZE, x, y);
     assert_eq!(settings, Target::MenuRow(2));
     shell.press(&mut system, settings);
@@ -202,6 +237,7 @@ fn the_system_menu_and_every_section_are_painted() {
         pictures.push(render(SIZE, |canvas| paint(canvas, &shell, None)));
         if on {
             shell.key(&mut system, sys::KEY_ENTER);
+            shell.poll(&mut system);
             pictures.push(render(SIZE, |canvas| paint(canvas, &shell, None)));
         }
         dump(&format!("{name}.ppm"), SIZE, pictures.last().unwrap());

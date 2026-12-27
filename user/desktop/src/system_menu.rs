@@ -34,9 +34,40 @@ impl SystemItem {
         }
     }
 
-    /// The kernel has no system call to turn the computer off or suspend it.
+    /// The kernel has no system call to suspend the computer.
     pub fn is_available(self) -> bool {
-        self == SystemItem::Settings
+        self != SystemItem::Suspend
+    }
+}
+
+/// One row of the menu that takes this one's place before the computer is
+/// turned off. The question is where the pointer was, so that a second click
+/// in the same place answers nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PowerOffItem {
+    Question,
+    Yes,
+    No,
+}
+
+impl PowerOffItem {
+    /// The rows, top to bottom. The last one is selected at first.
+    pub const ALL: [PowerOffItem; 3] =
+        [PowerOffItem::Question, PowerOffItem::Yes, PowerOffItem::No];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PowerOffItem::Question => "¿Apagar ahora?",
+            PowerOffItem::Yes => "Sí",
+            PowerOffItem::No => "No",
+        }
+    }
+
+    pub fn icon(self) -> TabIcon {
+        match self {
+            PowerOffItem::Question | PowerOffItem::Yes => TabIcon::Power,
+            PowerOffItem::No => TabIcon::Program,
+        }
     }
 }
 
@@ -49,6 +80,8 @@ mod tests {
         let titles = SystemItem::ALL.map(SystemItem::title);
         assert_eq!(titles, ["Apagar", "Suspender", "Configuración"]);
         let available = SystemItem::ALL.map(SystemItem::is_available);
-        assert_eq!(available, [false, false, true]);
+        assert_eq!(available, [true, false, true]);
+        let question = PowerOffItem::ALL.map(PowerOffItem::title);
+        assert_eq!(question, ["¿Apagar ahora?", "Sí", "No"]);
     }
 }

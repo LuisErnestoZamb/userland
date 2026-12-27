@@ -147,26 +147,43 @@ impl Devices {
     }
 }
 
+/// What the SSH server does, by the kernel's word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ssh {
+    Stopped,
+    Running,
+    /// This system did not bring it, or the kernel does not say.
+    Unavailable,
+}
+
+impl Ssh {
+    fn read(system: &mut impl System) -> Self {
+        match system.sshd_state(sys::SSHD_QUERY) {
+            sys::SSHD_STOPPED => Ssh::Stopped,
+            sys::SSHD_RUNNING => Ssh::Running,
+            _ => Ssh::Unavailable,
+        }
+    }
+}
+
 /// Most lines of the log that are kept.
 pub const LOG_LINES: usize = 20;
-/// Most records read in one turn, each a sector of the disk.
-const LOG_BATCH: usize = 8;
-/// `kernel/src/logdisk.rs`: the magic at 0, the number at 8, a tag of the boot
-/// at 10, the time at 16 and the text at 24.
-const RECORD_MAGIC: &[u8; 8] = b"RLOGv1\0\0";
-const RECORD_TEXT: core::ops::Range<usize> = 24..136;
+/// Room for one read, and most reads in one turn: together, all that the kernel
+/// keeps.
+const LOG_READ: usize = 2048;
+const LOG_BATCH: usize = 12;
 
-pub type Line = Text<88>;
+const _: () = assert!(LOG_READ >= sys::KERNEL_LOG_RECORD_MAX);
 
-/// The log that the kernel keeps on a disk prepared for it. The kernel does
-/// not say when there is a new record, so it is asked.
+pub type Line = Text<120>;
+
+/// The last lines that the kernel wrote on its serial port. It does not say
+/// when there is a new one, so it is asked.
 pub struct Log {
     lines: [Line; LOG_LINES],
     count: usize,
-    /// The number of the next record.
-    next: u16,
-    /// The tag of this boot. Behind its last record are those of older ones.
-    boot: Option<u16>,
+    /// The number of the newest line, 0 before the first.
+    last: u64,
 }
 
 impl Log {
@@ -174,71 +191,73 @@ impl Log {
         Log {
             lines: [Text::new(); LOG_LINES],
             count: 0,
-            next: 0,
-            boot: None,
+            last: 0,
         }
     }
 
-    /// Oldest first; empty when this system keeps no log.
+    /// Oldest first.
     pub fn lines(&self) -> &[Line] {
         &self.lines[..self.count]
     }
 
-    /// The number of the next record.
-    pub fn next(&self) -> u16 {
-        self.next
+    /// The number of the newest line.
+    pub fn last(&self) -> u64 {
+        self.last
     }
 
-    /// Take the new records, at most [`LOG_BATCH`]. True if there may be more.
-    fn read(&mut self, system: &mut impl System) -> bool {
+    /// Take the new lines, in at most [`LOG_BATCH`] reads.
+    fn read(&mut self, system: &mut impl System) {
         for _ in 0..LOG_BATCH {
-            let mut record = [0; 512];
-            if system.log_read(self.next.into(), &mut record) < 0 || !self.take(&record) {
-                return false;
+            let mut records = [0; LOG_READ];
+            let written = system.kernel_log_read(self.last, &mut records);
+            let written = usize::try_from(written).unwrap_or(0).min(LOG_READ);
+            if !self.take(&records[..written]) {
+                return;
             }
         }
-        true
     }
 
-    /// Add a record, if it is the next one of this boot.
-    fn take(&mut self, record: &[u8; 512]) -> bool {
-        let word = |at: usize| u16::from_le_bytes([record[at], record[at + 1]]);
-        let boot = word(10);
-        if &record[..8] != RECORD_MAGIC
-            || word(8) != self.next
-            || self.boot.is_some_and(|this| this != boot)
-        {
-            return false;
+    /// Add the lines of these records. False when there was no newer one.
+    fn take(&mut self, mut records: &[u8]) -> bool {
+        let before = self.last;
+        while let Some((header, rest)) = records.split_first_chunk::<{ sys::KERNEL_LOG_HEADER }>() {
+            let [number @ .., len] = *header;
+            let Some((text, rest)) = rest.split_at_checked(len.into()) else {
+                break;
+            };
+            records = rest;
+            let number = u64::from_le_bytes(number);
+            if number > self.last {
+                self.last = number;
+                self.add(text);
+            }
         }
-        self.boot = Some(boot);
-        self.next += 1;
-        let mut time = [0; 8];
-        time.copy_from_slice(&record[16..24]);
-        let ms = u64::from_le_bytes(time);
-        let text: Text<{ RECORD_TEXT.end - RECORD_TEXT.start }> = plain(&record[RECORD_TEXT]);
-        let line = Text::of(format_args!(
-            "{}.{:03}  {}",
-            ms / 1000,
-            ms % 1000,
-            text.as_str()
-        ));
+        self.last != before
+    }
+
+    fn add(&mut self, text: &[u8]) {
         if self.count == LOG_LINES {
             self.lines.rotate_left(1);
             self.count -= 1;
         }
+        let mut line = Line::new();
+        for letter in core::str::from_utf8(text).unwrap_or("?").chars() {
+            let letter = if letter.is_control() { ' ' } else { letter };
+            // The end of a line that is too long is left out.
+            if line.write_char(letter).is_err() {
+                break;
+            }
+        }
         self.lines[self.count] = line;
         self.count += 1;
-        true
     }
 }
 
-/// The switches stay as they were when the window closes, until the computer
-/// is turned off.
+/// The section and the switch of the log stay as they were when the window
+/// closes, until the computer is turned off.
 pub struct Settings {
     section: Section,
-    /// Only what the person chose: there is no system call to start or stop
-    /// the SSH server.
-    ssh: bool,
+    ssh: Ssh,
     follow_log: bool,
     devices: Devices,
     log: Log,
@@ -248,7 +267,7 @@ impl Settings {
     pub(crate) fn new() -> Self {
         Settings {
             section: Section::Ssh,
-            ssh: false,
+            ssh: Ssh::Unavailable,
             follow_log: false,
             devices: Devices::new(),
             log: Log::new(),
@@ -259,7 +278,7 @@ impl Settings {
         self.section
     }
 
-    pub fn ssh(&self) -> bool {
+    pub fn ssh(&self) -> Ssh {
         self.ssh
     }
 
@@ -277,26 +296,42 @@ impl Settings {
 
     pub(crate) fn show(&mut self, system: &mut impl System, section: Section) {
         self.section = section;
-        if section == Section::Drivers {
-            self.devices.read(system);
+        match section {
+            Section::Ssh => self.ssh = Ssh::read(system),
+            Section::Drivers => self.devices.read(system),
+            Section::Logs => {}
         }
     }
 
-    pub(crate) fn toggle(&mut self) {
+    /// The switch of the section. The one of the SSH server shows what the
+    /// kernel says afterwards. The error is the kernel's errno.
+    pub(crate) fn toggle(&mut self, system: &mut impl System) -> Result<(), i64> {
         match self.section {
-            Section::Ssh => self.ssh = !self.ssh,
+            Section::Ssh => {
+                let answer = match self.ssh {
+                    Ssh::Stopped => system.sshd_state(sys::SSHD_ENABLE),
+                    Ssh::Running => system.sshd_state(sys::SSHD_DISABLE),
+                    Ssh::Unavailable => return Ok(()),
+                };
+                self.ssh = Ssh::read(system);
+                if answer < 0 {
+                    return Err(answer);
+                }
+            }
             Section::Drivers => {}
             Section::Logs => self.follow_log = !self.follow_log,
         }
+        Ok(())
     }
 
-    /// One key, except Esc, which closes the window.
-    pub(crate) fn key(&mut self, system: &mut impl System, key: i64) {
+    /// One key, except Esc, which closes the window. The error is that of
+    /// [`Self::toggle`].
+    pub(crate) fn key(&mut self, system: &mut impl System, key: i64) -> Result<(), i64> {
         const SPACE: i64 = b' ' as i64;
         match key {
             sys::KEY_UP => self.show(system, self.section.moved(-1)),
             sys::KEY_DOWN => self.show(system, self.section.moved(1)),
-            sys::KEY_ENTER | SPACE => self.toggle(),
+            sys::KEY_ENTER | SPACE => return self.toggle(system),
             sys::KEY_PGUP => self.devices.first = self.devices.first.saturating_sub(PAGE),
             sys::KEY_PGDN => {
                 let last = self.devices.count.saturating_sub(1);
@@ -304,14 +339,27 @@ impl Settings {
             }
             _ => {}
         }
+        Ok(())
     }
 
-    pub(crate) fn wants_log(&self) -> bool {
-        self.section == Section::Logs && self.follow_log
+    /// Whether the section in sight shows something that changes by itself.
+    pub(crate) fn is_live(&self) -> bool {
+        match self.section {
+            Section::Ssh => true,
+            Section::Drivers => false,
+            Section::Logs => self.follow_log,
+        }
     }
 
-    pub(crate) fn read_log(&mut self, system: &mut impl System) -> bool {
-        self.log.read(system)
+    /// Ask the kernel for it again. True when it changed.
+    pub(crate) fn refresh(&mut self, system: &mut impl System) -> bool {
+        let before = (self.ssh, self.log.last);
+        match self.section {
+            Section::Ssh => self.ssh = Ssh::read(system),
+            Section::Drivers => {}
+            Section::Logs => self.log.read(system),
+        }
+        before != (self.ssh, self.log.last)
     }
 }
 
@@ -342,34 +390,54 @@ mod tests {
         assert_eq!((device.name(), device.state()), ("SA?A", "sin driver"));
     }
 
-    fn record(number: u16, boot: u16, text: &str) -> [u8; 512] {
-        let mut record = [0; 512];
-        record[..8].copy_from_slice(RECORD_MAGIC);
-        record[8..10].copy_from_slice(&number.to_le_bytes());
-        record[10..12].copy_from_slice(&boot.to_le_bytes());
-        record[16..24].copy_from_slice(&1_002u64.to_le_bytes());
-        record[24..24 + text.len()].copy_from_slice(text.as_bytes());
-        record
+    fn record(number: u64, text: &str) -> Vec<u8> {
+        [
+            &number.to_le_bytes()[..],
+            &[text.len() as u8],
+            text.as_bytes(),
+        ]
+        .concat()
+    }
+
+    fn lines(log: &Log) -> Vec<&str> {
+        log.lines().iter().map(Line::as_str).collect()
     }
 
     #[test]
-    fn the_log_stops_at_the_records_of_an_older_boot() {
+    fn the_log_takes_each_line_once() {
         let mut log = Log::new();
-        assert!(!log.take(&[0; 512]));
-        assert!(log.take(&record(0, 7, "one")) && log.take(&record(1, 7, "two")));
-        assert!(!log.take(&record(2, 6, "old")) && !log.take(&record(1, 7, "again")));
-        let lines: Vec<_> = log.lines().iter().map(Line::as_str).collect();
-        assert_eq!(lines, ["1.002  one", "1.002  two"]);
+        assert!(!log.take(&[]));
+        assert!(log.take(&[record(1, "one"), record(2, "")].concat()));
+        // Again, and then the next ones, after a gap.
+        assert!(!log.take(&record(2, "again")));
+        assert!(log.take(&[record(2, "again"), record(9, "a\tñ")].concat()));
+        assert_eq!((lines(&log), log.last()), (vec!["one", "", "a ñ"], 9));
+    }
+
+    #[test]
+    fn a_record_that_is_cut_is_left_out() {
+        let mut log = Log::new();
+        let records = [record(1, "one"), record(2, "two")].concat();
+        for end in 0..records.len() {
+            let mut log = Log::new();
+            log.take(&records[..end]);
+            assert_eq!(log.last(), u64::from(end >= 12));
+        }
+        assert!(log.take(&records));
+        assert!(log.take(&[&record(3, "")[..8], &[1, 0xFF]].concat()));
+        assert_eq!(lines(&log), ["one", "two", "?"]);
     }
 
     #[test]
     fn the_log_keeps_the_last_lines() {
         let mut log = Log::new();
-        for number in 0..30 {
-            assert!(log.take(&record(number, 7, &format!("n{number}"))));
+        for number in 1..=30 {
+            assert!(log.take(&record(number, &format!("n{number}"))));
         }
         assert_eq!(log.lines().len(), LOG_LINES);
-        assert_eq!(log.lines()[0].as_str(), "1.002  n10");
-        assert_eq!(log.lines()[LOG_LINES - 1].as_str(), "1.002  n29");
+        assert_eq!(log.lines()[0].as_str(), "n11");
+        assert_eq!(log.lines()[LOG_LINES - 1].as_str(), "n30");
+        log.take(&record(31, &"x".repeat(160)));
+        assert_eq!(log.lines()[LOG_LINES - 1].as_str(), "x".repeat(120));
     }
 }

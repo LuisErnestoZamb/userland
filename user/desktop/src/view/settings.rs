@@ -7,15 +7,18 @@ use user_gpui::text::{BODY_PX, CAPTION_PX, LINE_HEIGHT, TITLE_PX};
 use user_gpui::widgets::{self, State, ToolbarButton};
 use user_gpui::{Bounds, Canvas, Pixels, Point, Rgba, px};
 
-use crate::settings::{Hit, LOG_LINES, Section, Settings};
+use super::UNAVAILABLE;
+use crate::settings::{Hit, LOG_LINES, Section, Settings, Ssh};
 
 const TITLE: &str = "Configuración";
 const SSH_SWITCH: &str = "Habilitar";
-const SSH_NOTE: &str = "Todavía no cambia el servicio: el sistema no lo permite.";
+const SSH_RUNNING: &str = "En marcha, en el puerto 2222";
+const SSH_STOPPED: &str = "Detenido hasta el próximo arranque";
+const SSH_UNAVAILABLE: &str = "Este sistema ha arrancado sin servidor SSH";
 const FETCH_KEY: &str = "Traer clave pública";
 const FETCH_NOTE: &str = "Disponible cuando la cuenta tenga clave";
 const LOG_SWITCH: &str = "Mostrar registro en tiempo real";
-const NO_LOG: &str = "Sin registro disponible";
+const NO_LOG: &str = "Sin líneas todavía";
 const LOG_OFF: &str = "El registro está desactivado";
 const NO_DEVICES: &str = "No hay dispositivos";
 
@@ -154,9 +157,20 @@ fn paint_switch(canvas: &mut Canvas<'_>, place: &Place, text: &str, on: bool) {
 }
 
 fn paint_ssh(canvas: &mut Canvas<'_>, place: &Place, settings: &Settings) {
-    paint_switch(canvas, place, SSH_SWITCH, settings.ssh());
     let (x, y) = (place.body.origin.x.0, place.body.origin.y.0);
-    NOTE.paint(canvas, x, y + 28, SSH_NOTE);
+    let note = match settings.ssh() {
+        Ssh::Running => SSH_RUNNING,
+        Ssh::Stopped => SSH_STOPPED,
+        Ssh::Unavailable => SSH_UNAVAILABLE,
+    };
+    if settings.ssh() == Ssh::Unavailable {
+        BODY.paint(canvas, x, y + 3, SSH_SWITCH);
+        let width = canvas.measure_text_sized(UNAVAILABLE, CAPTION_PX) as i32;
+        NOTE.paint(canvas, place.body.right().0 - width, y + 4, UNAVAILABLE);
+    } else {
+        paint_switch(canvas, place, SSH_SWITCH, settings.ssh() == Ssh::Running);
+    }
+    NOTE.paint(canvas, x, y + 28, note);
     let button = area(x, y + 64, 160, 28);
     ToolbarButton::new(FETCH_KEY, State::Disabled, false).paint(canvas, button);
     NOTE.paint(canvas, button.right().0 + 12, y + 71, FETCH_NOTE);
@@ -229,8 +243,24 @@ fn paint_logs(canvas: &mut Canvas<'_>, place: &Place, settings: &Settings) {
     let fit = ((text.size.height.0 - 12) / LINE_HEIGHT).clamp(1, LOG_LINES as i32) as usize;
     let last = &lines[lines.len().saturating_sub(fit)..];
     for (row, line) in last.iter().enumerate() {
-        label.paint(canvas, x, y + row as i32 * LINE_HEIGHT, line.as_str());
+        let line = fitting(canvas, line.as_str(), text.size.width.0 - 16);
+        label.paint(canvas, x, y + row as i32 * LINE_HEIGHT, line);
     }
+}
+
+/// The start of `text` that is at most `width` wide.
+fn fitting<'a>(canvas: &Canvas<'_>, text: &'a str, width: i32) -> &'a str {
+    let mut end = 0;
+    let mut used = 0;
+    for (at, letter) in text.char_indices() {
+        let next = at + letter.len_utf8();
+        used += canvas.measure_text_sized(&text[at..next], CAPTION_PX) as i32;
+        if used > width {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
 }
 
 #[cfg(test)]
@@ -271,7 +301,9 @@ mod tests {
             .width
             .0;
         let font = user_gpui::AaFont::embedded().unwrap();
-        assert!(font.measure(SSH_NOTE, CAPTION_PX) <= body);
+        for note in [SSH_RUNNING, SSH_STOPPED, SSH_UNAVAILABLE] {
+            assert!(font.measure(note, CAPTION_PX) <= body);
+        }
         assert!(font.measure(FETCH_KEY, CAPTION_PX) <= 150);
         assert!(172 + font.measure(FETCH_NOTE, CAPTION_PX) <= body);
         assert!(font.measure(LOG_SWITCH, BODY_PX) <= body - SWITCH_W);

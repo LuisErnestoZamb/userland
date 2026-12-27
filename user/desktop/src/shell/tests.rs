@@ -6,6 +6,7 @@
 //! that passes also shows that no call waits for them.
 
 use super::*;
+use crate::settings::Ssh;
 
 /// How a fake program behaves.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -59,8 +60,14 @@ struct Machine {
     /// How many times the list of programs was read.
     lists: u32,
     /// How many records the kernel's log has, and how often it was asked.
-    log_records: u32,
+    log_records: u64,
     log_reads: u32,
+    /// What the kernel says about the SSH server, what it was asked to do, and
+    /// the answer to that.
+    ssh: i64,
+    ssh_asked: Vec<u64>,
+    ssh_answer: i64,
+    power_offs: u32,
     /// What the system did, how often it was asked, and the answer to a retry.
     steps: &'static str,
     step_reads: u32,
@@ -90,6 +97,10 @@ impl Machine {
             lists: 0,
             log_records: 0,
             log_reads: 0,
+            ssh: sys::SSHD_NOT_INSTALLED,
+            ssh_asked: Vec::new(),
+            ssh_answer: 0,
+            power_offs: 0,
             steps: "",
             step_reads: 0,
             retry: 0,
@@ -271,15 +282,32 @@ impl System for Machine {
         sys::DRIVER_INFO_ENTRY_SIZE as i64
     }
 
-    fn log_read(&mut self, number: u32, out: &mut [u8; 512]) -> i64 {
-        self.log_reads += 1;
-        if number >= self.log_records {
-            return sys::EINVAL;
+    fn power_off(&mut self) -> i64 {
+        self.power_offs += 1;
+        sys::EIO
+    }
+
+    fn sshd_state(&mut self, op: u64) -> i64 {
+        if op == sys::SSHD_QUERY {
+            return self.ssh;
         }
-        out[..8].copy_from_slice(b"RLOGv1\0\0");
-        out[8..10].copy_from_slice(&(number as u16).to_le_bytes());
-        out[24] = b'x';
-        512
+        self.ssh_asked.push(op);
+        if self.ssh_answer == 0 {
+            self.ssh = i64::from(op == sys::SSHD_ENABLE);
+        }
+        self.ssh_answer
+    }
+
+    /// Ten lines at a time.
+    fn kernel_log_read(&mut self, seq: u64, out: &mut [u8]) -> i64 {
+        self.log_reads += 1;
+        let mut written = 0;
+        for number in (seq + 1..=self.log_records).take(10) {
+            out[written..][..8].copy_from_slice(&number.to_le_bytes());
+            out[written + 8..][..2].copy_from_slice(&[1, b'x']);
+            written += 10;
+        }
+        written as i64
     }
 
     fn steplog_read(&mut self, out: &mut [u8]) -> i64 {
@@ -718,17 +746,17 @@ fn a_long_menu_has_pages() {
     desk.press(Target::Strip(Hit::Plus));
     assert_eq!((desk.shell.menu_rows(), desk.shell.menu()), (16, Some(0)));
     desk.press(Target::MenuRow(15));
-    assert_eq!(desk.shell.menu_view(), Some((1, 0)));
+    assert_eq!(desk.shell.menu_view(), Some((MenuKind::Programs, 1, 0)));
     assert!(desk.machine.menu_window && desk.tabs().is_empty());
     desk.press(Target::MenuRow(4));
     assert_eq!(desk.tabs(), ["P29"]);
     desk.press(Target::Strip(Hit::Plus));
-    assert_eq!(desk.shell.menu_view(), Some((1, 4)));
+    assert_eq!(desk.shell.menu_view(), Some((MenuKind::Programs, 1, 4)));
     // With the keys, to the last page and round to the first.
     for page in [2, 0] {
         desk.key(sys::KEY_END);
         desk.key(sys::KEY_ENTER);
-        assert_eq!(desk.shell.menu_view(), Some((page, 0)));
+        assert_eq!(desk.shell.menu_view(), Some((MenuKind::Programs, page, 0)));
     }
     desk.key(b'2'.into());
     assert_eq!(desk.tabs(), ["P29", "P11"]);
@@ -1386,8 +1414,14 @@ fn a_flood_of_messages_does_not_hold_the_shell() {
         fn driver_info(&mut self, out: &mut [u8]) -> i64 {
             self.0.driver_info(out)
         }
-        fn log_read(&mut self, number: u32, out: &mut [u8; 512]) -> i64 {
-            self.0.log_read(number, out)
+        fn power_off(&mut self) -> i64 {
+            self.0.power_off()
+        }
+        fn sshd_state(&mut self, op: u64) -> i64 {
+            self.0.sshd_state(op)
+        }
+        fn kernel_log_read(&mut self, seq: u64, out: &mut [u8]) -> i64 {
+            self.0.kernel_log_read(seq, out)
         }
         fn steplog_read(&mut self, out: &mut [u8]) -> i64 {
             self.0.steplog_read(out)
@@ -1622,16 +1656,53 @@ fn the_square_opens_and_closes_its_own_menu() {
 }
 
 #[test]
-fn power_off_and_suspend_say_that_they_are_not_available() {
+fn suspend_says_that_it_is_not_available() {
     let mut desk = Desk::new(&[("A", Good)]);
     desk.open("A");
-    for (row, item) in [(0, SystemItem::PowerOff), (1, SystemItem::Suspend)] {
-        desk.press(Target::Strip(Hit::System));
-        desk.press(Target::MenuRow(row));
-        assert_eq!(desk.shell.notice(), Some(Notice::Unavailable(item)));
-        assert!(desk.shell.settings().is_none());
-    }
+    desk.press(Target::Strip(Hit::System));
+    desk.press(Target::MenuRow(1));
+    let notice = Notice::Unavailable(SystemItem::Suspend);
+    assert_eq!(desk.shell.notice(), Some(notice));
+    assert!(desk.shell.settings().is_none());
     assert_eq!(desk.active().as_deref(), Some("A"));
+}
+
+/// Only a yes turns the computer off, and nothing says yes by itself: not Enter
+/// on the row that is selected at first, nor a second click where the first was.
+#[test]
+fn the_computer_is_turned_off_after_a_yes_alone() {
+    let mut desk = Desk::new(&[("A", Good)]);
+    desk.open("A");
+    let ask = |desk: &mut Desk| {
+        desk.press(Target::Strip(Hit::System));
+        desk.press(Target::MenuRow(0));
+        let view = Some((MenuKind::PowerOff, 0, 2));
+        assert_eq!((desk.shell.menu_view(), desk.shell.menu_rows()), (view, 3));
+    };
+    ask(&mut desk);
+    desk.press(Target::MenuRow(0));
+    assert_eq!(desk.shell.menu_kind(), Some(MenuKind::PowerOff));
+    desk.key(sys::KEY_ENTER);
+    assert_eq!(desk.shell.menu_kind(), None);
+    for no in [
+        Target::MenuRow(2),
+        Target::Elsewhere,
+        Target::Strip(Hit::System),
+    ] {
+        ask(&mut desk);
+        desk.press(no);
+        assert_eq!(desk.shell.menu_kind(), None, "{no:?}");
+    }
+    ask(&mut desk);
+    desk.key(sys::KEY_ESC);
+    assert_eq!((desk.machine.power_offs, desk.shell.notice()), (0, None));
+
+    ask(&mut desk);
+    desk.press(Target::MenuRow(1));
+    assert_eq!(desk.machine.power_offs, 1);
+    let notice = Notice::CannotPowerOff(sys::EIO);
+    assert_eq!(desk.shell.notice(), Some(notice), "it is still on");
+    assert_eq!(desk.machine.on_screen(), ["A"]);
 }
 
 /// The settings are below every program's window, so there must be none.
@@ -1659,15 +1730,42 @@ fn the_settings_hide_the_program_and_give_it_back() {
 }
 
 #[test]
-fn the_switches_stay_when_the_settings_close() {
+fn the_ssh_switch_shows_what_the_kernel_says() {
+    let switch = Target::Settings(settings::Hit::Switch);
+    let mut desk = Desk::new(&[]);
+    let ssh = |desk: &Desk| desk.shell.settings().unwrap().ssh();
+    open_settings(&mut desk);
+    assert_eq!(ssh(&desk), Ssh::Unavailable);
+    desk.click(switch);
+    assert!(desk.machine.ssh_asked.is_empty(), "there is no switch");
+
+    // It started by itself, and is seen while the window is open.
+    desk.machine.ssh = sys::SSHD_RUNNING;
+    desk.turns(60);
+    assert_eq!(ssh(&desk), Ssh::Running);
+    desk.click(switch);
+    assert_eq!(ssh(&desk), Ssh::Stopped);
+    desk.type_key(sys::KEY_ENTER);
+    assert_eq!(ssh(&desk), Ssh::Running);
+    let asked = [sys::SSHD_DISABLE, sys::SSHD_ENABLE];
+    assert_eq!(desk.machine.ssh_asked, asked);
+    assert_eq!(desk.shell.notice(), None);
+
+    // Refused: the switch stays, and the person hears it.
+    desk.machine.ssh_answer = sys::EAGAIN;
+    desk.click(switch);
+    assert_eq!(ssh(&desk), Ssh::Running);
+    let notice = Notice::CannotSwitchSsh(sys::EAGAIN);
+    assert_eq!(desk.shell.notice(), Some(notice));
+}
+
+#[test]
+fn the_settings_open_where_they_were_closed() {
     let mut desk = Desk::new(&[]);
     open_settings(&mut desk);
-    assert!(!desk.shell.settings().unwrap().ssh());
-    desk.click(Target::Settings(settings::Hit::Switch));
+    desk.type_key(sys::KEY_DOWN);
     desk.type_key(sys::KEY_ESC);
     open_settings(&mut desk);
-    assert!(desk.shell.settings().unwrap().ssh());
-    desk.type_key(sys::KEY_DOWN);
     let settings = desk.shell.settings().unwrap();
     assert_eq!(settings.section(), Section::Drivers);
     assert_eq!(settings.devices().all()[0].state(), "sin driver");
@@ -1684,13 +1782,13 @@ fn the_log_is_read_only_while_it_is_in_sight_and_on() {
     assert_eq!(desk.machine.log_reads, 0);
     desk.click(Target::Settings(settings::Hit::Switch));
     desk.turns(10);
-    assert_eq!(desk.shell.settings().unwrap().log().next(), 30);
+    assert_eq!(desk.shell.settings().unwrap().log().last(), 30);
     let reads = desk.machine.log_reads;
     desk.turns(30);
     assert_eq!(desk.machine.log_reads, reads, "not at every turn");
     desk.machine.log_records = 31;
     desk.turns(60);
-    assert_eq!(desk.shell.settings().unwrap().log().next(), 31);
+    assert_eq!(desk.shell.settings().unwrap().log().last(), 31);
     desk.type_key(sys::KEY_ESC);
     let reads = desk.machine.log_reads;
     desk.turns(200);

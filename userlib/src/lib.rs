@@ -153,6 +153,13 @@ pub const NR_DRIVER_ANSWER: u64 = 83;
 pub const NR_STEPLOG_READ: u64 = 84;
 /// `driver_retry() -> 0` (85): see [`driver_retry`].
 pub const NR_DRIVER_RETRY: u64 = 85;
+/// `power_off()` (86): see [`power_off`].
+pub const NR_POWER_OFF: u64 = 86;
+/// `sshd_state(op: u64, out: u64) -> state | 0` (87): see [`sshd_state`].
+pub const NR_SSHD_STATE: u64 = 87;
+/// `kernel_log_read(seq: u64, buf: *mut u8, len: u64) -> bytes` (88): see
+/// [`kernel_log_read`].
+pub const NR_KERNEL_LOG_READ: u64 = 88;
 /// Size of one driver info entry in bytes (must match kernel).
 pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
@@ -809,6 +816,57 @@ pub fn steplog_read(out: &mut [u8]) -> i64 {
 #[inline]
 pub fn driver_retry() -> i64 {
     arch::syscall0(NR_DRIVER_RETRY)
+}
+
+/// Turn the computer off, with the files on the disk. It only returns if the
+/// computer is still on: [`EIO`], or [`EPERM`] to every program but the desktop.
+#[inline]
+pub fn power_off() -> i64 {
+    arch::syscall0(NR_POWER_OFF)
+}
+
+/// [`sshd_state`]: does the SSH server run? One of [`SSHD_STOPPED`],
+/// [`SSHD_RUNNING`] and [`SSHD_NOT_INSTALLED`].
+pub const SSHD_QUERY: u64 = 0;
+/// [`sshd_state`]: start it.
+pub const SSHD_ENABLE: u64 = 1;
+/// [`sshd_state`]: stop it, with the connection it has.
+pub const SSHD_DISABLE: u64 = 2;
+pub const SSHD_STOPPED: i64 = 0;
+pub const SSHD_RUNNING: i64 = 1;
+/// This boot did not bring the server, its keys or a network.
+pub const SSHD_NOT_INSTALLED: i64 = 2;
+
+/// Ask about the SSH server, start it or stop it. The last two return 0, also
+/// when there was nothing to do, [`ENOENT`] when it is not installed, or
+/// [`EAGAIN`] while it is still ending or when there is no place for it.
+/// [`EPERM`] to every program but the desktop.
+#[inline]
+pub fn sshd_state(op: u64) -> i64 {
+    // The second argument is not used yet.
+    arch::syscall2(NR_SSHD_STATE, op, 0)
+}
+
+/// Bytes of a record of [`kernel_log_read`] before its text: the number of the
+/// line (`u64`, little endian) and the length of the text (`u8`).
+pub const KERNEL_LOG_HEADER: usize = 9;
+/// Bytes that hold any record, its text of up to 160 included.
+pub const KERNEL_LOG_RECORD_MAX: usize = KERNEL_LOG_HEADER + 160;
+
+/// The lines that the kernel wrote on the serial port after number `seq`,
+/// oldest first; the first line has number 1. Returns the bytes written, all of
+/// them whole records, or 0 when there is no newer line. The kernel keeps
+/// 16 KiB: a gap in the numbers means that the lines are gone. It never waits.
+/// [`EINVAL`] when `out` is shorter than [`KERNEL_LOG_RECORD_MAX`], or [`EPERM`]
+/// to every program but the desktop.
+#[inline]
+pub fn kernel_log_read(seq: u64, out: &mut [u8]) -> i64 {
+    arch::syscall3(
+        NR_KERNEL_LOG_READ,
+        seq,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    )
 }
 
 /// Replace the global clipboard selection with `bytes` (`74`). Returns `0` on

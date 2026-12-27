@@ -39,6 +39,10 @@ pub enum Notice {
     NoMenu(i64),
     /// The kernel cannot do this yet.
     Unavailable(SystemItem),
+    /// The computer is still on, for this errno.
+    CannotPowerOff(i64),
+    /// The SSH server did not start or stop, for this errno.
+    CannotSwitchSsh(i64),
     /// The kernel looks for the drivers again.
     Retrying,
     /// Nobody looks for them any more.
@@ -58,6 +62,12 @@ impl fmt::Display for Notice {
             }
             Notice::Unavailable(item) => {
                 return write!(f, "{}: no disponible todavía.", item.title());
+            }
+            Notice::CannotPowerOff(errno) => {
+                return write!(f, "No se puede apagar el equipo (error {errno}).");
+            }
+            Notice::CannotSwitchSsh(errno) => {
+                return write!(f, "No se puede cambiar el servidor SSH (error {errno}).");
             }
             Notice::Retrying => return f.write_str("Reintentando…"),
             Notice::CannotRetry => return f.write_str("No se puede reintentar ahora"),
@@ -109,8 +119,9 @@ mod tests {
             Notice::Ended(name),
             Notice::Silent(name),
             Notice::NoMenu(sys::ENOMEM),
-            Notice::Unavailable(SystemItem::PowerOff),
             Notice::Unavailable(SystemItem::Suspend),
+            Notice::CannotPowerOff(sys::EIO),
+            Notice::CannotSwitchSsh(sys::EAGAIN),
             Notice::Retrying,
             Notice::CannotRetry,
         ] {

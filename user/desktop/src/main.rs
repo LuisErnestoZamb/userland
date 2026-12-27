@@ -12,7 +12,7 @@
 
 use user_app::{Pane, Text};
 use user_desktop::pace::{MenuSurface, Turns};
-use user_desktop::shell::{Shell, System, Target};
+use user_desktop::shell::{MenuKind, Shell, System, Target};
 use user_desktop::view;
 use user_gpui::tab_strip::Hit;
 use user_gpui::{Pixels, Size, px};
@@ -70,16 +70,24 @@ impl System for Machine {
         sys::driver_info(out, &mut count)
     }
 
-    fn log_read(&mut self, number: u32, out: &mut [u8; 512]) -> i64 {
-        sys::log_read(number, out)
-    }
-
     fn steplog_read(&mut self, out: &mut [u8]) -> i64 {
         sys::steplog_read(out)
     }
 
     fn driver_retry(&mut self) -> i64 {
         sys::driver_retry()
+    }
+
+    fn power_off(&mut self) -> i64 {
+        sys::power_off()
+    }
+
+    fn sshd_state(&mut self, op: u64) -> i64 {
+        sys::sshd_state(op)
+    }
+
+    fn kernel_log_read(&mut self, seq: u64, out: &mut [u8]) -> i64 {
+        sys::kernel_log_read(seq, out)
     }
 
     fn time(&mut self) -> i64 {
@@ -146,9 +154,8 @@ struct Desktop {
     pointer: Pointer,
     /// What the strip on the screen was painted with.
     painted_hover: Option<Hit>,
-    /// The page and the selected row that the menu on the screen was painted
-    /// with.
-    painted_row: Option<(usize, usize)>,
+    /// The menu on the screen: which one, its page and the selected row.
+    painted_row: Option<(MenuKind, usize, usize)>,
 }
 
 impl Desktop {
@@ -206,7 +213,7 @@ impl Desktop {
         }
         let row = self.shell.menu_view();
         let shown = self.machine.menu.as_ref().is_some_and(Pane::is_shown);
-        if let Some((_, selected)) = row
+        if let Some((_, _, selected)) = row
             && (!shown || row != self.painted_row)
             && let Err(errno) = self.paint_menu(selected)
         {

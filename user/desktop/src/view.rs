@@ -10,7 +10,7 @@ use user_gpui::{Bounds, Canvas, Pixels, Point, Rgba, Size, px, widgets};
 use crate::notice::Status;
 use crate::programs::{Row, Title};
 use crate::shell::{MenuKind, Shell, Target};
-use crate::system_menu::SystemItem;
+use crate::system_menu::{PowerOffItem, SystemItem};
 
 pub mod settings;
 pub mod steps;
@@ -54,7 +54,9 @@ fn layout(shell: &Shell, size: Size<Pixels>) -> Layout {
 /// The menu's place on the desktop.
 pub fn menu(shell: &Shell, size: Size<Pixels>) -> Menu {
     match shell.menu_kind() {
-        Some(MenuKind::System) => Menu::system(size.width.0, shell.menu_rows()),
+        Some(MenuKind::System | MenuKind::PowerOff) => {
+            Menu::system(size.width.0, shell.menu_rows())
+        }
         _ => Menu::new(size.width.0, &layout(shell, size), shell.menu_rows()),
     }
 }
@@ -100,7 +102,7 @@ pub fn paint_strip(canvas: &mut Canvas<'_>, shell: &Shell, hover: Option<Hit>) {
         hover,
         shell.menu_kind() == Some(MenuKind::Programs),
     );
-    if shell.menu_kind() == Some(MenuKind::System) {
+    if let Some(MenuKind::System | MenuKind::PowerOff) = shell.menu_kind() {
         tab_strip::paint_system_open(canvas, &layout);
     }
 }
@@ -182,6 +184,16 @@ pub fn paint_menu(canvas: &mut Canvas<'_>, shell: &Shell, menu: &Menu, selected:
                 icon: item.icon(),
             },
             state: if item.is_available() { "" } else { UNAVAILABLE },
+        });
+        return tab_strip::paint_menu_rows(canvas, &menu, &entries, selected);
+    }
+    if shell.menu_kind() == Some(MenuKind::PowerOff) {
+        let entries = PowerOffItem::ALL.map(|item| MenuEntry {
+            tab: Tab {
+                title: item.title(),
+                icon: item.icon(),
+            },
+            state: "",
         });
         return tab_strip::paint_menu_rows(canvas, &menu, &entries, selected);
     }
