@@ -160,9 +160,9 @@ def user_window(memory: str) -> tuple[int, int, int]:
     base_line = memory.count("\n", 0, match.start()) + 1
     if "USER_END: u64 = USER_BASE + (1 << 30);" not in memory:
         raise RuntimeError("USER_END derivation drifted from USER_BASE + (1 << 30)")
-    if "USER_STACK_SIZE: u64 = 16 * 1024;" not in memory:
-        raise RuntimeError("USER_STACK_SIZE derivation drifted from 16 * 1024")
-    return base, base + (1 << 30), 16 * 1024
+    if "USER_STACK_SIZE: u64 = 64 * 1024;" not in memory:
+        raise RuntimeError("USER_STACK_SIZE derivation drifted from 64 * 1024")
+    return base, base + (1 << 30), 64 * 1024
 
 
 def generate_caps(host: str) -> dict[str, int]:
@@ -212,7 +212,7 @@ def generate_caps(host: str) -> dict[str, int]:
         f"const MAX_USER_TABLES: usize = {user_tables}; // kernel/src/memory.rs:{user_tables_line}",
         f"const USER_BASE: u64 = {user_base:#x}; // kernel/src/memory.rs (USER_BASE)",
         f"const USER_END: u64 = {user_end:#x}; // kernel/src/memory.rs (USER_BASE + (1 << 30))",
-        f"const USER_STACK_SIZE: u64 = {user_stack}; // kernel/src/memory.rs (16 * 1024)",
+        f"const USER_STACK_SIZE: u64 = {user_stack}; // kernel/src/memory.rs (64 * 1024)",
         f"const NR_MMAP: u64 = {nr_mmap}; // kernel/src/userland/syscall.rs:{nr_mmap_line}",
         f"const NR_MUNMAP: u64 = {nr_munmap}; // kernel/src/userland/syscall.rs:{nr_munmap_line}",
         "",

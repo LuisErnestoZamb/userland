@@ -32,7 +32,7 @@ use sys::alloc::reemplazo as pal;
 // every compilation. This is a transcription, not a second policy with
 // independently chosen numbers.
 include!("../target/alloc-harness/caps.rs");
-const LOADER_PAGES: usize = 12; // 8 PT_LOAD pages + 4 stack pages
+const LOADER_PAGES: usize = 24; // 8 PT_LOAD pages + 16 stack pages (64 KiB)
 const LOADER_VMAS: usize = 4; // three PT_LOADs + one stack VMA
 const SURFACE_VMAS: usize = 2; // D1's conservative live-surface allowance
 const STD_RESERVED_VMAS: usize = LOADER_VMAS + SURFACE_VMAS;
@@ -632,13 +632,24 @@ fn per_mapping_cap_is_einval_not_enomem() {
 fn live_page_cap_is_enomem() {
     let _serial = serial();
     reset_std();
-    let large = layout((MAX_LIVE_PAGES - LOADER_PAGES) * PAGE_SIZE, 1);
-    let pointer = alloc(large);
-    assert!(!pointer.is_null());
+    // One mapping holds at most MAX_PAGES_PER_MAPPING pages, so the live cap is
+    // reached in several mappings, each within that limit.
+    let mut held = Vec::new();
+    let mut remaining = MAX_LIVE_PAGES - LOADER_PAGES;
+    while remaining > 0 {
+        let pages = remaining.min(MAX_PAGES_PER_MAPPING);
+        let chunk = layout(pages * PAGE_SIZE, 1);
+        let pointer = alloc(chunk);
+        assert!(!pointer.is_null());
+        held.push((pointer, chunk));
+        remaining -= pages;
+    }
     assert_eq!(snapshot().live_pages, MAX_LIVE_PAGES);
     assert!(alloc(layout(1, 1)).is_null());
     assert_eq!(snapshot().last_errno, -12);
-    dealloc(pointer, large);
+    for (pointer, chunk) in held {
+        dealloc(pointer, chunk);
+    }
     assert_eq!(snapshot().live_pages, LOADER_PAGES);
 }
 
