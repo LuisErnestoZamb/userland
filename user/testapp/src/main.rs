@@ -15,7 +15,7 @@
 //! | Down | `down` | deletes `/DOC/README.TXT` | `testapp: deleted /DOC/README.TXT` |
 //! | Right | `right` | opens a TCP connection to 10.0.2.2:80 and closes it | `testapp: tcp 10.0.2.2:80 connected` |
 //! | End | `end` | the same, asks for TLS on it, and answers nothing meanwhile | `testapp: tls start`, `testapp: tls errno=<n>` |
-//! | PgDn | `pgdn` | computes for 12 s without a system call, and answers nothing | `testapp: cpu loop start`, `testapp: cpu loop end` |
+//! | PgDn | `pgdn` | computes for 30 s without a system call, and answers nothing | `testapp: cpu loop start`, `testapp: cpu loop end` |
 //! | PgUp | `pgup` | sleeps 10 s in one `clock_sleep`, and answers nothing | `testapp: sleep start`, `testapp: sleep end` |
 //! | Backspace | `backspace` | starts DRIVERS, ends it 0.2 s later and ends itself, with an error | `testapp: abandoned errno=0` |
 //! | Delete | `delete` | writes to address 0 | `testapp: page fault now` |
@@ -69,7 +69,7 @@ const README: &str = "/DOC/README.TXT";
 const HOST: [u8; 4] = [10, 0, 2, 2];
 const PORT: u16 = 80;
 
-const CPU_MS: i64 = 12_000;
+const CPU_MS: i64 = 30_000;
 const SLEEP_NS: i64 = 10_000_000_000;
 /// Until a program that was just started waits for the disk.
 const STARTED_NS: i64 = 200_000_000;
