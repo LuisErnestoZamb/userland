@@ -68,6 +68,12 @@ fn fs_round_trip() -> io::Result<usize> {
         listed |= entry?.file_name() == "STDLINK2.TXT";
     }
     must(listed, "fs directory listing");
+    // A missing file is NotFound (ENOENT from the kernel), not InvalidInput.
+    let missing = File::open("/STDMISS.TXT");
+    must(
+        matches!(&missing, Err(e) if e.kind() == io::ErrorKind::NotFound),
+        "fs missing file is not NotFound",
+    );
     fs::remove_file("/STDLINK2.TXT")?;
     must(
         fs::read("/STDLINK2.TXT").is_err(),
