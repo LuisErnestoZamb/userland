@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Compile and prove the generated random, args and fs backends.
+
+Run from user/stdpal/ with:
+
+    python3 d5b-harness/run.py
+
+The syscall numbers, the open flags and the volume's slot count are re-read
+from the kernel sources on every run and pinned against the backend's own
+constants, so a drift fails closed.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+STDPAL = Path(__file__).resolve().parent.parent
+KERNEL_REPO = Path(
+    os.environ.get("REEMPLAZO_KERNEL_REPO") or (STDPAL.parent.parent.parent / "reemplazo")
+)
+OUT = STDPAL / "target" / "d5b-harness"
+SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
+TOOLCHAIN = "nightly-2026-11-20"
+EXPECTED_TESTS = "test result: ok. 10 passed;"
+
+
+def constant(source: str, name: str) -> int:
+    match = re.search(
+        rf"^\s*(?:pub\s+)?const\s+{name}\s*:\s*\w+\s*=\s*(0x[0-9a-fA-F]+|[0-9_]+)\s*;",
+        source,
+        flags=re.MULTILINE,
+    )
+    if match is None:
+        raise RuntimeError(f"cannot re-read constant {name}")
+    return int(match.group(1).replace("_", ""), 0)
+
+
+def pin_constants() -> None:
+    kernel = (KERNEL_REPO / "kernel/src/userland/fs.rs").read_text(encoding="utf-8")
+    volume = (KERNEL_REPO / "filestore/src/lib.rs").read_text(encoding="utf-8")
+    backend = (SYS / "fs/reemplazo.rs").read_text(encoding="utf-8")
+    pairs = [(name, name) for name in (
+        "NR_OPEN", "NR_CLOSE", "NR_READ", "NR_WRITE", "NR_STAT", "NR_READDIR",
+        "NR_SEEK", "NR_TRUNCATE", "O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT",
+        "O_TRUNC", "O_APPEND",
+    )] + [("NR_FS_UNLINK", "NR_UNLINK"), ("NR_FS_RENAME", "NR_RENAME")]
+    for live, mine in pairs:
+        if constant(kernel, live) != constant(backend, mine):
+            raise RuntimeError(f"{mine} differs from the kernel's {live}")
+    if constant(volume, "SLOTS") != constant(backend, "DIRENT_SLOTS"):
+        raise RuntimeError("DIRENT_SLOTS differs from the volume's SLOTS")
+
+
+def run(command: list[str]) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        command, cwd=STDPAL, capture_output=True, text=True, timeout=600, check=False
+    )
+    if result.returncode != 0:
+        print(result.stdout, result.stderr, file=sys.stderr)
+        raise RuntimeError(f"{command[0]} exited {result.returncode}")
+    return result
+
+
+def main() -> int:
+    OUT.mkdir(parents=True, exist_ok=True)
+    run(["./prepare-sysroot.sh"])
+    pin_constants()
+    binary = OUT / "d5b-harness"
+    run([
+        "rustc", f"+{TOOLCHAIN}", "--edition=2024", "--test", "-D", "warnings",
+        "--cfg", "reemplazo_harness", "--check-cfg=cfg(reemplazo_harness)",
+        "--check-cfg=cfg(test)",
+        "-o", str(binary), "d5b-harness/harness.rs",
+    ])
+    tests = run([str(binary)])
+    print(tests.stdout, end="")
+    if EXPECTED_TESTS not in tests.stdout:
+        raise RuntimeError("the harness did not run exactly 10 passing tests")
+    print("D5B_HARNESS_OK tests=10")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        print(f"D5B_HARNESS_FAIL: {error}", file=sys.stderr)
+        raise SystemExit(1)

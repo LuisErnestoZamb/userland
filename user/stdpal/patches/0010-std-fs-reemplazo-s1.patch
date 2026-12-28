@@ -1,0 +1,590 @@
+diff --git a/library/std/src/sys/fs/mod.rs b/library/std/src/sys/fs/mod.rs
+index e15841b..9827825 100644
+--- a/library/std/src/sys/fs/mod.rs
++++ b/library/std/src/sys/fs/mod.rs
+@@ -35,6 +35,10 @@ cfg_select! {
+         mod motor;
+         use motor as imp;
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        use reemplazo as imp;
++    }
+     target_os = "solid_asp3" => {
+         mod solid;
+         use solid as imp;
+diff --git a/library/std/src/sys/fs/reemplazo.rs b/library/std/src/sys/fs/reemplazo.rs
+new file mode 100644
+index 0000000..883cd69
+--- /dev/null
++++ b/library/std/src/sys/fs/reemplazo.rs
+@@ -0,0 +1,569 @@
++//! `std::fs` over the Reemplazo filesystem syscalls (10–15 and 46–49).
++//!
++//! Only what the kernel offers is offered here. There are no directories to
++//! create or remove, no links, times, locks or descriptor duplication, and no
++//! exclusive create or durable sync: those return `Unsupported` instead of
++//! pretending. `open` of a missing path returns the kernel's `EINVAL`
++//! (`InvalidInput`), because the kernel has no "not found" number.
++
++#![forbid(unsafe_op_in_unsafe_fn)]
++
++use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall3, reemplazo_syscall4};
++use crate::ffi::OsString;
++use crate::fmt;
++use crate::fs::TryLockError;
++use crate::hash::Hash;
++use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
++use crate::path::{Path, PathBuf};
++pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs, copy, exists};
++use crate::sys::time::SystemTime;
++use crate::sys::unsupported;
++
++const NR_OPEN: u64 = 10;
++const NR_CLOSE: u64 = 11;
++const NR_READ: u64 = 12;
++const NR_WRITE: u64 = 13;
++const NR_STAT: u64 = 14;
++const NR_READDIR: u64 = 15;
++const NR_SEEK: u64 = 46;
++const NR_TRUNCATE: u64 = 47;
++const NR_UNLINK: u64 = 48;
++const NR_RENAME: u64 = 49;
++
++const O_RDONLY: u64 = 0;
++const O_WRONLY: u64 = 1;
++const O_RDWR: u64 = 2;
++const O_CREAT: u64 = 0x40;
++const O_TRUNC: u64 = 0x200;
++const O_APPEND: u64 = 0x400;
++
++/// The kernel's per-call cap; a longer read or write is a short one.
++const MAX_IO_LEN: usize = 64 * 1024;
++const STAT_LEN: usize = 16;
++const KIND_DIR: u8 = 1;
++const DIRENT_LEN: usize = 64;
++/// Room for one record per slot of the kernel's volume.
++const DIRENT_SLOTS: usize = 32;
++
++fn check(result: i64) -> io::Result<u64> {
++    if result < 0 {
++        return Err(io::Error::from_raw_os_error(result as i32));
++    }
++    Ok(result as u64)
++}
++
++fn path_bytes(path: &Path) -> &[u8] {
++    path.as_os_str().as_encoded_bytes()
++}
++
++fn invalid_options<T>() -> io::Result<T> {
++    Err(io::const_error!(io::ErrorKind::InvalidInput, "invalid combination of open options"))
++}
++
++pub struct File {
++    fd: u64,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct FileAttr {
++    size: u64,
++    file_type: FileType,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct FileType {
++    is_dir: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct FilePermissions {
++    readonly: bool,
++}
++
++#[derive(Clone, Debug)]
++pub struct OpenOptions {
++    read: bool,
++    write: bool,
++    append: bool,
++    truncate: bool,
++    create: bool,
++    create_new: bool,
++}
++
++#[derive(Copy, Clone, Debug, Default)]
++pub struct FileTimes {}
++
++#[derive(Debug)]
++pub struct DirBuilder {}
++
++pub struct ReadDir {
++    root: PathBuf,
++    records: [u8; DIRENT_SLOTS * DIRENT_LEN],
++    length: usize,
++    next: usize,
++}
++
++pub struct DirEntry {
++    path: PathBuf,
++    name: OsString,
++    file_type: FileType,
++}
++
++impl FileAttr {
++    pub fn size(&self) -> u64 {
++        self.size
++    }
++
++    pub fn perm(&self) -> FilePermissions {
++        FilePermissions { readonly: false }
++    }
++
++    pub fn file_type(&self) -> FileType {
++        self.file_type
++    }
++
++    pub fn modified(&self) -> io::Result<SystemTime> {
++        unsupported()
++    }
++
++    pub fn accessed(&self) -> io::Result<SystemTime> {
++        unsupported()
++    }
++
++    pub fn created(&self) -> io::Result<SystemTime> {
++        unsupported()
++    }
++}
++
++impl FilePermissions {
++    pub fn readonly(&self) -> bool {
++        self.readonly
++    }
++
++    pub fn set_readonly(&mut self, readonly: bool) {
++        self.readonly = readonly;
++    }
++}
++
++impl FileTimes {
++    pub fn set_accessed(&mut self, _t: SystemTime) {}
++    pub fn set_modified(&mut self, _t: SystemTime) {}
++}
++
++impl FileType {
++    pub fn is_dir(&self) -> bool {
++        self.is_dir
++    }
++
++    pub fn is_file(&self) -> bool {
++        !self.is_dir
++    }
++
++    pub fn is_symlink(&self) -> bool {
++        false
++    }
++}
++
++impl OpenOptions {
++    pub fn new() -> OpenOptions {
++        OpenOptions {
++            read: false,
++            write: false,
++            append: false,
++            truncate: false,
++            create: false,
++            create_new: false,
++        }
++    }
++
++    pub fn read(&mut self, read: bool) {
++        self.read = read;
++    }
++
++    pub fn write(&mut self, write: bool) {
++        self.write = write;
++    }
++
++    pub fn append(&mut self, append: bool) {
++        self.append = append;
++    }
++
++    pub fn truncate(&mut self, truncate: bool) {
++        self.truncate = truncate;
++    }
++
++    pub fn create(&mut self, create: bool) {
++        self.create = create;
++    }
++
++    pub fn create_new(&mut self, create_new: bool) {
++        self.create_new = create_new;
++    }
++
++    fn flags(&self) -> io::Result<u64> {
++        let writes = self.write || self.append;
++        if !writes && (self.truncate || self.create || self.create_new) {
++            return invalid_options();
++        }
++        if self.append && self.truncate && !self.create_new {
++            return invalid_options();
++        }
++        if self.create_new {
++            // The kernel has no exclusive create, and a check followed by a
++            // create could overwrite another process's file.
++            return unsupported();
++        }
++        let access = match (self.read, writes) {
++            (true, false) => O_RDONLY,
++            (false, true) => O_WRONLY,
++            (true, true) => O_RDWR,
++            (false, false) => return invalid_options(),
++        };
++        let mut flags = access;
++        if self.append {
++            flags |= O_APPEND;
++        }
++        if self.truncate {
++            flags |= O_TRUNC;
++        }
++        if self.create {
++            flags |= O_CREAT;
++        }
++        Ok(flags)
++    }
++}
++
++impl File {
++    pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
++        File::open_flags(path, opts.flags()?)
++    }
++
++    fn open_flags(path: &Path, flags: u64) -> io::Result<File> {
++        let bytes = path_bytes(path);
++        // SAFETY: `bytes` is a live buffer of exactly the length passed, which
++        // the kernel only reads.
++        let fd = check(unsafe {
++            reemplazo_syscall3(NR_OPEN, bytes.as_ptr() as u64, bytes.len() as u64, flags)
++        })?;
++        Ok(File { fd })
++    }
++
++    pub fn file_attr(&self) -> io::Result<FileAttr> {
++        let mut record = [0u8; STAT_LEN];
++        // SAFETY: `record` is a live, exclusively borrowed buffer of exactly
++        // the length passed.
++        let length = check(unsafe {
++            reemplazo_syscall3(NR_STAT, self.fd, record.as_mut_ptr() as u64, STAT_LEN as u64)
++        })?;
++        if length != STAT_LEN as u64 {
++            return Err(io::const_error!(io::ErrorKind::InvalidData, "short stat record"));
++        }
++        let mut size = [0u8; 8];
++        size.copy_from_slice(&record[..8]);
++        Ok(FileAttr {
++            size: u64::from_le_bytes(size),
++            file_type: FileType { is_dir: record[8] == KIND_DIR },
++        })
++    }
++
++    pub fn fsync(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn datasync(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn lock(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn lock_shared(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn try_lock(&self) -> Result<(), TryLockError> {
++        unsupported().map_err(TryLockError::Error)
++    }
++
++    pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
++        unsupported().map_err(TryLockError::Error)
++    }
++
++    pub fn unlock(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn truncate(&self, size: u64) -> io::Result<()> {
++        // SAFETY: no pointer arguments.
++        check(unsafe { reemplazo_syscall(NR_TRUNCATE, self.fd, size) })?;
++        Ok(())
++    }
++
++    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        let length = buf.len().min(MAX_IO_LEN);
++        if length == 0 {
++            return Ok(0);
++        }
++        // SAFETY: `buf` is exclusively borrowed and at least `length` long.
++        let read = check(unsafe {
++            reemplazo_syscall3(NR_READ, self.fd, buf.as_mut_ptr() as u64, length as u64)
++        })?;
++        Ok((read as usize).min(length))
++    }
++
++    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        match bufs.iter_mut().find(|buf| !buf.is_empty()) {
++            Some(buf) => self.read(buf),
++            None => Ok(0),
++        }
++    }
++
++    pub fn is_read_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let mut chunk = [0u8; 512];
++        let length = cursor.capacity().min(chunk.len());
++        let read = self.read(&mut chunk[..length])?;
++        cursor.append(&chunk[..read]);
++        Ok(())
++    }
++
++    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
++        let length = buf.len().min(MAX_IO_LEN);
++        if length == 0 {
++            return Ok(0);
++        }
++        // SAFETY: `buf` is at least `length` long and only read.
++        let written = check(unsafe {
++            reemplazo_syscall3(NR_WRITE, self.fd, buf.as_ptr() as u64, length as u64)
++        })?;
++        Ok((written as usize).min(length))
++    }
++
++    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        match bufs.iter().find(|buf| !buf.is_empty()) {
++            Some(buf) => self.write(buf),
++            None => Ok(0),
++        }
++    }
++
++    pub fn is_write_vectored(&self) -> bool {
++        false
++    }
++
++    /// Nothing is buffered in user space.
++    pub fn flush(&self) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
++        let (offset, whence) = match pos {
++            SeekFrom::Start(offset) => match i64::try_from(offset) {
++                Ok(offset) => (offset, 0),
++                Err(_) => {
++                    return Err(io::const_error!(io::ErrorKind::InvalidInput, "offset too large"));
++                }
++            },
++            SeekFrom::Current(offset) => (offset, 1),
++            SeekFrom::End(offset) => (offset, 2),
++        };
++        // SAFETY: no pointer arguments.
++        check(unsafe { reemplazo_syscall3(NR_SEEK, self.fd, offset as u64, whence) })
++    }
++
++    pub fn size(&self) -> Option<io::Result<u64>> {
++        Some(self.file_attr().map(|attr| attr.size))
++    }
++
++    pub fn tell(&self) -> io::Result<u64> {
++        self.seek(SeekFrom::Current(0))
++    }
++
++    pub fn duplicate(&self) -> io::Result<File> {
++        unsupported()
++    }
++
++    /// Every file is writable; only that permission can be "set".
++    pub fn set_permissions(&self, perm: FilePermissions) -> io::Result<()> {
++        if perm.readonly { unsupported() } else { Ok(()) }
++    }
++
++    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
++        unsupported()
++    }
++}
++
++impl Drop for File {
++    fn drop(&mut self) {
++        // SAFETY: no pointer arguments; this value owns the descriptor. A
++        // failed close has nobody to report to, as on other platforms.
++        let _ = unsafe { reemplazo_syscall(NR_CLOSE, self.fd, 0) };
++    }
++}
++
++impl fmt::Debug for File {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("File").field("fd", &self.fd).finish()
++    }
++}
++
++impl DirBuilder {
++    pub fn new() -> DirBuilder {
++        DirBuilder {}
++    }
++
++    pub fn mkdir(&self, _p: &Path) -> io::Result<()> {
++        unsupported()
++    }
++}
++
++impl fmt::Debug for ReadDir {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        fmt::Debug::fmt(&self.root, f)
++    }
++}
++
++impl ReadDir {
++    pub fn dir(&self) -> io::Result<Dir> {
++        unsupported()
++    }
++}
++
++impl Iterator for ReadDir {
++    type Item = io::Result<DirEntry>;
++
++    fn next(&mut self) -> Option<io::Result<DirEntry>> {
++        if self.next >= self.length {
++            return None;
++        }
++        let record = &self.records[self.next..self.next + DIRENT_LEN];
++        self.next += DIRENT_LEN;
++        let Some(name) = record.get(2..2 + usize::from(record[1])) else {
++            return Some(Err(io::const_error!(io::ErrorKind::InvalidData, "bad directory record")));
++        };
++        // SAFETY: this target's `OsString` is the plain byte-string backend,
++        // where every byte sequence is a valid encoding.
++        let name = unsafe { OsString::from_encoded_bytes_unchecked(name.to_vec()) };
++        Some(Ok(DirEntry {
++            path: self.root.join(&name),
++            name,
++            file_type: FileType { is_dir: record[0] == KIND_DIR },
++        }))
++    }
++}
++
++impl DirEntry {
++    pub fn path(&self) -> PathBuf {
++        self.path.clone()
++    }
++
++    pub fn file_name(&self) -> OsString {
++        self.name.clone()
++    }
++
++    pub fn metadata(&self) -> io::Result<FileAttr> {
++        stat(&self.path)
++    }
++
++    pub fn file_type(&self) -> io::Result<FileType> {
++        Ok(self.file_type)
++    }
++}
++
++pub fn readdir(path: &Path) -> io::Result<ReadDir> {
++    let dir = File::open_flags(path, O_RDONLY)?;
++    let mut records = [0u8; DIRENT_SLOTS * DIRENT_LEN];
++    // SAFETY: `records` is a live, exclusively borrowed buffer of exactly the
++    // length passed.
++    let length = check(unsafe {
++        reemplazo_syscall3(
++            NR_READDIR,
++            dir.fd,
++            records.as_mut_ptr() as u64,
++            records.len() as u64,
++        )
++    })? as usize;
++    if length > records.len() || length % DIRENT_LEN != 0 {
++        return Err(io::const_error!(io::ErrorKind::InvalidData, "bad directory listing"));
++    }
++    Ok(ReadDir { root: path.to_path_buf(), records, length, next: 0 })
++}
++
++pub fn unlink(path: &Path) -> io::Result<()> {
++    let bytes = path_bytes(path);
++    // SAFETY: `bytes` is a live buffer of exactly the length passed.
++    check(unsafe { reemplazo_syscall(NR_UNLINK, bytes.as_ptr() as u64, bytes.len() as u64) })?;
++    Ok(())
++}
++
++pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
++    let old = path_bytes(old);
++    let new = path_bytes(new);
++    // SAFETY: both are live buffers of exactly the lengths passed.
++    check(unsafe {
++        reemplazo_syscall4(
++            NR_RENAME,
++            old.as_ptr() as u64,
++            old.len() as u64,
++            new.as_ptr() as u64,
++            new.len() as u64,
++        )
++    })?;
++    Ok(())
++}
++
++pub fn stat(path: &Path) -> io::Result<FileAttr> {
++    File::open_flags(path, O_RDONLY)?.file_attr()
++}
++
++/// There are no links, so this is `stat`.
++pub fn lstat(path: &Path) -> io::Result<FileAttr> {
++    stat(path)
++}
++
++pub fn rename_noreplace(_old: &Path, _new: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_perm(_p: &Path, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_perm_nofollow(_p: &Path, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn rmdir(_p: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn remove_dir_all(_path: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn readlink(_p: &Path) -> io::Result<PathBuf> {
++    unsupported()
++}
++
++pub fn symlink(_original: &Path, _link: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn link(_src: &Path, _dst: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn canonicalize(_p: &Path) -> io::Result<PathBuf> {
++    unsupported()
++}
