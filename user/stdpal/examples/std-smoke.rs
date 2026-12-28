@@ -51,7 +51,6 @@ fn fs_round_trip() -> io::Result<usize> {
     file.write_all(PAYLOAD)?;
     drop(file);
     must(fs::read("/STDLINK.TXT")? == PAYLOAD, "fs read back");
-
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -63,7 +62,6 @@ fn fs_round_trip() -> io::Result<usize> {
     file.set_len(9)?;
     must(file.metadata()?.len() == 9, "fs truncate");
     drop(file);
-
     fs::rename("/STDLINK.TXT", "/STDLINK2.TXT")?;
     let mut listed = false;
     for entry in fs::read_dir("/")? {
@@ -131,7 +129,7 @@ pub extern "C" fn main() -> ! {
     println!("STD_LINKED_ALLOC_OK vec_bytes={vec_bytes} string_bytes={string_bytes}");
 
     // 3. fs — `std::fs` over the kernel volume (patch 0010).
-    let bytes = fs_round_trip().unwrap_or_else(|_| fail("fs call"));
+    let bytes = fs_round_trip().unwrap_or_else(|e| fail(&format!("fs call: {e}")));
     println!("STD_LINKED_FS_OK bytes={bytes}");
 
     // 4. thread spawn/join — issue #2's per-thread keys: main installs
