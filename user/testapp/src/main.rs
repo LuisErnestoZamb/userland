@@ -221,7 +221,7 @@ impl TestApp {
         match read(path, |piece| app.notes.load(piece)) {
             Ok(()) => {}
             // There is none yet.
-            Err(sys::EINVAL) => app.notes.load(NEW_NOTES),
+            Err(sys::ENOENT) => app.notes.load(NEW_NOTES),
             Err(errno) => {
                 app.notes.set_incomplete();
                 app.say(format_args!("testapp: cannot read {path} errno={errno}"));
