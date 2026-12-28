@@ -230,9 +230,9 @@ fn fs_proof() {
         sys::fs_open(b"/../ETC/PASSWD", sys::O_RDONLY) == sys::EPERM,
         b"path escape was not refused",
     );
-    // A missing file has no EBADF-style silent fd: the ABI returns EINVAL.
+    // A missing file has no EBADF-style silent fd: the ABI returns ENOENT.
     expect(
-        sys::fs_open(b"/NO-SUCH-FILE.TXT", sys::O_RDONLY) == sys::EINVAL,
+        sys::fs_open(b"/NO-SUCH-FILE.TXT", sys::O_RDONLY) == sys::ENOENT,
         b"missing file opened",
     );
 

@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..6343c2a
 --- /dev/null
 +++ b/library/std/src/sys/io/error/reemplazo.rs
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,65 @@
 +//! I/O errors for Reemplazo's direct negative-errno syscall ABI.
 +//!
 +//! There is no libc and no OS TLS. The current target is single-threaded, so
@@ -36,6 +36,7 @@ index 0000000..6343c2a
 +const EAGAIN: i32 = -11;
 +const ENOMEM: i32 = -12;
 +const EPERM: i32 = -13;
++const ENOENT: i32 = -14;
 +const EBUSY: i32 = -16;
 +const ENOSYS: i32 = -38;
 +
@@ -63,6 +64,7 @@ index 0000000..6343c2a
 +        EAGAIN => WouldBlock,
 +        ENOMEM => OutOfMemory,
 +        EPERM => PermissionDenied,
++        ENOENT => NotFound,
 +        EBUSY => ResourceBusy,
 +        ENOSYS => Unsupported,
 +        _ => Uncategorized,
@@ -76,6 +78,7 @@ index 0000000..6343c2a
 +        EAGAIN => f.write_str("resource temporarily unavailable"),
 +        ENOMEM => f.write_str("out of memory"),
 +        EPERM => f.write_str("operation not permitted"),
++        ENOENT => f.write_str("no such file or directory"),
 +        EBUSY => f.write_str("resource busy"),
 +        ENOSYS => f.write_str("function not implemented"),
 +        _ => write!(f, "unknown error (errno {errno})"),

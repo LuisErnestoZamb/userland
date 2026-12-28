@@ -191,7 +191,7 @@ fn fs_proof() {
         b"path escape was not refused",
     );
     expect(
-        sys::fs_open(b"/NO-SUCH-FILE.TXT", sys::O_RDONLY) == sys::EINVAL,
+        sys::fs_open(b"/NO-SUCH-FILE.TXT", sys::O_RDONLY) == sys::ENOENT,
         b"missing file opened",
     );
 

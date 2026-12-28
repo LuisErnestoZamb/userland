@@ -236,8 +236,8 @@ pub const E2BIG: i64 = -7;
 pub const ENOEXEC: i64 = -8;
 pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
-/// `gfx_framebuffer_size` found no real framebuffer is active, or
-/// `spawn_path` found no such program.
+/// `gfx_framebuffer_size` found no real framebuffer is active, `spawn_path`
+/// found no such program, or `open`, `fs_unlink` or `fs_rename` no such file.
 pub const ENOENT: i64 = -14;
 pub const ENOSYS: i64 = -38;
 /// `SockRecv` had no data ready: call `yield_now` and retry (hito 5). From
