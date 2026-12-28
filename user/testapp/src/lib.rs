@@ -4,14 +4,19 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-/// Longest text; more is refused.
-pub const NOTES_CAP: usize = 4096;
+use core::ops::Range;
+
+use user_app::edit::{Clipboard, Kind, Outcome, TextField};
+
+/// Longest text; more is refused. It is more than a copy may have, so that the
+/// lanes can try one that is too long.
+pub const NOTES_CAP: usize = 6 * 1024;
 
 pub struct Notes {
-    bytes: [u8; NOTES_CAP],
-    len: usize,
-    /// How many bytes at the front were typed.
-    typed: usize,
+    text: TextField<NOTES_CAP>,
+    /// How many bytes at the end are still the file's; the ones before were
+    /// typed or pasted.
+    rest: usize,
     /// How long the file is, as far as it is known.
     stored: usize,
     /// The file is not all here, so saving would lose the rest.
@@ -21,9 +26,8 @@ pub struct Notes {
 impl Default for Notes {
     fn default() -> Self {
         Notes {
-            bytes: [0; NOTES_CAP],
-            len: 0,
-            typed: 0,
+            text: TextField::new(Kind::Document),
+            rest: 0,
             stored: 0,
             incomplete: false,
         }
@@ -34,10 +38,9 @@ impl Notes {
     /// Add a piece of the file at the end. What does not fit is left out, and
     /// the text is then incomplete.
     pub fn load(&mut self, piece: &[u8]) {
-        let count = piece.len().min(NOTES_CAP - self.len);
-        self.bytes[self.len..self.len + count].copy_from_slice(&piece[..count]);
-        self.len += count;
-        self.stored = self.len;
+        let count = self.text.append(piece);
+        self.rest += count;
+        self.stored = self.bytes().len();
         self.incomplete |= count < piece.len();
     }
 
@@ -52,46 +55,67 @@ impl Notes {
 
     /// The file has this text now, or something unknown after a failed save.
     pub fn set_saved(&mut self, saved: bool) {
-        self.stored = if saved { self.len } else { 0 };
+        self.stored = if saved { self.bytes().len() } else { 0 };
     }
 
-    /// Insert a typed byte after the ones typed before; false when full.
+    /// Type a byte at the caret, which begins in front of the file's text;
+    /// false when full.
     pub fn insert(&mut self, byte: u8) -> bool {
-        if self.len == NOTES_CAP {
-            return false;
+        let inserted = self.text.insert(&[byte]);
+        self.count_rest();
+        inserted
+    }
+
+    /// A key of the editor: it types, selects, copies, cuts or pastes.
+    pub fn key(&mut self, key: i64, clipboard: &mut impl Clipboard) -> Outcome {
+        let outcome = self.text.key(key, clipboard);
+        let changed = match outcome {
+            Outcome::Edited => true,
+            Outcome::Said(notice) => notice.changed(),
+            _ => false,
+        };
+        if changed {
+            self.count_rest();
         }
-        self.bytes.copy_within(self.typed..self.len, self.typed + 1);
-        self.bytes[self.typed] = byte;
-        self.typed += 1;
-        self.len += 1;
-        true
+        outcome
+    }
+
+    /// After a change, which ends at the caret: only what is behind it can still
+    /// be the file's.
+    fn count_rest(&mut self) {
+        self.rest = self.rest.min(self.bytes().len() - self.text.caret());
     }
 
     /// Take out everything typed. False, and nothing changes, when saving the
     /// rest would not make the file shorter.
     pub fn shorten(&mut self) -> bool {
-        if self.len - self.typed >= self.stored {
+        if self.rest >= self.stored {
             return false;
         }
-        self.bytes.copy_within(self.typed..self.len, 0);
-        self.len -= self.typed;
-        self.typed = 0;
+        self.text.remove_front(self.bytes().len() - self.rest);
         true
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.text.bytes()
     }
 
     pub fn first_line(&self) -> &str {
         let line = self.bytes().split(|byte| *byte == b'\n').next();
         core::str::from_utf8(line.unwrap_or(&[])).unwrap_or("?")
     }
+
+    /// The selected bytes.
+    pub fn selection(&self) -> Range<usize> {
+        self.text.selection()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use user_app::edit::Notice;
+    use userlib as sys;
 
     #[test]
     fn typed_text_goes_in_front_in_the_order_of_the_keys() {
@@ -149,5 +173,84 @@ mod tests {
         assert_eq!(notes.bytes().len(), NOTES_CAP);
         notes.load(b"more");
         assert_eq!((notes.bytes()[0], notes.bytes().len()), (b'a', NOTES_CAP));
+    }
+
+    /// The clipboard that two processes share.
+    struct Shared(Vec<u8>);
+
+    impl Clipboard for Shared {
+        fn set(&mut self, text: &[u8]) -> i64 {
+            self.0 = text.to_vec();
+            0
+        }
+
+        fn get(&mut self, room: &mut [u8; sys::CLIP_CAP]) -> i64 {
+            room[..self.0.len()].copy_from_slice(&self.0);
+            self.0.len() as i64
+        }
+    }
+
+    #[test]
+    fn what_one_program_copies_the_other_pastes_and_can_drop_again() {
+        let mut shared = Shared(Vec::new());
+        let mut one = Notes::default();
+        one.load(b"one\nmore\n");
+        let select = [sys::KEY_SELECT_END, sys::KEY_CTRL_C];
+        for key in select {
+            one.key(key, &mut shared);
+        }
+        assert_eq!((one.selection(), &shared.0[..]), (0..3, &b"one"[..]));
+
+        let mut other = Notes::default();
+        other.load(b"file");
+        assert!(other.insert(b'<'));
+        let said = other.key(sys::KEY_CTRL_V, &mut shared);
+        assert_eq!(said, Outcome::Said(Notice::Pasted { bytes: 3, lines: 1 }));
+        assert_eq!(other.bytes(), b"<onefile");
+        // Pasted text is typed text.
+        other.set_saved(true);
+        assert!(other.shorten());
+        assert_eq!(other.bytes(), b"file");
+    }
+
+    /// What was cut from the file's own text is not in the rest any more.
+    #[test]
+    fn a_cut_in_the_files_text_leaves_less_of_it() {
+        let mut shared = Shared(Vec::new());
+        let mut notes = Notes::default();
+        notes.load(b"abcdef");
+        assert!(notes.insert(b'x'));
+        for key in [
+            sys::KEY_SELECT_RIGHT,
+            sys::KEY_SELECT_RIGHT,
+            sys::KEY_CTRL_X,
+        ] {
+            notes.key(key, &mut shared);
+        }
+        assert_eq!((notes.bytes(), &shared.0[..]), (&b"xcdef"[..], &b"ab"[..]));
+        notes.set_saved(true);
+        assert!(notes.shorten());
+        assert_eq!(notes.bytes(), b"cdef");
+    }
+
+    /// As a person or a lane gets there: copy everything and paste it behind.
+    #[test]
+    fn the_text_can_grow_past_what_a_copy_may_have() {
+        let mut shared = Shared(Vec::new());
+        let mut notes = Notes::default();
+        notes.load(b"reemplazo user editor\n");
+        let mut said = Outcome::Ignored;
+        for _ in 0..8 {
+            notes.key(sys::KEY_CTRL_A, &mut shared);
+            said = notes.key(sys::KEY_CTRL_C, &mut shared);
+            // The first paste replaces the selection by the same.
+            notes.key(sys::KEY_CTRL_V, &mut shared);
+            notes.key(sys::KEY_CTRL_V, &mut shared);
+        }
+        assert_eq!(said, Outcome::Said(Notice::Copied(2816)));
+        notes.key(sys::KEY_CTRL_A, &mut shared);
+        said = notes.key(sys::KEY_CTRL_C, &mut shared);
+        assert_eq!(said, Outcome::Said(Notice::TooLong(5632)));
+        assert_eq!(shared.0.len(), 2816);
     }
 }

@@ -7,7 +7,10 @@
 //!
 //! | Key | `sendkey` | What it does | Line on the serial port |
 //! |---|---|---|---|
-//! | printable | `a`, `spc`, … | inserts it after what was typed so far, before the text that the file had | — |
+//! | printable | `a`, `spc`, … | inserts it at the caret, which begins before the text that the file had, in place of the selection | — |
+//! | Shift and an arrow, Home, End, PgUp or PgDn | `shift-right`, … | moves the caret and selects; Esc drops the selection | — |
+//! | Ctrl+A | `ctrl-a` | selects everything | — |
+//! | Ctrl+C, Ctrl+X, Ctrl+V | `ctrl-c`, `ctrl-x`, `ctrl-v` | copies, cuts, pastes: see [`user_app::edit`] | `testapp: ` and what the person reads: [`user_app::edit::Notice`] |
 //! | Enter | `ret` | saves `/APP/TESTAPP/NOTES.TXT` and reads it again | `testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok` |
 //! | Home | `home` | writes `/APP/TESTAPP/NOTES.TXT` and leaves it open | `testapp: left open /APP/TESTAPP/NOTES.TXT` |
 //! | Left | `left` | drops what was typed and saves the shorter file (`O_TRUNC`) | `testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok` |
@@ -50,6 +53,7 @@ mod threads;
 
 use core::sync::atomic::Ordering;
 
+use user_app::edit::{self, Outcome, SystemClipboard};
 use user_app::protocol::{Folder, Message, ToApp};
 use user_app::{App, Text};
 use user_gpui::text::{BODY_PX, LINE_HEIGHT, TITLE_PX};
@@ -230,6 +234,16 @@ impl TestApp {
         self.status = Line::of(line);
         // In one write, so that nothing of the kernel's gets inside.
         sys::write_str(Text::<97>::of(format_args!("{}\n", self.status.as_str())).as_str());
+    }
+
+    /// A key of the text. True to repaint.
+    fn edit(&mut self, key: i64) -> bool {
+        match self.notes.key(key, &mut SystemClipboard) {
+            Outcome::Ignored => return false,
+            Outcome::Said(notice) => self.say(format_args!("testapp: {notice}")),
+            Outcome::Moved | Outcome::Edited | Outcome::Submit => {}
+        }
+        true
     }
 
     fn save(&mut self, done: &str) {
@@ -656,11 +670,20 @@ impl App for TestApp {
             canvas.draw_text_sized(at, text, ink, widgets::SUNKEN, size);
         };
         line(0, "Test program", widgets::TEXT, TITLE_PX);
-        line(2, self.notes.first_line(), widgets::TEXT, BODY_PX);
         line(4, self.status.as_str(), widgets::MUTED, BODY_PX);
+        let at = Point::<Pixels> {
+            x: px(widgets::PAD),
+            y: px(widgets::PAD + 2 * LINE_HEIGHT),
+        };
+        let selected = self.notes.selection();
+        let text = self.notes.first_line();
+        edit::paint_line(canvas, at, text, selected, widgets::SUNKEN, BODY_PX);
     }
 
     fn key(&mut self, key: i32) -> bool {
+        if edit::is_selection_key(key.into()) {
+            return self.edit(key.into());
+        }
         match i64::from(key) {
             sys::KEY_ENTER => self.save("saved"),
             sys::KEY_HOME => self.leave_open(),
@@ -703,7 +726,7 @@ impl App for TestApp {
             0x28 => self.outside(),
             0x29 => self.wanted = Some(Folder::Downloads),
             0x2A => self.wanted = Some(Folder::Documents),
-            printable @ 0x20..=0x7E => return self.notes.insert(printable as u8),
+            key @ (sys::KEY_ESC | 0x20..=0x7E) => return self.edit(key),
             _ => return false,
         }
         true

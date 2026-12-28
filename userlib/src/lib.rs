@@ -370,8 +370,22 @@ pub const KEY_HOME: i64 = 0x84;
 pub const KEY_END: i64 = 0x85;
 pub const KEY_PGUP: i64 = 0x86;
 pub const KEY_PGDN: i64 = 0x87;
+/// The same eight keys with Shift held, in the same order.
+pub const KEY_SELECT_UP: i64 = 0x88;
+pub const KEY_SELECT_DOWN: i64 = 0x89;
+pub const KEY_SELECT_LEFT: i64 = 0x8A;
+pub const KEY_SELECT_RIGHT: i64 = 0x8B;
+pub const KEY_SELECT_HOME: i64 = 0x8C;
+pub const KEY_SELECT_END: i64 = 0x8D;
+pub const KEY_SELECT_PGUP: i64 = 0x8E;
+pub const KEY_SELECT_PGDN: i64 = 0x8F;
+/// A letter with Ctrl held is its control code, 1 for A to 26 for Z.
+pub const KEY_CTRL_A: i64 = 0x01;
+pub const KEY_CTRL_C: i64 = 0x03;
+pub const KEY_CTRL_V: i64 = 0x16;
+pub const KEY_CTRL_X: i64 = 0x18;
 
-/// Poll one raw key event: `1..=0x7F` the ASCII byte, `0x80..=0x87` an
+/// Poll one raw key event: `1..=0x7F` the ASCII byte, `0x80..=0x8F` an
 /// extended key, `KEY_NONE` (0) when nothing is waiting — call
 /// [`yield_now`] and retry. No echo, no line discipline: the caller
 /// owns the screen (an exclusive console owner by the VGA claim).
@@ -899,6 +913,9 @@ pub fn fs_revoke(pid: u32, root: &[u8]) -> i64 {
 fn change_roots(nr: u64, pid: u32, root: &[u8]) -> i64 {
     arch::syscall3(nr, pid.into(), root.as_ptr() as u64, root.len() as u64)
 }
+
+/// Longest text that the clipboard takes (the kernel's `CLIPBOARD_CAP`).
+pub const CLIP_CAP: usize = 4096;
 
 /// Replace the global clipboard selection with `bytes` (`74`). Returns `0` on
 /// success, `-1` `EINVAL` when the payload is larger than the 4 KiB cap (the
