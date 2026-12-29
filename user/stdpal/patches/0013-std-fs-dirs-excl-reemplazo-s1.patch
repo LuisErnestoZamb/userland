@@ -1,0 +1,123 @@
+diff --git a/library/std/src/sys/fs/reemplazo.rs b/library/std/src/sys/fs/reemplazo.rs
+index 883cd69..984f2a3 100644
+--- a/library/std/src/sys/fs/reemplazo.rs
++++ b/library/std/src/sys/fs/reemplazo.rs
+@@ -1,10 +1,9 @@
+-//! `std::fs` over the Reemplazo filesystem syscalls (10–15 and 46–49).
++//! `std::fs` over the Reemplazo filesystem syscalls (10–15, 46–49, 91 and 92).
+ //!
+-//! Only what the kernel offers is offered here. There are no directories to
+-//! create or remove, no links, times, locks or descriptor duplication, and no
+-//! exclusive create or durable sync: those return `Unsupported` instead of
+-//! pretending. `open` of a missing path returns the kernel's `EINVAL`
+-//! (`InvalidInput`), because the kernel has no "not found" number.
++//! Only what the kernel offers is offered here. There are no links, times,
++//! locks or descriptor duplication, no working directory to make a path
++//! canonical, and no durable sync of an open file: those return `Unsupported`
++//! instead of pretending.
+ 
+ #![forbid(unsafe_op_in_unsafe_fn)]
+ 
+@@ -29,11 +28,14 @@ const NR_SEEK: u64 = 46;
+ const NR_TRUNCATE: u64 = 47;
+ const NR_UNLINK: u64 = 48;
+ const NR_RENAME: u64 = 49;
++const NR_MKDIR: u64 = 91;
++const NR_RMDIR: u64 = 92;
+ 
+ const O_RDONLY: u64 = 0;
+ const O_WRONLY: u64 = 1;
+ const O_RDWR: u64 = 2;
+ const O_CREAT: u64 = 0x40;
++const O_EXCL: u64 = 0x80;
+ const O_TRUNC: u64 = 0x200;
+ const O_APPEND: u64 = 0x400;
+ 
+@@ -208,11 +210,6 @@ impl OpenOptions {
+         if self.append && self.truncate && !self.create_new {
+             return invalid_options();
+         }
+-        if self.create_new {
+-            // The kernel has no exclusive create, and a check followed by a
+-            // create could overwrite another process's file.
+-            return unsupported();
+-        }
+         let access = match (self.read, writes) {
+             (true, false) => O_RDONLY,
+             (false, true) => O_WRONLY,
+@@ -223,6 +220,10 @@ impl OpenOptions {
+         if self.append {
+             flags |= O_APPEND;
+         }
++        if self.create_new {
++            // `create` and `truncate` are ignored then, as `OpenOptions` says.
++            return Ok(flags | O_CREAT | O_EXCL);
++        }
+         if self.truncate {
+             flags |= O_TRUNC;
+         }
+@@ -415,8 +416,11 @@ impl DirBuilder {
+         DirBuilder {}
+     }
+ 
+-    pub fn mkdir(&self, _p: &Path) -> io::Result<()> {
+-        unsupported()
++    pub fn mkdir(&self, path: &Path) -> io::Result<()> {
++        let bytes = path_bytes(path);
++        // SAFETY: `bytes` is a live buffer of exactly the length passed.
++        check(unsafe { reemplazo_syscall(NR_MKDIR, bytes.as_ptr() as u64, bytes.len() as u64) })?;
++        Ok(())
+     }
+ }
+ 
+@@ -544,8 +548,11 @@ pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
+     unsupported()
+ }
+ 
+-pub fn rmdir(_p: &Path) -> io::Result<()> {
+-    unsupported()
++pub fn rmdir(path: &Path) -> io::Result<()> {
++    let bytes = path_bytes(path);
++    // SAFETY: `bytes` is a live buffer of exactly the length passed.
++    check(unsafe { reemplazo_syscall(NR_RMDIR, bytes.as_ptr() as u64, bytes.len() as u64) })?;
++    Ok(())
+ }
+ 
+ pub fn remove_dir_all(_path: &Path) -> io::Result<()> {
+diff --git a/library/std/src/sys/io/error/reemplazo.rs b/library/std/src/sys/io/error/reemplazo.rs
+index 38cb7b0..fe44e09 100644
+--- a/library/std/src/sys/io/error/reemplazo.rs
++++ b/library/std/src/sys/io/error/reemplazo.rs
+@@ -20,7 +20,10 @@ const ENOMEM: i32 = -12;
+ const EPERM: i32 = -13;
+ const ENOENT: i32 = -14;
+ const EBUSY: i32 = -16;
++const EEXIST: i32 = -17;
++const ENOTDIR: i32 = -20;
+ const ENOSYS: i32 = -38;
++const ENOTEMPTY: i32 = -39;
+ 
+ static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
+ 
+@@ -52,7 +55,10 @@ pub fn decode_error_kind(errno: i32) -> io::ErrorKind {
+         EPERM => PermissionDenied,
+         ENOENT => NotFound,
+         EBUSY => ResourceBusy,
++        EEXIST => AlreadyExists,
++        ENOTDIR => NotADirectory,
+         ENOSYS => Unsupported,
++        ENOTEMPTY => DirectoryNotEmpty,
+         _ => Uncategorized,
+     }
+ }
+@@ -69,7 +75,10 @@ pub fn format_error(errno: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         EPERM => f.write_str("operation not permitted"),
+         ENOENT => f.write_str("no such file or directory"),
+         EBUSY => f.write_str("resource busy"),
++        EEXIST => f.write_str("file exists"),
++        ENOTDIR => f.write_str("not a directory"),
+         ENOSYS => f.write_str("function not implemented"),
++        ENOTEMPTY => f.write_str("directory not empty"),
+         _ => write!(f, "unknown error (errno {errno})"),
+     }
+ }

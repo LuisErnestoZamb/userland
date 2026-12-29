@@ -25,7 +25,7 @@ KERNEL_REPO = Path(
 OUT = STDPAL / "target" / "d5b-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 TOOLCHAIN = "nightly-2026-11-20"
-EXPECTED_TESTS = "test result: ok. 13 passed;"
+EXPECTED_TESTS = "test result: ok. 17 passed;"
 
 
 def constant(source: str, name: str) -> int:
@@ -46,8 +46,10 @@ def pin_constants() -> None:
     pairs = [(name, name) for name in (
         "NR_OPEN", "NR_CLOSE", "NR_READ", "NR_WRITE", "NR_STAT", "NR_READDIR",
         "NR_SEEK", "NR_TRUNCATE", "O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT",
+        "O_EXCL",
         "O_TRUNC", "O_APPEND",
-    )] + [("NR_FS_UNLINK", "NR_UNLINK"), ("NR_FS_RENAME", "NR_RENAME")]
+    )] + [("NR_FS_UNLINK", "NR_UNLINK"), ("NR_FS_RENAME", "NR_RENAME"),
+         ("NR_FS_MKDIR", "NR_MKDIR"), ("NR_FS_RMDIR", "NR_RMDIR")]
     for live, mine in pairs:
         if constant(kernel, live) != constant(backend, mine):
             raise RuntimeError(f"{mine} differs from the kernel's {live}")
@@ -56,7 +58,8 @@ def pin_constants() -> None:
     syscall = (KERNEL_REPO / "kernel/src/userland/syscall.rs").read_text(encoding="utf-8")
     errors = (SYS / "io/error/reemplazo.rs").read_text(encoding="utf-8")
     for name in ("EINVAL", "EFAULT", "EIO", "E2BIG", "ENOEXEC", "EAGAIN",
-                 "ENOMEM", "EPERM", "ENOENT", "ENOSYS"):
+                 "ENOMEM", "EPERM", "ENOENT", "EEXIST", "ENOTDIR", "ENOTEMPTY",
+                 "ENOSYS"):
         if constant(syscall, name) != constant(errors, name):
             raise RuntimeError(f"{name} differs from the kernel's")
 
@@ -85,8 +88,8 @@ def main() -> int:
     tests = run([str(binary)])
     print(tests.stdout, end="")
     if EXPECTED_TESTS not in tests.stdout:
-        raise RuntimeError("the harness did not run exactly 13 passing tests")
-    print("D5B_HARNESS_OK tests=13")
+        raise RuntimeError("the harness did not run exactly 17 passing tests")
+    print("D5B_HARNESS_OK tests=17")
     return 0
 
 

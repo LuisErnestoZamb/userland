@@ -1,12 +1,12 @@
 //! Host proof for the exact generated random, args and fs backends (patches
-//! `0009` and `0010`) and the errno table (`0002` and `0012`) over a fake kernel that models the live rules of
+//! `0009`, `0010` and `0013`) and the errno table (`0002`, `0012` and `0013`) over a fake kernel that models the live rules of
 //! `kernel/src/userland/fs.rs`, `d5b.rs` and `spawn.rs` for those calls.
 
 #![feature(core_io_borrowed_buf)]
 #![feature(io_error_input_output_error, io_error_uncategorized)]
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BorrowedBuf, ErrorKind, SeekFrom};
 use std::mem::MaybeUninit;
 use std::path::Path;
@@ -34,7 +34,9 @@ use sys::random::reemplazo as random;
 
 #[derive(Default)]
 struct Kernel {
+    /// Files, and directories without data.
     files: BTreeMap<Vec<u8>, Vec<u8>>,
+    dirs: BTreeSet<Vec<u8>>,
     open: BTreeMap<u64, (Vec<u8>, u64, usize)>,
     next_fd: u64,
     record: Vec<u8>,
@@ -55,6 +57,7 @@ fn fresh() -> MutexGuard<'static, ()> {
     *KERNEL.lock().unwrap() = None;
     kernel(|k| {
         k.files.insert(b"/".to_vec(), Vec::new());
+        k.dirs.insert(b"/".to_vec());
         k.next_fd = 0x4000_0000;
     });
     guard
@@ -68,6 +71,42 @@ unsafe fn bytes_mut<'a>(address: u64, length: u64) -> &'a mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length as usize) }
 }
 
+/// `vfs::mkdir` and `vfs::rmdir`, with the checks of their system calls.
+fn change_directory(k: &mut Kernel, path: &[u8], make: bool) -> i64 {
+    let slash = path.iter().rposition(|&byte| byte == b'/').unwrap();
+    let parent = &path[..slash.max(1)];
+    if k.files.contains_key(parent) && !k.dirs.contains(parent) {
+        return -20;
+    }
+    if make {
+        if k.files.contains_key(path) {
+            return -17;
+        }
+        if !k.dirs.contains(parent) {
+            return -14;
+        }
+        k.files.insert(path.to_vec(), Vec::new());
+        k.dirs.insert(path.to_vec());
+        return 0;
+    }
+    if !k.files.contains_key(path) {
+        return -14;
+    }
+    if !k.dirs.contains(path) {
+        return -20;
+    }
+    if k.open.values().any(|(open, ..)| open == path) {
+        return -16;
+    }
+    let below = [path, b"/"].concat();
+    if k.files.keys().any(|name| name.starts_with(&below)) {
+        return -39;
+    }
+    k.files.remove(path);
+    k.dirs.remove(path);
+    0
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     const EINVAL: i64 = -1;
@@ -78,6 +117,12 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
         match nr {
             10 => {
                 let path = bytes(a1, a2).to_vec();
+                if a3 & (0x40 | 0x80) == 0x80 {
+                    return EINVAL;
+                }
+                if a3 & 0x80 != 0 && k.files.contains_key(&path) {
+                    return -17;
+                }
                 if !k.files.contains_key(&path) {
                     if a3 & 0x40 == 0 {
                         return EINVAL;
@@ -123,7 +168,7 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         let out = bytes_mut(a2, a3);
                         out[..16].fill(0);
                         out[..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
-                        out[8] = u8::from(path.as_slice() == b"/");
+                        out[8] = u8::from(k.dirs.contains(path));
                         16
                     }
                     15 => {
@@ -132,6 +177,7 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         for name in k.files.keys().filter(|name| name.len() > 1) {
                             let record = &mut out[used..used + 64];
                             record.fill(0);
+                            record[0] = u8::from(k.dirs.contains(name));
                             record[1] = (name.len() - 1) as u8;
                             record[2..1 + name.len()].copy_from_slice(&name[1..]);
                             used += 64;
@@ -170,6 +216,7 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 }
                 None => EINVAL,
             },
+            91 | 92 => change_directory(k, bytes(a1, a2), nr == 91),
             50 => {
                 if a2 < k.record.len() as u64 {
                     return EINVAL;
@@ -241,7 +288,7 @@ fn open_options_map_to_kernel_flags() {
 }
 
 #[test]
-fn invalid_and_unofferable_options_never_reach_the_kernel() {
+fn invalid_options_never_reach_the_kernel() {
     let _serial = fresh();
     let kind = |opts| backend::File::open(Path::new("/n"), &opts).unwrap_err().kind();
     assert_eq!(kind(options(|_| ())), ErrorKind::InvalidInput);
@@ -250,11 +297,11 @@ fn invalid_and_unofferable_options_never_reach_the_kernel() {
         o.truncate(true);
     });
     assert_eq!(kind(truncate_reading), ErrorKind::InvalidInput);
-    let exclusive = options(|o| {
-        o.write(true);
+    let exclusive_reading = options(|o| {
+        o.read(true);
         o.create_new(true);
     });
-    assert_eq!(kind(exclusive), ErrorKind::Unsupported);
+    assert_eq!(kind(exclusive_reading), ErrorKind::InvalidInput);
     assert!(kernel(|k| !k.files.contains_key(&b"/n"[..])));
 }
 
@@ -293,6 +340,74 @@ fn e2big_is_an_argument_list_too_long() {
 #[test]
 fn enoexec_is_uncategorized_as_upstream() {
     assert_eq!(decoded(-8), (ErrorKind::Uncategorized, "exec format error".into()));
+}
+
+/// The kind that the kernel's answer to a refused call becomes.
+fn refused<T>(result: std::io::Result<T>) -> ErrorKind {
+    decoded(result.err().unwrap().raw_os_error().unwrap()).0
+}
+
+#[test]
+fn create_new_makes_a_file_once_and_never_touches_what_is_there() {
+    let _serial = fresh();
+    let exclusive = || {
+        options(|o| {
+            o.write(true);
+            o.create_new(true);
+            // Ignored, as upstream documents.
+            o.create(true);
+            o.truncate(true);
+        })
+    };
+    let file = backend::File::open(Path::new("/new"), &exclusive()).unwrap();
+    assert_eq!(kernel(|k| k.open.values().next().unwrap().1), 1 | 0x40 | 0x80);
+    file.write(b"first").unwrap();
+    drop(file);
+    let again = backend::File::open(Path::new("/new"), &exclusive());
+    assert_eq!(refused(again), ErrorKind::AlreadyExists);
+    assert_eq!(kernel(|k| k.files[&b"/new"[..]].clone()), b"first");
+    backend::DirBuilder::new().mkdir(Path::new("/dir")).unwrap();
+    let over_directory = backend::File::open(Path::new("/dir"), &exclusive());
+    assert_eq!(refused(over_directory), ErrorKind::AlreadyExists);
+    assert_eq!(open_count(), 0);
+}
+
+#[test]
+fn mkdir_makes_a_directory_and_says_why_not() {
+    let _serial = fresh();
+    let mkdir = |path: &str| backend::DirBuilder::new().mkdir(Path::new(path));
+    mkdir("/dir").unwrap();
+    assert!(backend::stat(Path::new("/dir")).unwrap().file_type().is_dir());
+    let listed = backend::readdir(Path::new("/")).unwrap().next().unwrap().unwrap();
+    assert!(listed.file_type().unwrap().is_dir());
+    mkdir("/dir/inner").unwrap();
+    assert_eq!(refused(mkdir("/dir")), ErrorKind::AlreadyExists);
+    assert_eq!(refused(mkdir("/none/inner")), ErrorKind::NotFound);
+    create("/file", b"x");
+    assert_eq!(refused(mkdir("/file")), ErrorKind::AlreadyExists);
+    assert_eq!(refused(mkdir("/file/inner")), ErrorKind::NotADirectory);
+}
+
+#[test]
+fn rmdir_removes_only_an_empty_directory() {
+    let _serial = fresh();
+    let rmdir = |path: &str| backend::rmdir(Path::new(path));
+    backend::DirBuilder::new().mkdir(Path::new("/dir")).unwrap();
+    create("/dir/file", b"x");
+    assert_eq!(refused(rmdir("/dir")), ErrorKind::DirectoryNotEmpty);
+    assert_eq!(refused(rmdir("/dir/file")), ErrorKind::NotADirectory);
+    backend::unlink(Path::new("/dir/file")).unwrap();
+    let open = read_only("/dir").unwrap();
+    assert_eq!(refused(rmdir("/dir")), ErrorKind::ResourceBusy);
+    drop(open);
+    rmdir("/dir").unwrap();
+    assert_eq!(refused(rmdir("/dir")), ErrorKind::NotFound);
+}
+
+#[test]
+fn the_errnos_of_directories_have_a_message() {
+    let messages = [-17, -20, -39].map(|raw| decoded(raw).1);
+    assert_eq!(messages, ["file exists", "not a directory", "directory not empty"]);
 }
 
 #[test]
