@@ -1,8 +1,9 @@
 //! Host proof for the exact generated random, args and fs backends (patches
-//! `0009` and `0010`) over a fake kernel that models the live rules of
+//! `0009` and `0010`) and the errno table (`0002` and `0012`) over a fake kernel that models the live rules of
 //! `kernel/src/userland/fs.rs`, `d5b.rs` and `spawn.rs` for those calls.
 
 #![feature(core_io_borrowed_buf)]
+#![feature(io_error_input_output_error, io_error_uncategorized)]
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -27,6 +28,7 @@ pub mod io {
 
 mod sys;
 use sys::args::reemplazo as args;
+use sys::error;
 use sys::fs::reemplazo as backend;
 use sys::random::reemplazo as random;
 
@@ -38,6 +40,7 @@ struct Kernel {
     record: Vec<u8>,
     random_result: Option<i64>,
     random_calls: Vec<u64>,
+    unlink_result: Option<i64>,
 }
 
 static KERNEL: Mutex<Option<Kernel>> = Mutex::new(None);
@@ -158,6 +161,7 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                 bytes_mut(a1, a2).fill(0x5a);
                 k.random_result.unwrap_or(a2 as i64)
             }
+            48 if k.unlink_result.is_some() => k.unlink_result.unwrap(),
             48 => k.files.remove(bytes(a1, a2)).map_or(EINVAL, |_| 0),
             49 => match k.files.remove(bytes(a1, a2)) {
                 Some(data) => {
@@ -258,6 +262,37 @@ fn invalid_and_unofferable_options_never_reach_the_kernel() {
 fn kernel_errno_reaches_the_error() {
     let _serial = fresh();
     assert_eq!(read_only("/missing").err().unwrap().raw_os_error(), Some(-1));
+}
+
+/// What the errno `raw` becomes: its kind and its message.
+fn decoded(raw: i32) -> (ErrorKind, String) {
+    struct Message(i32);
+    impl fmt::Display for Message {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            error::format_error(self.0, f)
+        }
+    }
+    (error::decode_error_kind(raw), Message(raw).to_string())
+}
+
+#[test]
+fn eio_is_an_input_output_error() {
+    let _serial = fresh();
+    kernel(|k| k.unlink_result = Some(-5));
+    let raw = backend::unlink(Path::new("/a")).unwrap_err().raw_os_error().unwrap();
+    assert_eq!(raw, -5);
+    assert_eq!(decoded(raw), (ErrorKind::InputOutputError, "input/output error".into()));
+}
+
+#[test]
+fn e2big_is_an_argument_list_too_long() {
+    assert_eq!(decoded(-7), (ErrorKind::ArgumentListTooLong, "argument list too long".into()));
+}
+
+/// Upstream has no kind for ENOEXEC; the message tells it from an unknown errno.
+#[test]
+fn enoexec_is_uncategorized_as_upstream() {
+    assert_eq!(decoded(-8), (ErrorKind::Uncategorized, "exec format error".into()));
 }
 
 #[test]

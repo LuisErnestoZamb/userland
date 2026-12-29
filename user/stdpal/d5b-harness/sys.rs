@@ -3,6 +3,9 @@
 #[path = "../target/stdpal/rust-src/library/std/src/sys/reemplazo.rs"]
 pub mod reemplazo;
 
+#[path = "../target/stdpal/rust-src/library/std/src/sys/io/error/reemplazo.rs"]
+pub mod error;
+
 pub mod args;
 pub mod fs;
 pub mod random;
