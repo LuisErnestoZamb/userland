@@ -21,6 +21,9 @@ use userlib as sys;
 #[cfg(target_os = "none")]
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
+/// Where the language is saved. Only the desktop may use a file here.
+const LANGUAGE_FILE: &[u8] = b"/LANGUAGE";
+
 /// The largest surface the kernel gives one process.
 const MAX_WIDTH: i64 = 1280;
 const MAX_HEIGHT: i64 = 800;
@@ -105,6 +108,29 @@ impl System for Machine {
         sys::kernel_log_read(seq, out)
     }
 
+    fn load_language(&mut self, out: &mut [u8]) -> i64 {
+        let fd = sys::fs_open(LANGUAGE_FILE, sys::O_RDONLY);
+        if fd < 0 {
+            return fd;
+        }
+        let read = sys::fs_read(fd, out);
+        let _ = sys::fs_close(fd);
+        read
+    }
+
+    /// The kernel answers the close once the file is on the disk. Without a disk
+    /// for the files it keeps them until the computer is turned off.
+    fn save_language(&mut self, code: &[u8]) -> i64 {
+        let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC;
+        let fd = sys::fs_open(LANGUAGE_FILE, flags);
+        if fd < 0 {
+            return fd;
+        }
+        let written = sys::fs_write(fd, code);
+        let closed = sys::fs_close(fd);
+        if written < 0 { written } else { closed }
+    }
+
     fn time(&mut self) -> i64 {
         sys::time()
     }
@@ -178,14 +204,17 @@ impl Desktop {
         let size = panel_size();
         let pane = Pane::open(0, 0, size.width.0, size.height.0)
             .unwrap_or_else(|errno| fatal("no surface", errno));
+        let mut machine = Machine {
+            menu: None,
+            menu_surface: MenuSurface::default(),
+        };
+        let mut shell = Shell::new(view::client(size));
+        shell.restore_language(&mut machine);
         Desktop {
             size,
             pane,
-            shell: Shell::new(view::client(size)),
-            machine: Machine {
-                menu: None,
-                menu_surface: MenuSurface::default(),
-            },
+            shell,
+            machine,
             turns: Turns::default(),
             pointer: Pointer {
                 x: size.width.0 / 2,

@@ -25,6 +25,10 @@ user-gpui = { path = "../gpui" }
 # The protocol and the windows, shared with the programs in the tabs.
 user-app = { path = "../app" }
 
+[dev-dependencies]
+# What the kernel can say about its steps: the tests see each one translated.
+mmpolicy = { path = "../../../reemplazo/mmpolicy" }
+
 [profile.release]
 panic = "abort"
 

@@ -1,13 +1,13 @@
 //! What the desktop looks like: the strip, the toolbar row, the home screen
 //! and the menu. The painter and the hit test share one geometry.
 
-use user_app::Text;
 use user_app::protocol::Client;
 use user_gpui::tab_strip::{self, Hit, Layout, MAX_ROWS, MAX_TABS, Menu, MenuEntry, TabIcon};
 use user_gpui::text::{BODY_PX, LINE_HEIGHT, TITLE_PX};
 use user_gpui::{Bounds, Canvas, Pixels, Point, Rgba, Size, px, widgets};
 
-use crate::notice::Status;
+use crate::lang::Lang;
+use crate::notice::{Line, Status};
 use crate::programs::{Row, Title};
 use crate::shell::{MenuKind, Shell, Target};
 use crate::system_menu::{PowerOffItem, SystemItem};
@@ -17,18 +17,13 @@ pub mod permission;
 pub mod settings;
 pub mod steps;
 
-const HOME_TITLE: &str = "No hay ningún programa abierto";
-const HOME_HELP: &str = "Haz clic en + para ver los programas, o pulsa del 1 al 9 para abrir uno.";
-const TAB_HINT: &str = "Tab: pestaña siguiente";
-const NO_PROGRAMS: &str = "No hay programas";
-const OPEN: &str = "abierto";
-const MORE: &str = "Más programas";
-const UNAVAILABLE: &str = "no disponible";
 /// The settings' tab, called as in the menu that opens it.
-const SETTINGS: tab_strip::Tab<'_> = tab_strip::Tab {
-    title: SystemItem::Settings.title(),
-    icon: SystemItem::Settings.icon(),
-};
+fn settings_tab(lang: Lang) -> tab_strip::Tab<'static> {
+    tab_strip::Tab {
+        title: SystemItem::Settings.title(lang),
+        icon: SystemItem::Settings.icon(),
+    }
+}
 
 /// Where the programs' windows go on a desktop of this size.
 pub fn client(size: Size<Pixels>) -> Client {
@@ -109,7 +104,7 @@ pub fn paint_strip(canvas: &mut Canvas<'_>, shell: &Shell, hover: Option<Hit>) {
     // Of the tabs there are, only the settings' is not a program's.
     let tabs = titles.each_ref().map(|title| match title {
         Some(title) => program(Some(title)),
-        None => SETTINGS,
+        None => settings_tab(shell.lang()),
     });
     let layout = layout(shell, canvas.size());
     tab_strip::paint(
@@ -127,31 +122,36 @@ pub fn paint_strip(canvas: &mut Canvas<'_>, shell: &Shell, hover: Option<Hit>) {
 
 /// Paint the whole desktop. A program's window covers the content panel.
 pub fn paint(canvas: &mut Canvas<'_>, shell: &Shell, hover: Option<Hit>) {
+    let (lang, texts) = (shell.lang(), shell.lang().texts());
     paint_strip(canvas, shell, hover);
     let content = tab_strip::content(canvas.size());
     let panel = free(shell, canvas.size());
     canvas.fill_rect(content, tab_strip::SURROUND);
     canvas.fill_rect(panel, widgets::SUNKEN);
     if !shell.steps().is_empty() {
-        steps::paint(canvas, shell.steps());
+        steps::paint(canvas, shell.steps(), lang);
     }
-    let hint = if shell.tabs().len() > 1 { TAB_HINT } else { "" };
+    let hint = if shell.tabs().len() > 1 {
+        texts.tab_hint
+    } else {
+        ""
+    };
     // The most urgent one: a program that is about to be ended.
     let text = match (shell.status(), shell.notice(), shell.tabs().active()) {
-        (Some(slow @ Status::Slow(_)), ..) => Text::<160>::of(format_args!("{slow}")),
-        (_, Some(notice), _) => Text::of(format_args!("{notice}")),
-        (Some(opening), ..) => Text::of(format_args!("{opening}")),
+        (Some(slow @ Status::Slow(_)), ..) => slow.text(lang),
+        (_, Some(notice), _) => notice.text(lang),
+        (Some(opening), ..) => opening.text(lang),
         (None, None, Some(tab)) => match tab.program() {
-            Some(name) => Text::of(format_args!("{}", name.title())),
-            None => Text::of(format_args!("{}", SETTINGS.title)),
+            Some(name) => Line::of(format_args!("{}", name.title())),
+            None => Line::of(format_args!("{}", texts.settings)),
         },
-        (None, None, None) => Text::new(),
+        (None, None, None) => Line::new(),
     };
     tab_strip::paint_toolbar(canvas, "", text.as_str(), hint);
     match shell.tabs().active() {
         None => {
-            paint_line(canvas, panel, -2, HOME_TITLE, widgets::TEXT, TITLE_PX);
-            paint_line(canvas, panel, 0, HOME_HELP, widgets::MUTED, BODY_PX);
+            paint_line(canvas, panel, -2, texts.home_title, widgets::TEXT, TITLE_PX);
+            paint_line(canvas, panel, 0, texts.home_help, widgets::MUTED, BODY_PX);
         }
         // The panel is in sight until the program shows its window.
         Some(Tab {
@@ -159,14 +159,14 @@ pub fn paint(canvas: &mut Canvas<'_>, shell: &Shell, hover: Option<Hit>) {
             opened: false,
             ..
         }) => {
-            let text = Text::<64>::of(format_args!("{}", Status::Opening(name)));
+            let text = Status::Opening(name).text(lang);
             paint_line(canvas, panel, 0, text.as_str(), widgets::MUTED, TITLE_PX);
         }
         Some(_) => {
             if let Some(state) = shell.settings() {
                 settings::paint(canvas, state, panel);
             } else if let Some(question) = shell.question() {
-                permission::paint(canvas, &question, panel);
+                permission::paint(canvas, &question, panel, lang);
             }
         }
     }
@@ -202,22 +202,27 @@ fn paint_line(
 
 /// Paint the menu on a surface of its own.
 pub fn paint_menu(canvas: &mut Canvas<'_>, shell: &Shell, menu: &Menu, selected: usize) {
+    let (lang, texts) = (shell.lang(), shell.lang().texts());
     let menu = menu.on_own_surface();
     tab_strip::paint_menu_surface(canvas, &menu);
     if shell.menu_kind() == Some(MenuKind::System) {
         let entries = SystemItem::ALL.map(|item| MenuEntry {
             tab: tab_strip::Tab {
-                title: item.title(),
+                title: item.title(lang),
                 icon: item.icon(),
             },
-            state: if item.is_available() { "" } else { UNAVAILABLE },
+            state: if item.is_available() {
+                ""
+            } else {
+                texts.unavailable
+            },
         });
         return tab_strip::paint_menu_rows(canvas, &menu, &entries, selected);
     }
     if shell.menu_kind() == Some(MenuKind::PowerOff) {
         let entries = PowerOffItem::ALL.map(|item| MenuEntry {
             tab: tab_strip::Tab {
-                title: item.title(),
+                title: item.title(lang),
                 icon: item.icon(),
             },
             state: "",
@@ -225,7 +230,7 @@ pub fn paint_menu(canvas: &mut Canvas<'_>, shell: &Shell, menu: &Menu, selected:
         return tab_strip::paint_menu_rows(canvas, &menu, &entries, selected);
     }
     if shell.programs().is_empty() {
-        return tab_strip::paint_menu_note(canvas, &menu, NO_PROGRAMS);
+        return tab_strip::paint_menu_note(canvas, &menu, texts.no_programs);
     }
     let titles: [Option<Title>; MAX_ROWS] = core::array::from_fn(|row| match shell.menu_row(row) {
         Some(Row::Open(name)) => Some(name.title()),
@@ -236,14 +241,14 @@ pub fn paint_menu(canvas: &mut Canvas<'_>, shell: &Shell, menu: &Menu, selected:
         match shell.menu_row(row) {
             Some(Row::More) => MenuEntry {
                 tab: tab_strip::Tab {
-                    title: MORE,
+                    title: texts.more,
                     icon: TabIcon::Program,
                 },
                 state: "",
             },
             Some(Row::Open(name)) if open(name) => MenuEntry {
                 tab: program(titles[row].as_ref()),
-                state: OPEN,
+                state: texts.open,
             },
             _ => MenuEntry {
                 tab: program(titles[row].as_ref()),

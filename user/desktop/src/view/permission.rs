@@ -7,9 +7,8 @@ use user_gpui::text::{CAPTION_PX, TITLE_PX};
 use user_gpui::widgets::{self, State, ToolbarButton};
 use user_gpui::{Bounds, Canvas, Pixels, Point, px};
 
+use crate::lang::{Lang, fill};
 use crate::permission::{self, Button, Question};
-
-const NOTE: &str = "Permitir siempre: pendiente del registro de configuración";
 
 const WIDTH: i32 = 480;
 const HEIGHT: i32 = 140;
@@ -46,13 +45,13 @@ impl Place {
     }
 }
 
-pub fn text(question: &Question) -> Text<96> {
-    let folder = permission::title(question.folder);
+pub fn text(question: &Question, lang: Lang) -> Text<96> {
+    let folder = permission::title(lang, question.folder);
     let name = question.name.title();
-    Text::of(format_args!("¿Permitir a {name} acceder a {folder}?"))
+    fill(lang.texts().ask_folder, &[&name, &folder])
 }
 
-pub fn paint(canvas: &mut Canvas<'_>, question: &Question, panel: Bounds<Pixels>) {
+pub fn paint(canvas: &mut Canvas<'_>, question: &Question, panel: Bounds<Pixels>, lang: Lang) {
     let place = Place::new(panel);
     let (x, y) = (place.frame.origin.x.0 + PAD, place.frame.origin.y.0);
     canvas.fill_rounded(place.frame, RADIUS, RADIUS, widgets::RAISED);
@@ -61,14 +60,24 @@ pub fn paint(canvas: &mut Canvas<'_>, question: &Question, panel: Bounds<Pixels>
         let at = Point { x: px(x), y: px(y) };
         canvas.draw_text_sized(at, text, ink, widgets::RAISED, size);
     };
-    line(y + 18, text(question).as_str(), widgets::TEXT, TITLE_PX);
-    line(y + 104, NOTE, widgets::MUTED, CAPTION_PX);
+    line(
+        y + 18,
+        text(question, lang).as_str(),
+        widgets::TEXT,
+        TITLE_PX,
+    );
+    line(
+        y + 104,
+        lang.texts().always_note,
+        widgets::MUTED,
+        CAPTION_PX,
+    );
     for (frame, button) in place.buttons.into_iter().zip(Button::ALL) {
         if button.is_available() {
             let selected = button == question.selected;
-            ToolbarButton::new(button.title(), State::Normal, selected).paint(canvas, frame);
+            ToolbarButton::new(button.title(lang), State::Normal, selected).paint(canvas, frame);
         } else {
-            paint_unavailable(canvas, button.title(), frame);
+            paint_unavailable(canvas, button.title(lang), frame);
         }
     }
 }
@@ -101,15 +110,21 @@ mod tests {
             place: 0,
             selected: Button::No,
         };
-        for folder in [Folder::Documents, Folder::Downloads] {
-            question.folder = folder;
-            assert!(font.measure(text(&question).as_str(), TITLE_PX) <= WIDTH - 2 * PAD);
+        for lang in Lang::ALL {
+            for folder in [Folder::Documents, Folder::Downloads] {
+                question.folder = folder;
+                let text = text(&question, lang);
+                let width = font.measure(text.as_str(), TITLE_PX);
+                assert!(width <= WIDTH - 2 * PAD, "{}: {width}", text.as_str());
+            }
+            assert!(font.measure(lang.texts().always_note, CAPTION_PX) <= WIDTH - 2 * PAD);
         }
-        assert!(font.measure(NOTE, CAPTION_PX) <= WIDTH - 2 * PAD);
         let place = Place::new(area(4, 70, 856, 378));
         for (frame, button) in place.buttons.iter().zip(Button::ALL) {
             let room = frame.size.width.0 - 8;
-            assert!(font.measure(button.title(), CAPTION_PX) <= room);
+            for lang in Lang::ALL {
+                assert!(font.measure(button.title(lang), CAPTION_PX) <= room);
+            }
             let at = (frame.origin.x.0 + 3, frame.origin.y.0 + 3);
             assert_eq!(place.hit(at.0, at.1), Some(button));
         }

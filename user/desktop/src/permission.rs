@@ -4,6 +4,7 @@
 use user_app::protocol::Folder;
 use userlib as sys;
 
+use crate::lang::Lang;
 use crate::programs::Name;
 
 /// The buttons, from left to right.
@@ -19,11 +20,12 @@ pub enum Button {
 impl Button {
     pub const ALL: [Button; 3] = [Button::Once, Button::Always, Button::No];
 
-    pub fn title(self) -> &'static str {
+    pub fn title(self, lang: Lang) -> &'static str {
+        let texts = lang.texts();
         match self {
-            Button::Once => "Permitir una vez",
-            Button::Always => "Permitir siempre",
-            Button::No => "No",
+            Button::Once => texts.allow_once,
+            Button::Always => texts.allow_always,
+            Button::No => texts.no,
         }
     }
 
@@ -33,10 +35,11 @@ impl Button {
 }
 
 /// What the person calls the folder.
-pub fn title(folder: Folder) -> &'static str {
+pub fn title(lang: Lang, folder: Folder) -> &'static str {
+    let texts = lang.texts();
     match folder {
-        Folder::Documents => "Documentos",
-        Folder::Downloads => "Descargas",
+        Folder::Documents => texts.documents,
+        Folder::Downloads => texts.downloads,
     }
 }
 

@@ -90,6 +90,12 @@ impl System for Obedient {
     fn driver_retry(&mut self) -> i64 {
         0
     }
+    fn load_language(&mut self, _: &mut [u8]) -> i64 {
+        sys::ENOENT
+    }
+    fn save_language(&mut self, _: &[u8]) -> i64 {
+        0
+    }
     fn time(&mut self) -> i64 {
         0
     }
@@ -361,4 +367,59 @@ fn the_question_about_a_folder_is_painted() {
     dump("question.ppm", SIZE, &asked);
     shell.press(&mut system, once);
     assert_eq!(target(&shell, SIZE, x, y), Target::Elsewhere);
+}
+
+/// Everything the desktop paints itself is another picture in each language.
+#[test]
+fn every_part_is_painted_in_each_language() {
+    use crate::settings::{Hit as InSettings, Section};
+    let mut all: Vec<Vec<Vec<u32>>> = Vec::new();
+    for lang in Lang::ALL {
+        let mut system = Obedient {
+            steps: STEPS,
+            ..Obedient::default()
+        };
+        let mut shell = Shell::new(client(SIZE));
+        shell.press(&mut system, Target::Strip(Hit::System));
+        shell.press(&mut system, Target::MenuRow(2));
+        let choose = |section| Target::Settings(InSettings::Section(section));
+        shell.press(&mut system, choose(Section::Language));
+        let place = settings::Place::new(free(&shell, SIZE));
+        let row = place.languages[lang as usize].origin;
+        let row = target(&shell, SIZE, row.x.0 + 5, row.y.0 + 5);
+        assert_eq!(row, Target::Settings(InSettings::Language(lang)));
+        shell.press(&mut system, row);
+        shell.poll(&mut system);
+
+        let picture = |shell: &Shell| render(SIZE, |canvas| paint(canvas, shell, None));
+        let mut pictures = vec![("language", picture(&shell))];
+        for (name, section) in [
+            ("ssh", Section::Ssh),
+            ("drivers", Section::Drivers),
+            ("logs", Section::Logs),
+        ] {
+            shell.press(&mut system, choose(section));
+            pictures.push((name, picture(&shell)));
+        }
+        shell.press(&mut system, Target::Strip(Hit::Close(0)));
+        pictures.push(("home", picture(&shell)));
+        for (name, picture) in &pictures {
+            assert!(!picture.contains(&0x00FF_00FF));
+            dump(&format!("{name}-{}.ppm", lang.code()), SIZE, picture);
+        }
+        let mut pictures: Vec<_> = pictures.into_iter().map(|(_, picture)| picture).collect();
+        shell.press(&mut system, Target::Strip(Hit::System));
+        for _ in 0..2 {
+            let place = menu(&shell, SIZE);
+            let size = place.frame.size;
+            pictures.push(render(size, |canvas| paint_menu(canvas, &shell, &place, 0)));
+            shell.press(&mut system, Target::MenuRow(0));
+        }
+        for other in &all {
+            for (at, (one, two)) in pictures.iter().zip(other).enumerate() {
+                assert_ne!(one, two, "{lang:?}: picture {at}");
+            }
+        }
+        all.push(pictures);
+    }
 }

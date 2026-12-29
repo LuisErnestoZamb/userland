@@ -2,6 +2,8 @@
 
 use user_gpui::tab_strip::TabIcon;
 
+use crate::lang::Lang;
+
 /// One row of the menu.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SystemItem {
@@ -18,11 +20,12 @@ impl SystemItem {
         SystemItem::Settings,
     ];
 
-    pub const fn title(self) -> &'static str {
+    pub const fn title(self, lang: Lang) -> &'static str {
+        let texts = lang.texts();
         match self {
-            SystemItem::PowerOff => "Apagar",
-            SystemItem::Suspend => "Suspender",
-            SystemItem::Settings => "Configuración",
+            SystemItem::PowerOff => texts.power_off,
+            SystemItem::Suspend => texts.suspend,
+            SystemItem::Settings => texts.settings,
         }
     }
 
@@ -55,11 +58,12 @@ impl PowerOffItem {
     pub const ALL: [PowerOffItem; 3] =
         [PowerOffItem::Question, PowerOffItem::Yes, PowerOffItem::No];
 
-    pub fn title(self) -> &'static str {
+    pub fn title(self, lang: Lang) -> &'static str {
+        let texts = lang.texts();
         match self {
-            PowerOffItem::Question => "¿Apagar ahora?",
-            PowerOffItem::Yes => "Sí",
-            PowerOffItem::No => "No",
+            PowerOffItem::Question => texts.power_off_now,
+            PowerOffItem::Yes => texts.yes,
+            PowerOffItem::No => texts.no,
         }
     }
 
@@ -77,11 +81,27 @@ mod tests {
 
     #[test]
     fn the_rows_are_these_in_this_order() {
-        let titles = SystemItem::ALL.map(SystemItem::title);
-        assert_eq!(titles, ["Apagar", "Suspender", "Configuración"]);
+        for (lang, titles, question) in [
+            (
+                Lang::English,
+                ["Power off", "Suspend", "Settings"],
+                ["Power off now?", "Yes", "No"],
+            ),
+            (
+                Lang::Spanish,
+                ["Apagar", "Suspender", "Configuración"],
+                ["¿Apagar ahora?", "Sí", "No"],
+            ),
+            (
+                Lang::French,
+                ["Éteindre", "Mettre en veille", "Paramètres"],
+                ["Éteindre maintenant ?", "Oui", "Non"],
+            ),
+        ] {
+            assert_eq!(SystemItem::ALL.map(|item| item.title(lang)), titles);
+            assert_eq!(PowerOffItem::ALL.map(|item| item.title(lang)), question);
+        }
         let available = SystemItem::ALL.map(SystemItem::is_available);
         assert_eq!(available, [true, false, true]);
-        let question = PowerOffItem::ALL.map(PowerOffItem::title);
-        assert_eq!(question, ["¿Apagar ahora?", "Sí", "No"]);
     }
 }

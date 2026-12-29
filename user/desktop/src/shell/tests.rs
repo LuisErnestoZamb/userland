@@ -79,6 +79,10 @@ struct Machine {
     /// What the next grants answer, and the folders on the disk.
     grant_errno: Option<i64>,
     folders: Vec<&'static str>,
+    /// The saved language, how often it was saved, and the answer to that.
+    language: Option<Vec<u8>>,
+    language_saves: u32,
+    language_errno: i64,
 }
 
 impl Machine {
@@ -113,6 +117,9 @@ impl Machine {
             retries: 0,
             grant_errno: None,
             folders: vec!["/DOC"],
+            language: None,
+            language_saves: 0,
+            language_errno: 0,
         }
     }
 
@@ -350,6 +357,23 @@ impl System for Machine {
     fn driver_retry(&mut self) -> i64 {
         self.retries += 1;
         self.retry
+    }
+
+    fn load_language(&mut self, out: &mut [u8]) -> i64 {
+        let Some(code) = &self.language else {
+            return sys::ENOENT;
+        };
+        let count = out.len().min(code.len());
+        out[..count].copy_from_slice(&code[..count]);
+        count as i64
+    }
+
+    fn save_language(&mut self, code: &[u8]) -> i64 {
+        self.language_saves += 1;
+        if self.language_errno == 0 {
+            self.language = Some(code.into());
+        }
+        self.language_errno
     }
 
     fn time(&mut self) -> i64 {
@@ -1472,6 +1496,12 @@ fn a_flood_of_messages_does_not_hold_the_shell() {
         fn driver_retry(&mut self) -> i64 {
             self.0.driver_retry()
         }
+        fn load_language(&mut self, out: &mut [u8]) -> i64 {
+            self.0.load_language(out)
+        }
+        fn save_language(&mut self, code: &[u8]) -> i64 {
+            self.0.save_language(code)
+        }
         fn time(&mut self) -> i64 {
             self.0.time()
         }
@@ -1904,7 +1934,10 @@ fn the_settings_open_where_they_were_closed() {
     open_settings(&mut desk);
     let settings = desk.shell.settings().unwrap();
     assert_eq!(settings.section(), Section::Drivers);
-    assert_eq!(settings.devices().all()[0].state(), "sin driver");
+    assert_eq!(
+        settings.devices().all()[0].state(Lang::English),
+        "no driver"
+    );
 }
 
 #[test]
@@ -2125,4 +2158,69 @@ fn a_covered_question_takes_no_answer() {
     desk.rest();
     assert!(desk.tabs().is_empty(), "it did not hide in time");
     assert_eq!(desk.shell.question(), None);
+}
+
+/// Whatever is in the file, and also without one, there is a language.
+#[test]
+fn the_language_is_english_unless_another_was_saved() {
+    let saved = [
+        (None, Lang::English),
+        (Some(&b"en"[..]), Lang::English),
+        (Some(b"es"), Lang::Spanish),
+        (Some(b"fr"), Lang::French),
+        (Some(b""), Lang::English),
+        (Some(b"de"), Lang::English),
+        (Some(b"fr and much more than that"), Lang::English),
+    ];
+    for (code, lang) in saved {
+        let mut desk = Desk::new(&[("A", Good)]);
+        assert_eq!(desk.shell.lang(), Lang::English);
+        desk.machine.language = code.map(Into::into);
+        desk.shell.restore_language(&mut desk.machine);
+        assert_eq!(desk.shell.lang(), lang, "{code:?}");
+        assert_eq!(desk.machine.language_saves, 0);
+    }
+}
+
+#[test]
+fn a_chosen_language_is_used_at_once_and_saved() {
+    let mut desk = Desk::new(&[("A", Good)]);
+    let choose = |desk: &mut Desk, lang| {
+        desk.shell.take_changed();
+        desk.click(Target::Settings(settings::Hit::Language(lang)));
+        assert!(desk.shell.take_changed());
+        assert_eq!(desk.shell.lang(), lang);
+    };
+    desk.click(Target::Strip(Hit::System));
+    desk.click(Target::MenuRow(2));
+    let section = settings::Hit::Section(Section::Language);
+    desk.click(Target::Settings(section));
+    choose(&mut desk, Lang::French);
+    assert_eq!(desk.machine.language.as_deref(), Some(&b"fr"[..]));
+    // The same one again is not written again.
+    choose(&mut desk, Lang::French);
+    assert_eq!(desk.machine.language_saves, 1);
+    // The keys go round.
+    for (lang, code) in [(Lang::English, b"en"), (Lang::Spanish, b"es")] {
+        desk.type_key(sys::KEY_ENTER);
+        assert_eq!(desk.shell.lang(), lang);
+        assert_eq!(desk.machine.language.as_deref(), Some(&code[..]));
+    }
+
+    // A disk that fails: the person has it now, and knows about the next start.
+    desk.machine.language_errno = sys::EIO;
+    choose(&mut desk, Lang::English);
+    let failed = Notice::CannotSaveLanguage(sys::EIO);
+    assert_eq!(desk.shell.notice(), Some(failed));
+    desk.machine.language_errno = 0;
+    choose(&mut desk, Lang::French);
+    assert_eq!(desk.shell.notice(), None);
+    // It stays when the tab closes.
+    desk.type_key(sys::KEY_ESC);
+    assert_eq!(desk.shell.lang(), Lang::French);
+
+    let mut next = Desk::new(&[("A", Good)]);
+    next.machine.language = desk.machine.language.clone();
+    next.shell.restore_language(&mut next.machine);
+    assert_eq!(next.shell.lang(), Lang::French);
 }

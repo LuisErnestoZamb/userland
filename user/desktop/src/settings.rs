@@ -6,6 +6,8 @@ use core::fmt::Write;
 use user_app::Text;
 use userlib as sys;
 
+use crate::lang::Lang;
+use crate::notice::Notice;
 use crate::shell::System;
 
 /// The entries of the menu at the left.
@@ -14,17 +16,25 @@ pub enum Section {
     Ssh,
     Drivers,
     Logs,
+    Language,
 }
 
 impl Section {
     /// Top to bottom.
-    pub const ALL: [Section; 3] = [Section::Ssh, Section::Drivers, Section::Logs];
+    pub const ALL: [Section; 4] = [
+        Section::Ssh,
+        Section::Drivers,
+        Section::Logs,
+        Section::Language,
+    ];
 
-    pub fn title(self) -> &'static str {
+    pub fn title(self, lang: Lang) -> &'static str {
+        let texts = lang.texts();
         match self {
-            Section::Ssh => "SSH server",
-            Section::Drivers => "Drivers",
-            Section::Logs => "Logs",
+            Section::Ssh => texts.section_ssh,
+            Section::Drivers => texts.section_drivers,
+            Section::Logs => texts.section_logs,
+            Section::Language => texts.section_language,
         }
     }
 
@@ -41,6 +51,7 @@ pub enum Hit {
     Section(Section),
     /// The switch of the section on the right.
     Switch,
+    Language(Lang),
 }
 
 const MAX_DEVICES: usize = 64;
@@ -74,14 +85,9 @@ impl Device {
         Text::of(format_args!("{:04X}:{:04X}", self.vendor, self.product))
     }
 
-    pub fn state(&self) -> &'static str {
-        match self.state {
-            0 => "detectado",
-            1 => "cargado",
-            2 => "funciona",
-            3 => "sin driver",
-            _ => "?",
-        }
+    pub fn state(&self, lang: Lang) -> &'static str {
+        let states = &lang.texts().device_states;
+        states.get(usize::from(self.state)).copied().unwrap_or("?")
     }
 }
 
@@ -250,6 +256,9 @@ impl Log {
     }
 }
 
+/// Room for the saved language. A longer text is not one.
+const CODE_CAP: usize = 8;
+
 /// The section and the switch of the log stay as they were when the tab
 /// closes, until the computer is turned off.
 pub struct Settings {
@@ -258,6 +267,7 @@ pub struct Settings {
     follow_log: bool,
     devices: Devices,
     log: Log,
+    language: Lang,
 }
 
 impl Settings {
@@ -268,6 +278,7 @@ impl Settings {
             follow_log: false,
             devices: Devices::new(),
             log: Log::new(),
+            language: Lang::default(),
         }
     }
 
@@ -291,18 +302,46 @@ impl Settings {
         &self.log
     }
 
+    pub fn language(&self) -> Lang {
+        self.language
+    }
+
+    /// Take the language that was saved, if there is one.
+    pub(crate) fn restore_language(&mut self, system: &mut impl System) {
+        let mut code = [0; CODE_CAP];
+        let read = usize::try_from(system.load_language(&mut code)).unwrap_or(0);
+        let saved = code.get(..read).and_then(Lang::parse);
+        self.language = saved.unwrap_or_default();
+    }
+
+    /// Use `language` from now on, also when it cannot be saved.
+    pub(crate) fn choose_language(
+        &mut self,
+        system: &mut impl System,
+        language: Lang,
+    ) -> Result<(), Notice> {
+        if language == self.language {
+            return Ok(());
+        }
+        self.language = language;
+        match system.save_language(language.code().as_bytes()) {
+            errno if errno < 0 => Err(Notice::CannotSaveLanguage(errno)),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn show(&mut self, system: &mut impl System, section: Section) {
         self.section = section;
         match section {
             Section::Ssh => self.ssh = Ssh::read(system),
             Section::Drivers => self.devices.read(system),
-            Section::Logs => {}
+            Section::Logs | Section::Language => {}
         }
     }
 
-    /// The switch of the section. The one of the SSH server shows what the
-    /// kernel says afterwards. The error is the kernel's errno.
-    pub(crate) fn toggle(&mut self, system: &mut impl System) -> Result<(), i64> {
+    /// The switch of the section, or the next language. The one of the SSH
+    /// server shows what the kernel says afterwards. The error is for the person.
+    pub(crate) fn toggle(&mut self, system: &mut impl System) -> Result<(), Notice> {
         match self.section {
             Section::Ssh => {
                 let answer = match self.ssh {
@@ -312,18 +351,19 @@ impl Settings {
                 };
                 self.ssh = Ssh::read(system);
                 if answer < 0 {
-                    return Err(answer);
+                    return Err(Notice::CannotSwitchSsh(answer));
                 }
             }
             Section::Drivers => {}
             Section::Logs => self.follow_log = !self.follow_log,
+            Section::Language => return self.choose_language(system, self.language.next()),
         }
         Ok(())
     }
 
     /// One key, except Tab and Esc, which are the shell's. The error is that of
     /// [`Self::toggle`].
-    pub(crate) fn key(&mut self, system: &mut impl System, key: i64) -> Result<(), i64> {
+    pub(crate) fn key(&mut self, system: &mut impl System, key: i64) -> Result<(), Notice> {
         const SPACE: i64 = b' ' as i64;
         match key {
             sys::KEY_UP => self.show(system, self.section.moved(-1)),
@@ -343,7 +383,7 @@ impl Settings {
     pub(crate) fn is_live(&self) -> bool {
         match self.section {
             Section::Ssh => true,
-            Section::Drivers => false,
+            Section::Drivers | Section::Language => false,
             Section::Logs => self.follow_log,
         }
     }
@@ -353,7 +393,7 @@ impl Settings {
         let before = (self.ssh, self.log.last);
         match self.section {
             Section::Ssh => self.ssh = Ssh::read(system),
-            Section::Drivers => {}
+            Section::Drivers | Section::Language => {}
             Section::Logs => self.log.read(system),
         }
         before != (self.ssh, self.log.last)
@@ -369,11 +409,11 @@ mod tests {
 
     #[test]
     fn the_sections_are_these_in_this_order() {
-        let titles = Section::ALL.map(Section::title);
-        assert_eq!(titles, ["SSH server", "Drivers", "Logs"]);
+        let titles = Section::ALL.map(|section| section.title(Lang::English));
+        assert_eq!(titles, ["SSH server", "Drivers", "Logs", "Language"]);
         assert_eq!(Section::Ssh.moved(-1), Section::Ssh);
         assert_eq!(Section::Ssh.moved(1), Section::Drivers);
-        assert_eq!(Section::Logs.moved(1), Section::Logs);
+        assert_eq!(Section::Language.moved(1), Section::Language);
     }
 
     #[test]
@@ -384,7 +424,10 @@ mod tests {
         entry[13..17].copy_from_slice(b"SA\x01A");
         let device = Device::parse(&entry);
         assert_eq!(device.ids().as_str(), "8086:27C4");
-        assert_eq!((device.name(), device.state()), ("SA?A", "sin driver"));
+        assert_eq!(
+            (device.name(), device.state(Lang::Spanish)),
+            ("SA?A", "sin driver")
+        );
     }
 
     fn record(number: u64, text: &str) -> Vec<u8> {

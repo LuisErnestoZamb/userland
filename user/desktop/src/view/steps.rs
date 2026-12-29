@@ -8,10 +8,8 @@ use user_gpui::text::{BODY_PX, CAPTION_PX, LINE_HEIGHT};
 use user_gpui::widgets::{self, State, ToolbarButton};
 use user_gpui::{Bounds, Canvas, Pixels, Point, Size, px, tab_strip};
 
+use crate::lang::{self, Lang};
 use crate::steps::{SHOWN, Steps};
-
-const TITLE: &str = "Qué está haciendo el sistema";
-const RETRY: &str = "Reintentar";
 
 /// Between the programs and the panel.
 const GAP: i32 = 4;
@@ -45,7 +43,7 @@ impl Place {
     }
 }
 
-pub fn paint(canvas: &mut Canvas<'_>, steps: &Steps) {
+pub fn paint(canvas: &mut Canvas<'_>, steps: &Steps, lang: Lang) {
     let place = Place::new(canvas.size());
     canvas.fill_rect(place.frame, widgets::PANEL);
     let x = place.frame.origin.x.0 + SIDE;
@@ -54,17 +52,18 @@ pub fn paint(canvas: &mut Canvas<'_>, steps: &Steps) {
         let at = Point { x: px(x), y: px(y) };
         canvas.draw_text_sized(at, text, ink, widgets::PANEL, BODY_PX);
     };
-    label(canvas, x, y + 4, TITLE, widgets::TEXT);
+    label(canvas, x, y + 4, lang.texts().steps_title, widgets::TEXT);
     if steps.can_retry() {
-        ToolbarButton::new(RETRY, State::Normal, true).paint(canvas, place.retry);
+        ToolbarButton::new(lang.texts().retry, State::Normal, true).paint(canvas, place.retry);
     }
     let last = steps.lines().len().saturating_sub(1);
     for (row, step) in steps.lines().iter().enumerate() {
         let y = y + TITLE_H + row as i32 * LINE_HEIGHT;
+        let (mark, text) = (lang::step(lang, step.mark()), lang::step(lang, step.text()));
         if step.is_error() {
-            paint_error(canvas, x, y, step.mark());
+            paint_error(canvas, x, y, mark.as_str());
         } else {
-            label(canvas, x, y, step.mark(), widgets::MUTED);
+            label(canvas, x, y, mark.as_str(), widgets::MUTED);
         }
         // The newest one is what is going on.
         let is_news = row == last || step.is_error();
@@ -73,7 +72,7 @@ pub fn paint(canvas: &mut Canvas<'_>, steps: &Steps) {
         } else {
             widgets::MUTED
         };
-        label(canvas, x + MARK_W, y, step.text(), ink);
+        label(canvas, x + MARK_W, y, text.as_str(), ink);
     }
 }
 
@@ -117,17 +116,16 @@ mod tests {
         }
     }
 
-    /// On the narrowest desktop, with one of the kernel's longest lines.
+    /// On the narrowest desktop. The kernel's lines are in the tests of `lang`.
     #[test]
     fn the_texts_fit() {
         let font = AaFont::embedded().unwrap();
         let place = Place::new(area(0, 0, 864, 600).size);
-        let text = "Rechazado: Red inalambrica, este sistema no puede comprobar firmas";
-        let room = place.frame.size.width.0 - 2 * SIDE - MARK_W;
-        assert!(font.measure(text, BODY_PX) <= room);
-        assert!(font.measure("en curso", BODY_PX) < MARK_W);
-        assert!(font.measure(RETRY, CAPTION_PX) <= RETRY_W - 12);
-        let title_end = SIDE + font.measure(TITLE, BODY_PX);
-        assert!(place.frame.origin.x.0 + title_end < place.retry.origin.x.0);
+        assert_eq!(place.frame.size.width.0 - 2 * SIDE - MARK_W, 756);
+        for texts in Lang::ALL.map(Lang::texts) {
+            assert!(font.measure(texts.retry, CAPTION_PX) <= RETRY_W - 12);
+            let title_end = SIDE + font.measure(texts.steps_title, BODY_PX);
+            assert!(place.frame.origin.x.0 + title_end < place.retry.origin.x.0);
+        }
     }
 }

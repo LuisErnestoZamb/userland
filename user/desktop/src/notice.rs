@@ -1,11 +1,14 @@
 //! What the toolbar row tells the person when something did not go well.
 
-use core::fmt;
-
+use user_app::Text;
 use userlib as sys;
 
+use crate::lang::{Lang, fill};
 use crate::programs::Name;
 use crate::system_menu::SystemItem;
+
+/// One line of the toolbar.
+pub type Line = Text<160>;
 
 /// What the shell is waiting for, while it does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -16,11 +19,12 @@ pub enum Status {
     Slow(Name),
 }
 
-impl fmt::Display for Status {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Status {
+    pub fn text(self, lang: Lang) -> Line {
+        let texts = lang.texts();
         match self {
-            Status::Opening(name) => write!(f, "Abriendo {}…", name.title()),
-            Status::Slow(name) => write!(f, "{} no responde…", name.title()),
+            Status::Opening(name) => fill(texts.opening, &[&name.title()]),
+            Status::Slow(name) => fill(texts.slow, &[&name.title()]),
         }
     }
 }
@@ -45,57 +49,45 @@ pub enum Notice {
     CannotPowerOff(i64),
     /// The SSH server did not start or stop, for this errno.
     CannotSwitchSsh(i64),
+    /// The next start will not know the language, for this errno.
+    CannotSaveLanguage(i64),
     /// The kernel looks for the drivers again.
     Retrying,
     /// Nobody looks for them any more.
     CannotRetry,
 }
 
-impl fmt::Display for Notice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (name, errno) = match self {
-            Notice::Refused(name, errno) => (name.title(), *errno),
-            Notice::Crashed(name) => {
-                return write!(f, "{} ha fallado y se ha cerrado.", name.title());
+impl Notice {
+    pub fn text(self, lang: Lang) -> Line {
+        let texts = lang.texts();
+        match self {
+            Notice::Refused(name, errno) => {
+                let other: Line;
+                let reason = match errno {
+                    sys::EAGAIN => texts.too_many,
+                    sys::E2BIG => texts.too_big,
+                    sys::ENOEXEC => texts.damaged,
+                    sys::ENOENT => texts.not_found,
+                    sys::ENOMEM => texts.no_memory,
+                    sys::EIO => texts.disk_error,
+                    _ => {
+                        other = fill(texts.other_error, &[&errno]);
+                        other.as_str()
+                    }
+                };
+                fill(texts.refused, &[&name.title(), &reason])
             }
-            Notice::Ended(name) => return write!(f, "{} se ha cerrado.", name.title()),
-            Notice::Silent(name) => {
-                return write!(f, "{} no respondía y se ha cerrado.", name.title());
-            }
-            Notice::Unavailable(item) => {
-                return write!(f, "{}: no disponible todavía.", item.title());
-            }
-            Notice::CannotPowerOff(errno) => {
-                return write!(f, "No se puede apagar el equipo (error {errno}).");
-            }
-            Notice::CannotSwitchSsh(errno) => {
-                return write!(f, "No se puede cambiar el servidor SSH (error {errno}).");
-            }
-            Notice::NoRoomForSettings => {
-                return write!(
-                    f,
-                    "No se puede abrir {}: hay demasiadas pestañas abiertas. Cierra una.",
-                    SystemItem::Settings.title()
-                );
-            }
-            Notice::Retrying => return f.write_str("Reintentando…"),
-            Notice::CannotRetry => return f.write_str("No se puede reintentar ahora"),
-            Notice::NoMenu(errno) => {
-                return write!(
-                    f,
-                    "No se puede mostrar la lista de programas (error {errno})."
-                );
-            }
-        };
-        write!(f, "No se puede abrir {name}: ")?;
-        match errno {
-            sys::EAGAIN => f.write_str("hay demasiados programas abiertos. Cierra uno."),
-            sys::E2BIG => f.write_str("el programa es demasiado grande."),
-            sys::ENOEXEC => f.write_str("el programa está dañado."),
-            sys::ENOENT => f.write_str("no se encuentra el programa."),
-            sys::ENOMEM => f.write_str("no queda memoria. Cierra otro programa."),
-            sys::EIO => f.write_str("el disco no se puede leer."),
-            _ => write!(f, "error {errno}."),
+            Notice::NoRoomForSettings => fill(texts.no_room_for_settings, &[]),
+            Notice::Crashed(name) => fill(texts.crashed, &[&name.title()]),
+            Notice::Ended(name) => fill(texts.ended, &[&name.title()]),
+            Notice::Silent(name) => fill(texts.silent, &[&name.title()]),
+            Notice::NoMenu(errno) => fill(texts.no_menu, &[&errno]),
+            Notice::Unavailable(item) => fill(texts.not_yet, &[&item.title(lang)]),
+            Notice::CannotPowerOff(errno) => fill(texts.cannot_power_off, &[&errno]),
+            Notice::CannotSwitchSsh(errno) => fill(texts.cannot_switch_ssh, &[&errno]),
+            Notice::CannotSaveLanguage(errno) => fill(texts.cannot_save_language, &[&errno]),
+            Notice::Retrying => fill(texts.retrying, &[]),
+            Notice::CannotRetry => fill(texts.cannot_retry, &[]),
         }
     }
 }
@@ -120,10 +112,8 @@ mod tests {
             sys::EIO,
             i64::MIN,
         ];
-        let mut texts: Vec<String> = errnos
-            .map(|errno| Notice::Refused(name, errno).to_string())
-            .to_vec();
-        for notice in [
+        let mut notices = errnos.map(|errno| Notice::Refused(name, errno)).to_vec();
+        notices.extend([
             Notice::NoRoomForSettings,
             Notice::Crashed(name),
             Notice::Ended(name),
@@ -132,18 +122,22 @@ mod tests {
             Notice::Unavailable(SystemItem::Suspend),
             Notice::CannotPowerOff(sys::EIO),
             Notice::CannotSwitchSsh(sys::EAGAIN),
+            Notice::CannotSaveLanguage(sys::EIO),
             Notice::Retrying,
             Notice::CannotRetry,
-        ] {
-            texts.push(notice.to_string());
-        }
-        for status in [Status::Opening(name), Status::Slow(name)] {
-            texts.push(status.to_string());
-        }
+        ]);
         let font = AaFont::embedded().unwrap();
-        for (at, text) in texts.iter().enumerate() {
-            assert!(font.measure(text, CAPTION_PX) <= 640, "{text}");
-            assert!(!texts[..at].contains(text), "{text}");
+        for lang in Lang::ALL {
+            let mut texts: Vec<_> = notices.iter().map(|notice| notice.text(lang)).collect();
+            texts.extend([Status::Opening(name), Status::Slow(name)].map(|s| s.text(lang)));
+            let texts: Vec<_> = texts.iter().map(Text::as_str).collect();
+            // The hint is at the right end, 21 pixels from the edge.
+            let room = 864 - 3 * 21 - font.measure(lang.texts().tab_hint, CAPTION_PX);
+            for (at, text) in texts.iter().enumerate() {
+                assert!(font.measure(text, CAPTION_PX) <= room, "{text}");
+                assert!(!text.contains("{}"), "{text}");
+                assert!(!texts[..at].contains(text), "{text}");
+            }
         }
     }
 }

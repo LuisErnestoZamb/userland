@@ -26,6 +26,7 @@ use user_app::protocol::{Client, Folder, Inbox, Message, ToApp, ToShell};
 use user_gpui::tab_strip::{Hit, MAX_TABS};
 use userlib as sys;
 
+use crate::lang::Lang;
 use crate::launcher::{self, Choice};
 use crate::notice::{Notice, Status};
 use crate::permission::{self, Button, Question};
@@ -76,6 +77,9 @@ pub trait System {
     fn power_off(&mut self) -> i64;
     fn sshd_state(&mut self, op: u64) -> i64;
     fn kernel_log_read(&mut self, seq: u64, out: &mut [u8]) -> i64;
+    /// What [`System::save_language`] wrote last, also before this boot.
+    fn load_language(&mut self, out: &mut [u8]) -> i64;
+    fn save_language(&mut self, code: &[u8]) -> i64;
     /// Milliseconds since boot, negative when there is no clock.
     fn time(&mut self) -> i64;
     /// A line for the serial port.
@@ -247,6 +251,17 @@ impl Shell {
             next_id: 0,
             changed: true,
         }
+    }
+
+    /// Speak the language that the person chose at an earlier start.
+    pub fn restore_language(&mut self, system: &mut impl System) {
+        self.settings.restore_language(system);
+        self.changed = true;
+    }
+
+    /// The language of every text.
+    pub fn lang(&self) -> Lang {
+        self.settings.language()
     }
 
     pub fn tabs(&self) -> &Tabs {
@@ -574,14 +589,19 @@ impl Shell {
                 let done = self.settings.toggle(system);
                 self.switched(done);
             }
+            settings::Hit::Language(language) => {
+                let done = self.settings.choose_language(system, language);
+                self.switched(done);
+            }
         }
     }
 
     /// A switch may have moved in the settings.
-    fn switched(&mut self, done: Result<(), i64>) {
-        if let Err(errno) = done {
-            self.notice = Some(Notice::CannotSwitchSsh(errno));
-        } else if let Some(Notice::CannotSwitchSsh(_)) = self.notice {
+    fn switched(&mut self, done: Result<(), Notice>) {
+        if let Err(notice) = done {
+            self.notice = Some(notice);
+        } else if let Some(Notice::CannotSwitchSsh(_) | Notice::CannotSaveLanguage(_)) = self.notice
+        {
             self.notice = None;
         }
         self.settings_read = None;
@@ -845,7 +865,7 @@ impl Shell {
             selected: Button::No,
         });
         self.changed = true;
-        let title = permission::title(folder);
+        let title = permission::title(Lang::English, folder);
         print(system, format_args!("desktop: {name} asks for {title}\n"));
     }
 

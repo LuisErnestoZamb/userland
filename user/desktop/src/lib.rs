@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod lang;
 pub mod launcher;
 pub mod notice;
 pub mod pace;
