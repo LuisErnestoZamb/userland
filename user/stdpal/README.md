@@ -56,46 +56,63 @@ Load-bearing facts (do not remove):
   save/restore in the ISR stubs) — never just the flag.
 - The single syscall seam is `library/std/src/sys/reemplazo.rs` (**D-23**).
 
-## 3. Proven vs not proven
+## 3. Running the proofs
 
-**Proven:** the pinned nightly + rust-src installation; the custom-target cfg;
-source compilation of upstream `core`/`alloc`/`std` (diagnostic count **0**,
-`STD-BUILD-LOG.md`); a fixed static `ET_EXEC` satisfying the load-layout
-invariants; no post-v1 (SSE4+/AVX) mnemonics in the linked image
-(`user/stdpal/scan_isa.py`, two-argument form).
+| Command, from the kernel checkout next to this one | Machine | What it runs |
+|---|---|---|
+| `cargo xtask stdharness` | the Mac; no VM, no Docker | `stdsrc`, then the six harnesses below, about 3 minutes |
+| `cargo xtask stdsrc` | the Mac | only the preparer, twice, with the same digest both times |
+| `cargo xtask smoke-user` | the lanes VM (Docker and QEMU) | `examples/std-smoke.rs` in ring 3 |
 
-**Not proven:** any *execution* of a `std`-linked binary in ring 3 (D5a +
-UAL-7 and D6 + UAL-8 have landed; what remains is D5b's capability set and
-the `rt` startup contract), real hardware, GPUI compatibility, or the root
-workspace's QEMU smoke chains.
+`stdharness` needs `python3`, `git` and the pinned nightly. It runs every step
+even after a failure, prints one `PASS` or `FAIL` line per step, and ends with
+`STDHARNESS_OK steps=7` and status 0, or `STDHARNESS_FAILED` and status 1. A
+`*-harness` directory it does not know is a failure too. `cargo xtask check`
+does not run it, because of the time it takes: run it after any change in this
+directory or in the kernel constants that the harnesses read.
 
-## 4. Remaining work for a *running* official `std`
+| Step | What it proves | Success line |
+|---|---|---|
+| `stdsrc` | the patched `rust-src` is reproducible | `STDSRC_REPRO_OK digest=…` |
+| `link` | the std example links; the gate refuses the empty image; no instruction after x86-64-v1 | `LINK_HARNESS_OK … husk=reject isa=ok` |
+| `alloc` | the allocator | `ALLOC_HARNESS_OK tests=25 mutations=15 survivors=0` |
+| `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=13 mutations=8 survivors=0` |
+| `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
+| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=13` |
+| `thread` | threads, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=15 mutations=6 survivors=0` |
 
-The full area table (PAL dispatch, allocation, stdio, args/env, threads, TLS,
-futex, time, filesystem, random, process/rt, runtime acceptance) lives in the
-git history of this file and is carried forward by
-`docs/std-port-plan.md` + the D-stage packets (`35-…`, `41-…` in
-`docs/agent-briefs/`). Short form:
+To run one alone, from this directory: `python3 <step>-harness/run.py`. It
+reads the kernel's constants from `../../../reemplazo`, or from
+`REEMPLAZO_KERNEL_REPO` if that is set. Its logs are in
+`target/<step>-harness/`. Do not run two at once: they share the generated tree.
 
-1. **D5a + UAL-7** — clocks (42–44): the `sys/time` / `sys/thread` backends
-   and the shared syscall seam landed as patch `0006`
-   (`Instant`/`SystemTime`/chunked `sleep`); what remains is the ring-3
-   pacing proof (the operator's `desktoptest` lane).
-2. **D6 + UAL-8** — threads, TLS base publication, futex (52–57): the `std`
-   backends landed as patch `0007` (`Thread`/join/trampoline over 52–54,
-   the futex over 56/57, `Mutex`/`Condvar`/`RwLock`/`Once`/`Parker`
-   selecting the shared futex modules) and the temporary `singlethread`
-   probe flag is **removed** — the target now reports `target_has_threads`
-   and the `std` build stays at 0 diagnostics. D-33: the model is
-   **preemptive**. The key-TLS identity question is settled (issue #2,
-   option (a): per-thread value tables at each thread's `IA32_FS_BASE`, with
-   the main table published by `tls_set` 55), proved by the thread
-   harness's `set_current` spawn test. What remains: the ring-3 two-thread
-   proof in the operator's `smoke-user` lane.
-3. **D5b** — random/entropy (45), fs seek/truncate/unlink/rename (46–49),
-   proc_args (50), mem_map_aligned (51).
-4. **D7 / UAL-9** — spawn_path / wait_any / pipes (58–60).
-5. Runtime acceptance — a ring-3 `std` lane asserting only what actually runs.
+The harnesses compile the real backends for the Mac against a fake kernel. Only
+`smoke-user` executes `std` in ring 3. After the kernel's own markers it expects,
+in this order:
+
+```text
+STD_LINKED_FORMAT_OK  STD_LINKED_ALLOC_OK  STD_LINKED_FS_OK
+STD_LINKED_THREAD_OK  STD_LINKED_TIME_OK   STD_ALLOC_ARENA_OK
+STD_STDERR_OK         STD_HASHMAP_OK       STD_STDIN_WAITING
+STD_STDIN_OK          STD_ARGS_OK          STD_LINKED_EXIT_OK
+USER_RETURN_OK
+```
+
+A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails.
+
+## 4. Status
+
+`std` runs in ring 3 under QEMU: the `smoke-user` lane passed on the lanes VM
+with the markers above (reemplazo issue #78, S1). Not proven, or missing:
+
+- any run on real hardware;
+- upstream's `rt` startup: the examples are `#![no_main]` and enter at `main`;
+- `mkdir`, `rmdir` and exclusive create, which need new system calls;
+- `std::process` and `std::net`, which have no backend here;
+- many allocations over 96 KiB: each takes a mapping of its own, and the
+  kernel does not reuse the 4 MiB of addresses.
+
+The open work is in issue #78.
 
 ## 5. Stage history (one line each)
 
