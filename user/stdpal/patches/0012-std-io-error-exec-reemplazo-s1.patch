@@ -1,0 +1,35 @@
+diff --git a/library/std/src/sys/io/error/reemplazo.rs b/library/std/src/sys/io/error/reemplazo.rs
+index 04c934d..38cb7b0 100644
+--- a/library/std/src/sys/io/error/reemplazo.rs
++++ b/library/std/src/sys/io/error/reemplazo.rs
+@@ -12,6 +12,9 @@ use crate::{fmt, io};
+ 
+ const EINVAL: i32 = -1;
+ const EFAULT: i32 = -2;
++const EIO: i32 = -5;
++const E2BIG: i32 = -7;
++const ENOEXEC: i32 = -8;
+ const EAGAIN: i32 = -11;
+ const ENOMEM: i32 = -12;
+ const EPERM: i32 = -13;
+@@ -40,6 +43,10 @@ pub fn decode_error_kind(errno: i32) -> io::ErrorKind {
+         EINVAL => InvalidInput,
+         // Upstream has no distinct ErrorKind for EFAULT.
+         EFAULT => Uncategorized,
++        EIO => InputOutputError,
++        E2BIG => ArgumentListTooLong,
++        // Upstream's table (`unix.rs`) leaves ENOEXEC uncategorized too.
++        ENOEXEC => Uncategorized,
+         EAGAIN => WouldBlock,
+         ENOMEM => OutOfMemory,
+         EPERM => PermissionDenied,
+@@ -54,6 +61,9 @@ pub fn format_error(errno: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+     match errno {
+         EINVAL => f.write_str("invalid argument"),
+         EFAULT => f.write_str("bad address"),
++        EIO => f.write_str("input/output error"),
++        E2BIG => f.write_str("argument list too long"),
++        ENOEXEC => f.write_str("exec format error"),
+         EAGAIN => f.write_str("resource temporarily unavailable"),
+         ENOMEM => f.write_str("out of memory"),
+         EPERM => f.write_str("operation not permitted"),

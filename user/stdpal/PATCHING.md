@@ -17,6 +17,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0009-std-random-args-reemplazo-s1.patch` | `sys/random/reemplazo.rs` now draws from `random_bytes` (45), so `HashMap` seeds are real, and `sys/args/reemplazo.rs` reads the `proc_args` record (50) |
 | `patches/0010-std-fs-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/fs` and its backend over 10–15 and 46–49. What the kernel does not offer (mkdir, rmdir, links, times, locks, duplicate, exclusive create, sync) is `Unsupported`; a missing path is the kernel's `EINVAL`. `env` and `paths` stay on upstream's `unsupported` arm: the kernel carries no environment and no working directory. `python3 d5b-harness/run.py` is the host proof of both patches |
 | `patches/0011-std-alloc-arena-reemplazo-s1.patch` | `sys/alloc/reemplazo` with an arena and a free list instead of one mapping per allocation (issue #78, S1), locked with the futex calls 56/57 |
+| `patches/0012-std-io-error-exec-reemplazo-s1.patch` | `EIO`, `E2BIG` and `ENOEXEC` in `sys/io/error/reemplazo.rs`, with the kinds of upstream's `sys/io/error/unix.rs` (issue #78, S1): `InputOutputError`, `ArgumentListTooLong`, and `Uncategorized` for `ENOEXEC`, which upstream does not map. `python3 d5b-harness/run.py` is the host proof |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
