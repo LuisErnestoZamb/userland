@@ -8,7 +8,9 @@
 //! 2. `STD_LINKED_ALLOC_OK` — `Vec`/`String`/`HashMap` growth through the
 //!    arena-backed `GlobalAlloc` (patch `0011`) and the free path;
 //! 3. `STD_LINKED_FS_OK` — `std::fs` over the kernel volume (patch `0010`):
-//!    write, seek, truncate, rename, list and remove, byte-exact;
+//!    write, seek, truncate, rename, list and remove, byte-exact, then
+//!    `create_dir`, `create_new` and `remove_dir` (patch `0013`), with the kind
+//!    of each refusal;
 //! 4. `STD_LINKED_THREAD_OK` — `std::thread::spawn`/`join` with issue #2's
 //!    per-thread key values: the child starts on its own zeroed table
 //!    (reads `0`, not main's `0xA`), writes `0xB`, and main's value
@@ -93,7 +95,43 @@ fn fs_round_trip() -> io::Result<usize> {
         fs::read("/STDLINK2.TXT").is_err(),
         "fs removed file stays removed",
     );
+    directories()?;
     Ok(PAYLOAD.len())
+}
+
+/// Make a directory and a new file in it, and remove both. Each refusal has the
+/// kind that upstream gives it.
+fn directories() -> io::Result<()> {
+    let refused = |result: io::Result<()>, kind: io::ErrorKind, case: &str| {
+        must(matches!(result, Err(e) if e.kind() == kind), case);
+    };
+    let create_new = || File::create_new("/STDDIR/NEW.TXT");
+    fs::create_dir("/STDDIR")?;
+    must(fs::metadata("/STDDIR")?.is_dir(), "fs new directory");
+    let again = fs::create_dir("/STDDIR");
+    refused(
+        again,
+        io::ErrorKind::AlreadyExists,
+        "fs directory made twice",
+    );
+    create_new()?.write_all(b"new")?;
+    let again = create_new().map(drop);
+    refused(
+        again,
+        io::ErrorKind::AlreadyExists,
+        "fs create_new of a file",
+    );
+    must(
+        fs::read("/STDDIR/NEW.TXT")? == b"new",
+        "fs create_new kept it",
+    );
+    let full = fs::remove_dir("/STDDIR");
+    refused(full, io::ErrorKind::DirectoryNotEmpty, "fs full directory");
+    fs::remove_file("/STDDIR/NEW.TXT")?;
+    fs::remove_dir("/STDDIR")?;
+    let gone = fs::remove_dir("/STDDIR");
+    refused(gone, io::ErrorKind::NotFound, "fs removed directory");
+    Ok(())
 }
 
 /// The kernel's limits for one process (`mmpolicy`): live mappings, and pages of

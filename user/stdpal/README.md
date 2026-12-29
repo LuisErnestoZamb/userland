@@ -107,7 +107,10 @@ with the markers above (reemplazo issue #78, S1). Not proven, or missing:
 
 - any run on real hardware;
 - upstream's `rt` startup: the examples are `#![no_main]` and enter at `main`;
-- `mkdir`, `rmdir` and exclusive create, which need new system calls;
+- `create_dir`, `remove_dir` and `create_new` in ring 3: `std-smoke` checks them
+  before `STD_LINKED_FS_OK`, but the lane has not run since they were added;
+- `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
+  `Unsupported`;
 - `std::process` and `std::net`, which have no backend here;
 - many allocations over 96 KiB: each takes a mapping of its own, and the
   kernel does not reuse the 4 MiB of addresses.
