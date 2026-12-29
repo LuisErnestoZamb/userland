@@ -1,4 +1,4 @@
-//! What the settings window knows: its sections, its switches, the devices and
+//! What the settings' tab knows: its sections, its switches, the devices and
 //! the last lines of the log. How it looks is in [`crate::view::settings`].
 
 use core::fmt::Write;
@@ -35,15 +35,12 @@ impl Section {
     }
 }
 
-/// What was under a click in the window.
+/// What was under a click in the tab.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     Section(Section),
     /// The switch of the section on the right.
     Switch,
-    Close,
-    /// A part of the window that does nothing.
-    Inside,
 }
 
 const MAX_DEVICES: usize = 64;
@@ -253,7 +250,7 @@ impl Log {
     }
 }
 
-/// The section and the switch of the log stay as they were when the window
+/// The section and the switch of the log stay as they were when the tab
 /// closes, until the computer is turned off.
 pub struct Settings {
     section: Section,
@@ -324,7 +321,7 @@ impl Settings {
         Ok(())
     }
 
-    /// One key, except Esc, which closes the window. The error is that of
+    /// One key, except Tab and Esc, which are the shell's. The error is that of
     /// [`Self::toggle`].
     pub(crate) fn key(&mut self, system: &mut impl System, key: i64) -> Result<(), i64> {
         const SPACE: i64 = b' ' as i64;

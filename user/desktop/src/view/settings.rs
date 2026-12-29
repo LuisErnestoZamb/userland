@@ -1,16 +1,15 @@
-//! The settings window. It is painted on the desktop, whose panel is free while
-//! it is open: the kernel gives a process no surface of this size besides.
+//! What the settings' tab shows. It is painted on the desktop itself, in the
+//! place where the other tabs have their program's window.
 
 use user_app::Text;
 use user_gpui::shape::area;
-use user_gpui::text::{BODY_PX, CAPTION_PX, LINE_HEIGHT, TITLE_PX};
+use user_gpui::text::{BODY_PX, CAPTION_PX, LINE_HEIGHT};
 use user_gpui::widgets::{self, State, ToolbarButton};
 use user_gpui::{Bounds, Canvas, Pixels, Point, Rgba, px};
 
 use super::UNAVAILABLE;
 use crate::settings::{Hit, LOG_LINES, Section, Settings, Ssh};
 
-const TITLE: &str = "Configuración";
 const SSH_SWITCH: &str = "Habilitar";
 const SSH_RUNNING: &str = "En marcha, en el puerto 2222";
 const SSH_STOPPED: &str = "Detenido hasta el próximo arranque";
@@ -22,22 +21,16 @@ const NO_LOG: &str = "Sin líneas todavía";
 const LOG_OFF: &str = "El registro está desactivado";
 const NO_DEVICES: &str = "No hay dispositivos";
 
-const MAX_W: i32 = 900;
-const MAX_H: i32 = 480;
-const MARGIN: i32 = 24;
-const TITLE_H: i32 = 40;
 const MENU_W: i32 = 180;
 const ROW_H: i32 = 36;
 const PAD: i32 = 20;
-const CLOSE: i32 = 24;
+/// Widest a section is, so that a switch stays near its text.
+const MAX_BODY_W: i32 = 680;
 const SWITCH_W: i32 = 40;
 const SWITCH_H: i32 = 22;
-const RADIUS: i32 = 8;
 
-/// The window's rectangles on the desktop.
+/// The rectangles of the tab's parts on the desktop.
 pub struct Place {
-    pub frame: Bounds<Pixels>,
-    pub close: Bounds<Pixels>,
     pub sections: [Bounds<Pixels>; Section::ALL.len()],
     pub switch: Bounds<Pixels>,
     /// What the section on the right has for itself.
@@ -45,79 +38,44 @@ pub struct Place {
 }
 
 impl Place {
-    /// In the middle of `panel`.
+    /// On the whole of `panel`.
     pub fn new(panel: Bounds<Pixels>) -> Self {
-        let (panel_w, panel_h) = (panel.size.width.0, panel.size.height.0);
-        let width = (panel_w - 2 * MARGIN).min(MAX_W);
-        let height = (panel_h - 2 * MARGIN).min(MAX_H);
-        let x = panel.origin.x.0 + (panel_w - width) / 2;
-        let y = panel.origin.y.0 + (panel_h - height) / 2;
-        let close_inset = (TITLE_H - CLOSE) / 2;
-        let body_x = x + MENU_W + PAD;
-        let body_y = y + TITLE_H + PAD;
-        let body_w = x + width - PAD - body_x;
+        let (x, y) = (panel.origin.x.0, panel.origin.y.0);
+        let (body_x, body_y) = (x + MENU_W + PAD, y + PAD);
+        let body_w = (panel.right().0 - PAD - body_x).min(MAX_BODY_W);
         Place {
-            frame: area(x, y, width, height),
-            close: area(
-                x + width - close_inset - CLOSE,
-                y + close_inset,
-                CLOSE,
-                CLOSE,
-            ),
             sections: core::array::from_fn(|row| {
-                let top = y + TITLE_H + 8 + row as i32 * ROW_H;
+                let top = y + 8 + row as i32 * ROW_H;
                 area(x + 8, top, MENU_W - 16, ROW_H)
             }),
             switch: area(body_x + body_w - SWITCH_W, body_y, SWITCH_W, SWITCH_H),
-            body: area(body_x, body_y, body_w, y + height - PAD - body_y),
+            body: area(body_x, body_y, body_w, panel.bottom().0 - PAD - body_y),
         }
     }
 
-    /// What is at `(x, y)`; `None` outside the window.
+    /// What is at `(x, y)`; `None` where a click does nothing.
     pub fn hit(&self, section: Section, x: i32, y: i32) -> Option<Hit> {
         let on = |frame: Bounds<Pixels>| frame.contains(px(x), px(y));
-        if !on(self.frame) {
-            return None;
-        }
-        if on(self.close) {
-            return Some(Hit::Close);
-        }
         if let Some(row) = self.sections.iter().position(|row| on(*row)) {
             return Some(Hit::Section(Section::ALL[row]));
         }
-        if section != Section::Drivers && on(self.switch) {
-            return Some(Hit::Switch);
-        }
-        Some(Hit::Inside)
+        (section != Section::Drivers && on(self.switch)).then_some(Hit::Switch)
     }
 }
 
+/// Paint the settings on `panel`, which has the colour [`GROUND`] already.
 pub fn paint(canvas: &mut Canvas<'_>, settings: &Settings, panel: Bounds<Pixels>) {
     let place = Place::new(panel);
-    let frame = place.frame;
-    let (x, y) = (frame.origin.x.0, frame.origin.y.0);
-    let (width, height) = (frame.size.width.0, frame.size.height.0);
-    canvas.fill_rounded(frame, RADIUS, RADIUS, widgets::RAISED);
-    let below = area(x, y + TITLE_H, width, height - TITLE_H);
-    canvas.fill_rounded(below, 0, RADIUS, widgets::PANEL);
-    canvas.fill_rect(area(x, y + TITLE_H, width, 1), widgets::BORDER);
-    let rule = area(x + MENU_W, y + TITLE_H, 1, height - TITLE_H);
+    let rule_x = panel.origin.x.0 + MENU_W;
+    let rule = area(rule_x, panel.origin.y.0, 1, panel.size.height.0);
     canvas.fill_rect(rule, widgets::BORDER);
-    canvas.stroke_rounded(frame, RADIUS, widgets::BORDER);
-
-    let title = Label::new(widgets::TEXT, widgets::RAISED, TITLE_PX);
-    title.paint(canvas, x + PAD, y + 11, TITLE);
-    let cross = Label::new(widgets::TEXT, widgets::RAISED, TITLE_PX);
-    let cross_w = canvas.measure_text_sized("×", TITLE_PX) as i32;
-    let cross_x = place.close.origin.x.0 + (CLOSE - cross_w) / 2;
-    cross.paint(canvas, cross_x, y + 11, "×");
 
     for (row, section) in place.sections.into_iter().zip(Section::ALL) {
         let (ink, ground) = if section == settings.section() {
             canvas.fill_rounded(row, 5, 5, widgets::CHIP_ACTIVE);
             (widgets::TEXT, widgets::CHIP_ACTIVE)
         } else {
-            (widgets::MUTED, widgets::PANEL)
+            (widgets::MUTED, GROUND)
         };
         let at = (row.origin.x.0 + 12, row.origin.y.0 + 10);
         Label::new(ink, ground, BODY_PX).paint(canvas, at.0, at.1, section.title());
@@ -129,6 +87,9 @@ pub fn paint(canvas: &mut Canvas<'_>, settings: &Settings, panel: Bounds<Pixels>
     }
 }
 
+/// The colour under every tab's content.
+const GROUND: Rgba = widgets::SUNKEN;
+
 /// Text in one colour, ground and size.
 struct Label {
     ink: Rgba,
@@ -136,8 +97,8 @@ struct Label {
     size: u8,
 }
 
-const BODY: Label = Label::new(widgets::TEXT, widgets::PANEL, BODY_PX);
-const NOTE: Label = Label::new(widgets::MUTED, widgets::PANEL, CAPTION_PX);
+const BODY: Label = Label::new(widgets::TEXT, GROUND, BODY_PX);
+const NOTE: Label = Label::new(widgets::MUTED, GROUND, CAPTION_PX);
 
 impl Label {
     const fn new(ink: Rgba, ground: Rgba, size: u8) -> Self {
@@ -201,7 +162,7 @@ fn paint_drivers(canvas: &mut Canvas<'_>, place: &Place, settings: &Settings) {
             place.body.right().0 - state_x + 100,
             LINE_HEIGHT,
         );
-        canvas.fill_rect(rest, widgets::PANEL);
+        canvas.fill_rect(rest, GROUND);
         let ids = device.ids();
         Label {
             size: BODY_PX,
@@ -229,22 +190,20 @@ fn paint_logs(canvas: &mut Canvas<'_>, place: &Place, settings: &Settings) {
         body.size.width.0,
         body.bottom().0 - top,
     );
-    canvas.fill_rect(text, widgets::SUNKEN);
     canvas.stroke_rect(text, widgets::BORDER);
     let (x, y) = (text.origin.x.0 + 8, top + 6);
-    let label = Label::new(widgets::MUTED, widgets::SUNKEN, CAPTION_PX);
     let lines = settings.log().lines();
     if !settings.follow_log() {
-        return label.paint(canvas, x, y, LOG_OFF);
+        return NOTE.paint(canvas, x, y, LOG_OFF);
     }
     if lines.is_empty() {
-        return label.paint(canvas, x, y, NO_LOG);
+        return NOTE.paint(canvas, x, y, NO_LOG);
     }
     let fit = ((text.size.height.0 - 12) / LINE_HEIGHT).clamp(1, LOG_LINES as i32) as usize;
     let last = &lines[lines.len().saturating_sub(fit)..];
     for (row, line) in last.iter().enumerate() {
         let line = fitting(canvas, line.as_str(), text.size.width.0 - 16);
-        label.paint(canvas, x, y + row as i32 * LINE_HEIGHT, line);
+        NOTE.paint(canvas, x, y + row as i32 * LINE_HEIGHT, line);
     }
 }
 
@@ -267,39 +226,33 @@ fn fitting<'a>(canvas: &Canvas<'_>, text: &'a str, width: i32) -> &'a str {
 mod tests {
     use super::*;
     use crate::view::steps;
-    use user_gpui::tab_strip;
 
     /// On the narrowest desktop and on the largest one.
     #[test]
-    fn every_part_is_inside_the_window_and_answers() {
+    fn every_part_is_inside_the_tab_and_answers() {
         for (width, height) in [(864, 600), (1280, 800)] {
             let size = area(0, 0, width, height).size;
-            // With and without the panel that says what the system does.
-            for panel in [tab_strip::content(size), steps::Place::new(size).above] {
-                let place = Place::new(panel);
-                assert_eq!(panel.intersection(place.frame), Some(place.frame));
-                let at = |frame: Bounds<Pixels>, section| {
-                    assert_eq!(place.frame.intersection(frame), Some(frame));
-                    place.hit(section, frame.origin.x.0 + 2, frame.origin.y.0 + 2)
-                };
-                for (row, section) in place.sections.into_iter().zip(Section::ALL) {
-                    assert_eq!(at(row, Section::Ssh), Some(Hit::Section(section)));
-                }
-                assert_eq!(at(place.close, Section::Ssh), Some(Hit::Close));
-                assert_eq!(at(place.switch, Section::Logs), Some(Hit::Switch));
-                assert_eq!(at(place.switch, Section::Drivers), Some(Hit::Inside));
-                assert_eq!(place.hit(Section::Ssh, 0, height - 1), None);
+            let panel = steps::Place::new(size).above;
+            let place = Place::new(panel);
+            assert_eq!(panel.intersection(place.body), Some(place.body));
+            let at = |frame: Bounds<Pixels>, section| {
+                assert_eq!(panel.intersection(frame), Some(frame));
+                place.hit(section, frame.origin.x.0 + 2, frame.origin.y.0 + 2)
+            };
+            for (row, section) in place.sections.into_iter().zip(Section::ALL) {
+                assert_eq!(at(row, Section::Ssh), Some(Hit::Section(section)));
             }
+            assert_eq!(at(place.switch, Section::Logs), Some(Hit::Switch));
+            assert_eq!(at(place.switch, Section::Drivers), None);
+            assert_eq!(at(place.body, Section::Ssh), None);
+            assert_eq!(place.hit(Section::Ssh, 0, height - 1), None);
         }
     }
 
     #[test]
-    fn the_texts_fit_the_narrowest_window() {
-        let body = Place::new(tab_strip::content(area(0, 0, 864, 600).size))
-            .body
-            .size
-            .width
-            .0;
+    fn the_texts_fit_the_narrowest_desktop() {
+        let panel = steps::Place::new(area(0, 0, 864, 600).size).above;
+        let body = Place::new(panel).body.size.width.0;
         let font = user_gpui::AaFont::embedded().unwrap();
         for note in [SSH_RUNNING, SSH_STOPPED, SSH_UNAVAILABLE] {
             assert!(font.measure(note, CAPTION_PX) <= body);

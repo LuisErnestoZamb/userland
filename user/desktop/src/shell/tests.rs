@@ -415,6 +415,7 @@ impl Desk {
             self.turn();
             let done = match (self.shell.tabs().active(), self.shell.screen) {
                 (None, None) => true,
+                (Some(tab), None) => tab.content == Content::Settings,
                 (Some(tab), Some(screen)) => {
                     screen.phase == Phase::Shown && tab.pid == Some(screen.pid)
                 }
@@ -474,10 +475,11 @@ impl Desk {
         }
     }
 
-    /// At rest: the program of the active tab is on the screen, every other
-    /// process is either a tab's or ended, and the menu is not covered.
+    /// At rest: the program of the active tab is on the screen, or none while
+    /// that tab is the settings'; every other process is either a tab's or ended, and the menu is not covered.
     fn check(&self) {
-        let active = self.shell.tabs().active().map(|tab| tab.name.to_string());
+        let active = self.shell.tabs().active().and_then(|tab| tab.program());
+        let active = active.map(|name| name.to_string());
         assert_eq!(self.machine.on_screen(), Vec::from_iter(active.as_deref()));
         for program in &self.machine.programs {
             let has_tab = self.shell.tab_of(program.pid).is_some();
@@ -489,15 +491,11 @@ impl Desk {
     }
 
     fn tabs(&self) -> Vec<String> {
-        self.shell
-            .tabs()
-            .iter()
-            .map(|tab| tab.name.to_string())
-            .collect()
+        self.shell.tabs().iter().map(called).collect()
     }
 
     fn active(&self) -> Option<String> {
-        self.shell.tabs().active().map(|tab| tab.name.to_string())
+        self.shell.tabs().active().map(called)
     }
 
     /// Nothing the bad program did reaches the others.
@@ -509,6 +507,14 @@ impl Desk {
         assert_eq!(self.machine.program("A").keys.last(), Some(&b'k'.into()));
         assert_eq!(self.shell.notice(), None);
     }
+}
+
+/// No program can be called like the settings' tab.
+const SETTINGS: &str = "(settings)";
+
+fn called(tab: Tab) -> String {
+    tab.program()
+        .map_or(SETTINGS.into(), |name| name.to_string())
 }
 
 /// `P` and each number.
@@ -1500,7 +1506,7 @@ fn any_order_of_inputs_and_failures_keeps_the_rules() {
         };
         for _ in 0..400 {
             desk.machine.dying_turns = random(3) as u32;
-            match random(9) {
+            match random(10) {
                 0 => desk.ask(NAMES[random(5)]),
                 1 => desk.type_key(sys::KEY_TAB),
                 2 => desk.click(Target::Strip(Hit::Tab(random(5)))),
@@ -1521,6 +1527,10 @@ fn any_order_of_inputs_and_failures_keeps_the_rules() {
                         }
                     }
                 }
+                7 => {
+                    desk.click(Target::Strip(Hit::System));
+                    desk.click(Target::MenuRow(2));
+                }
                 _ => desk.turns(random(40) as u32),
             }
         }
@@ -1529,6 +1539,8 @@ fn any_order_of_inputs_and_failures_keeps_the_rules() {
             program.behaviour = Good;
         }
         desk.rest();
+        let settings = |tab: &Tab| tab.content == Content::Settings;
+        assert!(desk.shell.tabs().iter().filter(settings).count() <= 1);
         assert!(
             !desk
                 .machine
@@ -1742,28 +1754,115 @@ fn the_computer_is_turned_off_after_a_yes_alone() {
     assert_eq!(desk.machine.on_screen(), ["A"]);
 }
 
-/// The settings are below every program's window, so there must be none.
+/// The settings are painted below every program's window, so there must be none.
 #[test]
-fn the_settings_hide_the_program_and_give_it_back() {
+fn the_settings_are_a_tab_like_the_others() {
     let mut desk = Desk::new(&[("A", Good), ("B", Good)]);
     desk.open("A");
     open_settings(&mut desk);
-    assert!(desk.shell.settings().is_some() && desk.machine.on_screen().is_empty());
-    desk.type_key(b'k'.into());
-    desk.key(sys::KEY_ESC);
-    assert!(desk.shell.settings().is_none());
-    assert_eq!(desk.machine.on_screen(), ["A"]);
-    assert!(desk.machine.program("A").keys.is_empty());
+    assert_eq!(desk.tabs(), ["A", SETTINGS]);
+    assert_eq!(desk.active().as_deref(), Some(SETTINGS));
+    assert!(desk.shell.settings().is_some());
+    desk.rest();
+    assert!(desk.machine.on_screen().is_empty());
+    assert_eq!(desk.machine.programs.len(), 1, "it has no process");
 
-    open_settings(&mut desk);
-    desk.press(Target::Settings(settings::Hit::Close));
-    assert_eq!(desk.machine.on_screen(), ["A"]);
-    open_settings(&mut desk);
-    desk.press(Target::Strip(Hit::Tab(0)));
-    assert_eq!(desk.machine.on_screen(), ["A"]);
-    open_settings(&mut desk);
+    // Another program opens beside them, and they stay.
     desk.open("B");
+    assert_eq!(desk.tabs(), ["A", SETTINGS, "B"]);
+    assert!(desk.shell.settings().is_none());
     assert_eq!(desk.machine.on_screen(), ["B"]);
+
+    // Its own click and the Tab key go there and away.
+    desk.press(Target::Strip(Hit::Tab(1)));
+    assert!(desk.shell.settings().is_some());
+    desk.key(sys::KEY_TAB);
+    assert_eq!(desk.machine.on_screen(), ["B"]);
+    desk.key(sys::KEY_TAB);
+    desk.key(sys::KEY_TAB);
+    assert!(desk.shell.settings().is_some());
+
+    // The keys are the settings' alone.
+    desk.key(sys::KEY_DOWN);
+    desk.key(b'k'.into());
+    let section = desk.shell.settings().unwrap().section();
+    assert_eq!(section, Section::Drivers);
+    for name in ["A", "B"] {
+        assert!(desk.machine.program(name).keys.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn opening_the_settings_again_goes_to_their_tab() {
+    let mut desk = Desk::new(&[("A", Good)]);
+    open_settings(&mut desk);
+    let id = desk.shell.tabs().active().unwrap().id;
+    desk.open("A");
+    // From another tab, and from their own.
+    for _ in 0..2 {
+        open_settings(&mut desk);
+        assert_eq!(desk.tabs(), [SETTINGS, "A"]);
+        assert_eq!(desk.shell.tabs().active().unwrap().id, id);
+        assert!(desk.machine.on_screen().is_empty());
+    }
+}
+
+/// With Esc or with the x of the tab, from every place on the strip.
+#[test]
+fn closing_the_settings_takes_their_tab_away() {
+    let ways: [fn(&mut Desk, usize); 2] = [
+        |desk, _| desk.key(sys::KEY_ESC),
+        |desk, at| desk.press(Target::Strip(Hit::Close(at))),
+    ];
+    for way in ways {
+        for (at, next) in [(0, "A"), (1, "B"), (2, "B")] {
+            let mut desk = Desk::new(&[("A", Good), ("B", Good)]);
+            for tab in 0..3 {
+                match tab {
+                    _ if tab == at => open_settings(&mut desk),
+                    _ if desk.machine.programs.is_empty() => desk.open("A"),
+                    _ => desk.open("B"),
+                }
+            }
+            desk.press(Target::Strip(Hit::Tab(at)));
+            assert!(desk.shell.settings().is_some());
+            desk.machine.take_log();
+            way(&mut desk, at);
+            assert_eq!(desk.tabs(), ["A", "B"]);
+            assert!(desk.shell.settings().is_none());
+            assert_eq!(desk.machine.on_screen(), [next], "a neighbour, as always");
+            assert!(desk.machine.take_log().is_empty(), "no program closed");
+        }
+        let mut desk = Desk::new(&[]);
+        open_settings(&mut desk);
+        way(&mut desk, 0);
+        assert!(desk.tabs().is_empty(), "the home screen");
+    }
+
+    // Closed while another tab is active, that one stays.
+    let mut desk = Desk::new(&[("A", Good)]);
+    open_settings(&mut desk);
+    desk.open("A");
+    desk.press(Target::Strip(Hit::Close(0)));
+    assert_eq!(desk.tabs(), ["A"]);
+    assert_eq!(desk.machine.on_screen(), ["A"]);
+}
+
+#[test]
+fn a_full_strip_has_no_room_for_the_settings() {
+    let names = names(0..MAX_TABS);
+    let mut desk = Desk::new(&good(&names));
+    for name in &names {
+        desk.open(name);
+    }
+    open_settings(&mut desk);
+    assert_eq!(desk.tabs().len(), MAX_TABS);
+    assert!(desk.shell.settings().is_none());
+    assert_eq!(desk.shell.notice(), Some(Notice::NoRoomForSettings));
+    desk.press(Target::Strip(Hit::Close(0)));
+    open_settings(&mut desk);
+    assert!(desk.shell.settings().is_some());
+    assert_eq!(desk.shell.notice(), None);
 }
 
 #[test]
@@ -1776,7 +1875,7 @@ fn the_ssh_switch_shows_what_the_kernel_says() {
     desk.click(switch);
     assert!(desk.machine.ssh_asked.is_empty(), "there is no switch");
 
-    // It started by itself, and is seen while the window is open.
+    // It started by itself, and is seen while the tab is active.
     desk.machine.ssh = sys::SSHD_RUNNING;
     desk.turns(60);
     assert_eq!(ssh(&desk), Ssh::Running);

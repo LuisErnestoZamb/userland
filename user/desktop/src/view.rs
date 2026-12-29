@@ -3,7 +3,7 @@
 
 use user_app::Text;
 use user_app::protocol::Client;
-use user_gpui::tab_strip::{self, Hit, Layout, MAX_ROWS, MAX_TABS, Menu, MenuEntry, Tab, TabIcon};
+use user_gpui::tab_strip::{self, Hit, Layout, MAX_ROWS, MAX_TABS, Menu, MenuEntry, TabIcon};
 use user_gpui::text::{BODY_PX, LINE_HEIGHT, TITLE_PX};
 use user_gpui::{Bounds, Canvas, Pixels, Point, Rgba, Size, px, widgets};
 
@@ -11,6 +11,7 @@ use crate::notice::Status;
 use crate::programs::{Row, Title};
 use crate::shell::{MenuKind, Shell, Target};
 use crate::system_menu::{PowerOffItem, SystemItem};
+use crate::tabs::{Content, Tab};
 
 pub mod permission;
 pub mod settings;
@@ -23,6 +24,11 @@ const NO_PROGRAMS: &str = "No hay programas";
 const OPEN: &str = "abierto";
 const MORE: &str = "Más programas";
 const UNAVAILABLE: &str = "no disponible";
+/// The settings' tab, called as in the menu that opens it.
+const SETTINGS: tab_strip::Tab<'_> = tab_strip::Tab {
+    title: SystemItem::Settings.title(),
+    icon: SystemItem::Settings.icon(),
+};
 
 /// Where the programs' windows go on a desktop of this size.
 pub fn client(size: Size<Pixels>) -> Client {
@@ -36,11 +42,10 @@ pub fn client(size: Size<Pixels>) -> Client {
     }
 }
 
-/// Where the home screen and the settings go: the whole content panel while the
-/// system has nothing to say.
+/// Where the active tab goes, or without tabs the home screen, which has the
+/// whole content panel while the system has nothing to say.
 fn free(shell: &Shell, size: Size<Pixels>) -> Bounds<Pixels> {
-    let has_program = shell.tabs().active().is_some() && shell.settings().is_none();
-    if has_program || !shell.steps().is_empty() {
+    if !shell.tabs().is_empty() || !shell.steps().is_empty() {
         steps::Place::new(size).above
     } else {
         tab_strip::content(size)
@@ -97,9 +102,15 @@ pub fn target(shell: &Shell, size: Size<Pixels>, x: i32, y: i32) -> Target {
 
 /// Paint the strip alone, for a pointer that moved onto something else.
 pub fn paint_strip(canvas: &mut Canvas<'_>, shell: &Shell, hover: Option<Hit>) {
-    let titles: [Option<Title>; MAX_TABS] =
-        core::array::from_fn(|index| shell.tabs().get(index).map(|tab| tab.name.title()));
-    let tabs = titles.each_ref().map(|title| program(title.as_ref()));
+    let titles: [Option<Title>; MAX_TABS] = core::array::from_fn(|index| {
+        let name = shell.tabs().get(index)?.program()?;
+        Some(name.title())
+    });
+    // Of the tabs there are, only the settings' is not a program's.
+    let tabs = titles.each_ref().map(|title| match title {
+        Some(title) => program(Some(title)),
+        None => SETTINGS,
+    });
     let layout = layout(shell, canvas.size());
     tab_strip::paint(
         canvas,
@@ -130,26 +141,31 @@ pub fn paint(canvas: &mut Canvas<'_>, shell: &Shell, hover: Option<Hit>) {
         (Some(slow @ Status::Slow(_)), ..) => Text::<160>::of(format_args!("{slow}")),
         (_, Some(notice), _) => Text::of(format_args!("{notice}")),
         (Some(opening), ..) => Text::of(format_args!("{opening}")),
-        (None, None, Some(tab)) => Text::of(format_args!("{}", tab.name.title())),
+        (None, None, Some(tab)) => match tab.program() {
+            Some(name) => Text::of(format_args!("{}", name.title())),
+            None => Text::of(format_args!("{}", SETTINGS.title)),
+        },
         (None, None, None) => Text::new(),
     };
     tab_strip::paint_toolbar(canvas, "", text.as_str(), hint);
-    if let Some(state) = shell.settings() {
-        settings::paint(canvas, state, panel);
-        return frame(canvas, panel);
-    }
     match shell.tabs().active() {
         None => {
             paint_line(canvas, panel, -2, HOME_TITLE, widgets::TEXT, TITLE_PX);
             paint_line(canvas, panel, 0, HOME_HELP, widgets::MUTED, BODY_PX);
         }
         // The panel is in sight until the program shows its window.
-        Some(tab) if !tab.opened => {
-            let text = Text::<64>::of(format_args!("{}", Status::Opening(tab.name)));
+        Some(Tab {
+            content: Content::Program(name),
+            opened: false,
+            ..
+        }) => {
+            let text = Text::<64>::of(format_args!("{}", Status::Opening(name)));
             paint_line(canvas, panel, 0, text.as_str(), widgets::MUTED, TITLE_PX);
         }
         Some(_) => {
-            if let Some(question) = shell.question() {
+            if let Some(state) = shell.settings() {
+                settings::paint(canvas, state, panel);
+            } else if let Some(question) = shell.question() {
                 permission::paint(canvas, &question, panel);
             }
         }
@@ -190,7 +206,7 @@ pub fn paint_menu(canvas: &mut Canvas<'_>, shell: &Shell, menu: &Menu, selected:
     tab_strip::paint_menu_surface(canvas, &menu);
     if shell.menu_kind() == Some(MenuKind::System) {
         let entries = SystemItem::ALL.map(|item| MenuEntry {
-            tab: Tab {
+            tab: tab_strip::Tab {
                 title: item.title(),
                 icon: item.icon(),
             },
@@ -200,7 +216,7 @@ pub fn paint_menu(canvas: &mut Canvas<'_>, shell: &Shell, menu: &Menu, selected:
     }
     if shell.menu_kind() == Some(MenuKind::PowerOff) {
         let entries = PowerOffItem::ALL.map(|item| MenuEntry {
-            tab: Tab {
+            tab: tab_strip::Tab {
                 title: item.title(),
                 icon: item.icon(),
             },
@@ -216,10 +232,10 @@ pub fn paint_menu(canvas: &mut Canvas<'_>, shell: &Shell, menu: &Menu, selected:
         _ => None,
     });
     let entries: [MenuEntry<'_>; MAX_ROWS] = core::array::from_fn(|row| {
-        let open = |name| shell.tabs().iter().any(|tab| tab.name == name);
+        let open = |name| shell.tabs().iter().any(|tab| tab.program() == Some(name));
         match shell.menu_row(row) {
             Some(Row::More) => MenuEntry {
-                tab: Tab {
+                tab: tab_strip::Tab {
                     title: MORE,
                     icon: TabIcon::Program,
                 },
@@ -239,8 +255,8 @@ pub fn paint_menu(canvas: &mut Canvas<'_>, shell: &Shell, menu: &Menu, selected:
 }
 
 /// Every program looks the same: the desktop knows none by name.
-fn program(title: Option<&Title>) -> Tab<'_> {
-    Tab {
+fn program(title: Option<&Title>) -> tab_strip::Tab<'_> {
+    tab_strip::Tab {
         title: title.map_or("", Title::as_str),
         icon: TabIcon::Program,
     }

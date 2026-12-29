@@ -4,18 +4,37 @@ use user_gpui::tab_strip::MAX_TABS;
 
 use crate::programs::Name;
 
-/// One tab: a program and its process.
+/// What a tab shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Content {
+    /// The window of a program, which has a process of its own.
+    Program(Name),
+    /// The settings. The desktop paints them itself, without a process.
+    Settings,
+}
+
+/// One tab and, when it is a program's, its process.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Tab {
     /// Never two tabs' at the same time.
     pub id: u32,
-    pub name: Name,
-    /// `None` until the program starts.
+    pub content: Content,
+    /// `None` until the program starts, and always for the settings.
     pub pid: Option<u32>,
-    /// It has shown its window once.
+    /// It has shown its window once. The settings always have.
     pub opened: bool,
     /// The tab that was active when this one was opened.
     pub from: Option<u32>,
+}
+
+impl Tab {
+    /// The program's name, if it is a program's tab.
+    pub fn program(&self) -> Option<Name> {
+        match self.content {
+            Content::Program(name) => Some(name),
+            Content::Settings => None,
+        }
+    }
 }
 
 /// Empty at start. While there is any tab, one of them is the active one.
@@ -120,7 +139,7 @@ mod tests {
         let name = Name::parse(format!("P{pid}").as_bytes()).unwrap();
         Tab {
             id: pid,
-            name,
+            content: Content::Program(name),
             pid: Some(pid),
             opened: true,
             from: None,
@@ -195,5 +214,13 @@ mod tests {
         assert!(!tabs.activate(MAX_TABS));
         assert_eq!(tabs.position(|tab| tab.id == 3), Some(3));
         assert_eq!(tabs.position(|tab| tab.id == 99), None);
+    }
+
+    #[test]
+    fn only_the_tab_of_the_settings_has_no_program() {
+        let program = tab(1);
+        assert_eq!(program.program(), Name::parse(b"P1"));
+        let content = Content::Settings;
+        assert_eq!(Tab { content, ..program }.program(), None);
     }
 }

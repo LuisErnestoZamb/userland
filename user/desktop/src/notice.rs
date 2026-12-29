@@ -29,6 +29,8 @@ impl fmt::Display for Status {
 pub enum Notice {
     /// The program did not open, for this errno.
     Refused(Name, i64),
+    /// The strip has no room for the settings' tab.
+    NoRoomForSettings,
     /// It ended with an error.
     Crashed(Name),
     /// It ended by itself, without an error.
@@ -68,6 +70,13 @@ impl fmt::Display for Notice {
             }
             Notice::CannotSwitchSsh(errno) => {
                 return write!(f, "No se puede cambiar el servidor SSH (error {errno}).");
+            }
+            Notice::NoRoomForSettings => {
+                return write!(
+                    f,
+                    "No se puede abrir {}: hay demasiadas pestañas abiertas. Cierra una.",
+                    SystemItem::Settings.title()
+                );
             }
             Notice::Retrying => return f.write_str("Reintentando…"),
             Notice::CannotRetry => return f.write_str("No se puede reintentar ahora"),
@@ -115,6 +124,7 @@ mod tests {
             .map(|errno| Notice::Refused(name, errno).to_string())
             .to_vec();
         for notice in [
+            Notice::NoRoomForSettings,
             Notice::Crashed(name),
             Notice::Ended(name),
             Notice::Silent(name),

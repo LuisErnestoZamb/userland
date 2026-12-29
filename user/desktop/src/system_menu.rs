@@ -18,7 +18,7 @@ impl SystemItem {
         SystemItem::Settings,
     ];
 
-    pub fn title(self) -> &'static str {
+    pub const fn title(self) -> &'static str {
         match self {
             SystemItem::PowerOff => "Apagar",
             SystemItem::Suspend => "Suspender",
@@ -26,7 +26,7 @@ impl SystemItem {
         }
     }
 
-    pub fn icon(self) -> TabIcon {
+    pub const fn icon(self) -> TabIcon {
         match self {
             SystemItem::PowerOff => TabIcon::Power,
             SystemItem::Suspend => TabIcon::Pause,

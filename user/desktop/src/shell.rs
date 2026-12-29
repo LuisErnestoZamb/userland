@@ -16,6 +16,10 @@
 //! program runs until a person opens it, and closing its tab ends the process
 //! and takes its exit code, so that the kernel frees all it had. The shell
 //! knows no program by name; it reads the list when a person asks for it.
+//!
+//! There are no windows apart from the tabs. The settings are a tab too, at
+//! most one, with the same place on the strip and the same way to switch and
+//! close; only its content is the desktop's own, so it has no process.
 
 use user_app::Text;
 use user_app::protocol::{Client, Folder, Inbox, Message, ToApp, ToShell};
@@ -29,7 +33,7 @@ use crate::programs::{Name, Programs, Row};
 use crate::settings::{self, Section, Settings};
 use crate::steps::{self, Steps};
 use crate::system_menu::{PowerOffItem, SystemItem};
-use crate::tabs::{Tab, Tabs};
+use crate::tabs::{Content, Tab, Tabs};
 
 /// How long a program may take to start and show its first window.
 pub const OPEN_MS: i64 = 5_000;
@@ -204,8 +208,7 @@ pub struct Shell {
     menu: Option<(MenuKind, usize)>,
     /// The page the menu of programs is on.
     page: usize,
-    /// The settings window is open. No program shows its window meanwhile.
-    settings_open: bool,
+    /// What the settings' tab shows. It outlives the tab.
     settings: Settings,
     /// When the settings asked the kernel, or `None` to ask at once.
     settings_read: Option<Since>,
@@ -233,7 +236,6 @@ impl Shell {
             slow: false,
             menu: None,
             page: 0,
-            settings_open: false,
             settings: Settings::new(),
             settings_read: None,
             question: None,
@@ -274,9 +276,10 @@ impl Shell {
         }
     }
 
-    /// What the settings window shows, while it is open.
+    /// What the settings' tab shows, while it is the active one.
     pub fn settings(&self) -> Option<&Settings> {
-        self.settings_open.then_some(&self.settings)
+        let active = self.tabs.active()?;
+        (active.content == Content::Settings).then_some(&self.settings)
     }
 
     /// The question on the screen. It is there only while the tab of the program
@@ -286,7 +289,7 @@ impl Shell {
     pub fn question(&self) -> Option<Question> {
         let active = self.tabs.active().and_then(|tab| tab.pid);
         self.question
-            .filter(|question| !self.settings_open && active == Some(question.pid))
+            .filter(|question| active == Some(question.pid))
     }
 
     pub fn steps(&self) -> &Steps {
@@ -311,13 +314,12 @@ impl Shell {
     pub fn status(&self) -> Option<Status> {
         if self.slow
             && let Some(screen) = self.screen
-            && let Some(tab) = self.tab_of(screen.pid)
+            && let Some((_, name)) = self.program_of(screen.pid)
         {
-            return Some(Status::Slow(tab.name));
+            return Some(Status::Slow(name));
         }
-        // Behind the settings no program is opening.
-        let active = self.tabs.active().filter(|_| !self.settings_open)?;
-        (!active.opened).then_some(Status::Opening(active.name))
+        let opening = self.tabs.active().filter(|tab| !tab.opened)?;
+        opening.program().map(Status::Opening)
     }
 
     /// Whether the desktop has to be painted again; asking resets it. A new
@@ -365,11 +367,11 @@ impl Shell {
         self.follow_steps(system);
     }
 
-    /// One key. A menu takes them all while it is open, and so do the settings
-    /// and the question about a folder; otherwise Tab is always the shell's. The
-    /// rest is for the active tab's program, also while its window
-    /// is not back yet: the key goes to its inbox, behind the ones typed
-    /// before. A program that is still opening takes none: Esc cancels it, and
+    /// One key. A menu takes them all while it is open, and so does the question
+    /// about a folder; otherwise Tab is always the shell's. The rest is for the
+    /// active tab. In the settings Esc closes it. A program gets its keys also
+    /// while its window is not back yet: they go to its inbox, behind the ones
+    /// typed before. A program that is still opening takes none: Esc cancels it, and
     /// the others are dropped, because nobody saw what they would do.
     pub fn key(&mut self, system: &mut impl System, key: i64) {
         if let Some((_, selected)) = self.menu {
@@ -377,14 +379,6 @@ impl Shell {
                 Choice::Select(row) => self.select_row(row),
                 Choice::Open(row) => self.open_row(system, row),
                 Choice::Close => self.close_menu(system),
-            }
-        } else if self.settings_open {
-            self.changed = true;
-            if key == sys::KEY_ESC {
-                self.close_settings();
-            } else {
-                let done = self.settings.key(system, key);
-                self.switched(done);
             }
         } else if let Some(mut question) = self.question() {
             if self.screen.is_some() {
@@ -401,12 +395,22 @@ impl Shell {
                 self.notice = None;
                 self.tabs.activate_next();
                 self.changed = true;
+            } else if tab.content == Content::Settings {
+                if key == sys::KEY_ESC {
+                    self.close(system, tab);
+                } else {
+                    let done = self.settings.key(system, key);
+                    self.switched(done);
+                    self.changed = true;
+                }
             } else if !tab.opened {
                 if key == sys::KEY_ESC {
                     self.close(system, tab);
                 }
-            } else if let (Some(pid), Ok(key)) = (tab.pid, i32::try_from(key)) {
-                send_key(system, tab.name, pid, key);
+            } else if let (Some(name), Some(pid), Ok(key)) =
+                (tab.program(), tab.pid, i32::try_from(key))
+            {
+                send_key(system, name, pid, key);
             }
         } else if let Some(row) = launcher::digit_row(key) {
             self.read_programs(system);
@@ -424,7 +428,6 @@ impl Shell {
         match target {
             Target::Strip(Hit::Tab(index) | Hit::Page(index)) => {
                 self.notice = None;
-                self.close_settings();
                 self.tabs.activate(index);
                 self.changed = true;
             }
@@ -484,7 +487,7 @@ impl Shell {
     fn open_menu(&mut self, system: &mut impl System) {
         self.notice = None;
         self.read_programs(system);
-        let active = self.tabs.active().map(|tab| tab.name);
+        let active = self.tabs.active().and_then(|tab| tab.program());
         let row = self.programs.iter().position(|name| Some(name) == active);
         let (page, row) = self.programs.place(row.unwrap_or(0));
         self.page = page;
@@ -546,18 +549,16 @@ impl Shell {
         }
     }
 
-    /// The window is on the desktop, below every program's. So the program on
-    /// the screen is asked to hide its own, as when a person goes to another
-    /// tab, and comes back when this closes.
+    /// Open the settings in a new tab, or go to the one they have.
     fn open_settings(&mut self, system: &mut impl System) {
         self.notice = None;
-        self.settings_open = true;
         self.changed = true;
+        // They have no process, so the ones that are ending do not count.
+        if !self.go_to(Content::Settings) && !self.add_tab(Content::Settings) {
+            self.notice = Some(Notice::NoRoomForSettings);
+            return;
+        }
         self.show_section(system, self.settings.section());
-    }
-
-    fn close_settings(&mut self) {
-        self.changed |= core::mem::take(&mut self.settings_open);
     }
 
     fn show_section(&mut self, system: &mut impl System, section: Section) {
@@ -573,8 +574,6 @@ impl Shell {
                 let done = self.settings.toggle(system);
                 self.switched(done);
             }
-            settings::Hit::Close => self.close_settings(),
-            settings::Hit::Inside => {}
         }
     }
 
@@ -591,7 +590,7 @@ impl Shell {
     /// Ask for what the settings show, while it is in sight. The log only once
     /// the person turned it on.
     fn follow_settings(&mut self, system: &mut impl System) {
-        if !self.settings_open || !self.settings.is_live() {
+        if !self.settings().is_some_and(Settings::is_live) {
             return;
         }
         let now = self.now(system);
@@ -647,23 +646,32 @@ impl Shell {
     pub fn open(&mut self, system: &mut impl System, name: Name) {
         self.notice = None;
         self.changed = true;
-        self.close_settings();
-        if let Some(index) = self.tabs.position(|tab| tab.name == name) {
-            self.tabs.activate(index);
+        if self.go_to(Content::Program(name)) {
             return;
         }
         // A process that is ending still has its place in the kernel.
         if self.tabs.len() + self.ending.iter().flatten().count() >= MAX_TABS {
             return self.refuse(system, name, sys::EAGAIN);
         }
+        self.add_tab(Content::Program(name));
+    }
+
+    /// Activate the tab with this content. False when there is none.
+    fn go_to(&mut self, content: Content) -> bool {
+        let index = self.tabs.position(|tab| tab.content == content);
+        index.is_some_and(|index| self.tabs.activate(index))
+    }
+
+    /// Add a tab and activate it. False when the strip has no room.
+    fn add_tab(&mut self, content: Content) -> bool {
         self.next_id = self.next_id.wrapping_add(1);
         self.tabs.open(Tab {
             id: self.next_id,
-            name,
+            content,
             pid: None,
-            opened: false,
+            opened: content == Content::Settings,
             from: self.tabs.active().map(|tab| tab.id),
-        });
+        })
     }
 
     /// Close a tab at a person's request: it goes now, and so does the window,
@@ -675,13 +683,17 @@ impl Shell {
     /// Take out a tab and end its process, if it has one.
     fn expel(&mut self, system: &mut impl System, tab: Tab, why: Why) {
         self.remove(system, tab);
-        self.notice = match why {
-            Why::Closed => None,
-            Why::Silent => Some(Notice::Silent(tab.name)),
-            Why::Refused(errno) => Some(Notice::Refused(tab.name, errno)),
+        self.notice = None;
+        let Some(name) = tab.program() else {
+            return;
         };
+        match why {
+            Why::Closed => {}
+            Why::Silent => self.notice = Some(Notice::Silent(name)),
+            Why::Refused(errno) => self.notice = Some(Notice::Refused(name, errno)),
+        }
         let Some(pid) = tab.pid else {
-            return report(system, tab.name, why);
+            return report(system, name, why);
         };
         // Refused means that it has just ended.
         let _ = system.kill(pid);
@@ -696,7 +708,7 @@ impl Shell {
         if let Some(slot) = self.ending.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(Ending {
                 pid,
-                name: tab.name,
+                name,
                 why,
                 since,
                 reported: false,
@@ -762,7 +774,7 @@ impl Shell {
             | ToShell::Failed { pid, .. }
             | ToShell::Ask { pid, .. } => pid,
         };
-        let Some(tab) = self.tab_of(pid) else {
+        let Some((tab, name)) = self.program_of(pid) else {
             return;
         };
         let end = ends.iter_mut().flatten().find(|(ended, _)| *ended == pid);
@@ -777,7 +789,7 @@ impl Shell {
         }
         if let ToShell::Ask { folder, .. } = message {
             if end.is_none() {
-                self.ask_person(system, tab.name, pid, folder);
+                self.ask_person(system, name, pid, folder);
             }
             return;
         }
@@ -804,7 +816,6 @@ impl Shell {
                     screen.since = now;
                     self.tabs.update(tab.id, |tab| tab.opened = true);
                     self.changed = true;
-                    let name = tab.name;
                     print(system, format_args!("desktop: opened {name}\n"));
                 }
             }
@@ -890,10 +901,12 @@ impl Shell {
     /// Ask for the next step towards the active tab's window alone on the
     /// screen.
     fn settle(&mut self, system: &mut impl System) {
-        let covered = self.settings_open || self.question().is_some();
-        let wanted = self.tabs.active().filter(|_| !covered);
+        let covered = self.question().is_some();
+        let active = self.tabs.active().filter(|_| !covered);
+        // Behind the settings no program shows its window.
+        let wanted = active.and_then(|tab| Some((tab, tab.program()?)));
         if let Some(screen) = self.screen {
-            let stays = wanted.is_some_and(|tab| tab.pid == Some(screen.pid));
+            let stays = wanted.is_some_and(|(tab, _)| tab.pid == Some(screen.pid));
             match screen.phase {
                 Phase::Shown if !stays => self.ask(system, screen.pid, Phase::Hiding),
                 // It never got the question, so there is no window.
@@ -913,14 +926,14 @@ impl Shell {
         if self.screen.is_some() {
             return;
         }
-        let Some(tab) = wanted else {
+        let Some((tab, name)) = wanted else {
             return;
         };
         let pid = match tab.pid {
             Some(pid) => pid,
             // The person has to see first that it is opening.
             None if self.changed => return,
-            None => match self.start(system, tab) {
+            None => match self.start(system, tab, name) {
                 Some(pid) => pid,
                 None => return,
             },
@@ -931,13 +944,13 @@ impl Shell {
     /// Start a new tab's program, with its own files and no other. It reads
     /// itself from the disk, so this does not wait for that; the kernel lets it
     /// run once it has its files.
-    fn start(&mut self, system: &mut impl System, tab: Tab) -> Option<u32> {
-        let (path, argv) = (tab.name.path(), tab.name.argv());
+    fn start(&mut self, system: &mut impl System, tab: Tab, name: Name) -> Option<u32> {
+        let (path, argv) = (name.path(), name.argv());
         let spawned = system.spawn_path(path.as_str().as_bytes(), argv.as_str().as_bytes());
         match u32::try_from(spawned) {
             Ok(pid) if pid != 0 => {
                 self.tabs.update(tab.id, |tab| tab.pid = Some(pid));
-                let errno = system.fs_grant(pid, tab.name.own_files().as_str().as_bytes());
+                let errno = system.fs_grant(pid, name.own_files().as_str().as_bytes());
                 // One that has already ended is for the next poll.
                 if errno == 0 || errno == sys::EINVAL {
                     return Some(pid);
@@ -978,11 +991,10 @@ impl Shell {
     /// An open tab's program has ended by itself.
     fn lose(&mut self, system: &mut impl System, pid: u32, end: End) {
         self.leave_screen(pid);
-        let Some(tab) = self.tab_of(pid) else {
+        let Some((tab, name)) = self.program_of(pid) else {
             return;
         };
         self.remove(system, tab);
-        let name = tab.name;
         match end {
             End::Refused(errno) => self.refuse(system, name, errno),
             End::Exit(0) => {
@@ -1003,6 +1015,12 @@ impl Shell {
 
     fn tab_of(&self, pid: u32) -> Option<Tab> {
         self.tabs.iter().find(|tab| tab.pid == Some(pid))
+    }
+
+    /// The tab of a process, and the name of its program.
+    fn program_of(&self, pid: u32) -> Option<(Tab, Name)> {
+        let tab = self.tab_of(pid)?;
+        Some((tab, tab.program()?))
     }
 
     fn now(&self, system: &mut impl System) -> Since {

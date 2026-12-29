@@ -7,7 +7,7 @@ use user_gpui::tab_strip::MAX_ROWS;
 use userlib as sys;
 
 /// Programs of the system that a person does not open. Drivers are looked for in
-/// the background, and the settings window shows the devices.
+/// the background, and the settings show the devices.
 const HIDDEN: &[&str] = if cfg!(feature = "lane-drivers") {
     &[]
 } else {

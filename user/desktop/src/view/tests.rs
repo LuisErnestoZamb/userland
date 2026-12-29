@@ -234,9 +234,22 @@ fn the_system_menu_and_every_section_are_painted() {
     assert_ne!(question, picture);
     shell.press(&mut system, Target::Strip(Hit::System));
     shell.press(&mut system, Target::Strip(Hit::System));
-    let settings = target(&shell, SIZE, x, y);
-    assert_eq!(settings, Target::MenuRow(2));
-    shell.press(&mut system, settings);
+    let row = target(&shell, SIZE, x, y);
+    assert_eq!(row, Target::MenuRow(2));
+    let before = render(SIZE, |canvas| paint_strip(canvas, &shell, None));
+    shell.press(&mut system, row);
+    // On the strip they are a tab after the program's, and on the panel there
+    // is no title nor another x.
+    let strip = render(SIZE, |canvas| paint_strip(canvas, &shell, None));
+    assert_ne!(strip, before);
+    let slot = *layout(&shell, SIZE).tab(1).unwrap();
+    let close = (slot.close.origin.x.0 + 5, slot.close.origin.y.0 + 5);
+    let hit = target(&shell, SIZE, close.0, close.1);
+    assert_eq!(hit, Target::Strip(Hit::Close(1)));
+    let sections = settings::Place::new(free(&shell, SIZE)).sections;
+    let (x, y) = (sections[2].origin.x.0 + 5, sections[2].origin.y.0 + 5);
+    let logs = crate::settings::Hit::Section(crate::settings::Section::Logs);
+    assert_eq!(target(&shell, SIZE, x, y), Target::Settings(logs));
 
     let mut pictures = Vec::new();
     for (name, on) in [("ssh", true), ("drivers", false), ("logs", true)] {
