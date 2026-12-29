@@ -1,4 +1,4 @@
-//! The open tabs, in the order they were opened.
+//! The open tabs, in the order they were opened until a person moves one.
 
 use user_gpui::tab_strip::MAX_TABS;
 
@@ -116,6 +116,37 @@ impl Tabs {
         self.active = (self.active + 1) % self.count.max(1);
     }
 
+    /// Put the tab `from` at the place `to`; the ones between them move over by
+    /// one. The active tab stays the same. False when nothing moved.
+    pub fn move_to(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.count || to >= self.count {
+            return false;
+        }
+        if from < to {
+            self.tabs[from..=to].rotate_left(1);
+        } else {
+            self.tabs[to..=from].rotate_right(1);
+        }
+        self.active = match self.active {
+            active if active == from => to,
+            active if (from..=to).contains(&active) => active - 1,
+            active if (to..=from).contains(&active) => active + 1,
+            active => active,
+        };
+        true
+    }
+
+    /// Move the active tab one place to the left. False when it is the first.
+    pub fn move_left(&mut self) -> bool {
+        let to = self.active.checked_sub(1);
+        to.is_some_and(|to| self.move_to(self.active, to))
+    }
+
+    /// Move the active tab one place to the right. False when it is the last.
+    pub fn move_right(&mut self) -> bool {
+        self.move_to(self.active, self.active + 1)
+    }
+
     /// Take a tab out; the ones after it move left. In place of the active one
     /// goes the tab at its right, or at its left when it was the last.
     pub fn close(&mut self, index: usize) {
@@ -198,6 +229,68 @@ mod tests {
                         closed.checked_sub(1).map(|pid| pid as u32)
                     };
                     assert_eq!(tabs.active().map(|tab| tab.id), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_active_tab_moves_one_place_and_stays_active() {
+        let mut tabs = tabs(4, 1);
+        assert!(tabs.move_right());
+        assert_eq!(
+            (pids(&tabs), tabs.active_index()),
+            (vec![0, 2, 1, 3], Some(2))
+        );
+        assert_eq!(tabs.active(), Some(tab(1)));
+        assert!(tabs.move_left() && tabs.move_left());
+        assert_eq!(
+            (pids(&tabs), tabs.active_index()),
+            (vec![1, 0, 2, 3], Some(0))
+        );
+        assert_eq!(tabs.active(), Some(tab(1)));
+        // The Tab key follows the order in sight, and a new tab goes last.
+        tabs.activate_next();
+        assert_eq!(tabs.active(), Some(tab(0)));
+        assert!(tabs.open(tab(9)));
+        assert_eq!(pids(&tabs), [1, 0, 2, 3, 9]);
+    }
+
+    #[test]
+    fn at_the_ends_nothing_moves() {
+        let mut none = Tabs::default();
+        assert!(!none.move_left() && !none.move_right() && none.is_empty());
+        for count in [1, 3, MAX_TABS] {
+            let last = count - 1;
+            let mut tabs = tabs(count as u32, 0);
+            let before = pids(&tabs);
+            assert!(!tabs.move_left());
+            assert_eq!(
+                (pids(&tabs), tabs.active_index()),
+                (before.clone(), Some(0))
+            );
+            tabs.activate(last);
+            assert!(!tabs.move_right());
+            assert!(!tabs.move_to(count, 0) && !tabs.move_to(0, count));
+            assert_eq!((pids(&tabs), tabs.active_index()), (before, Some(last)));
+        }
+    }
+
+    /// Every tab to every place, whichever is active: the others keep their
+    /// order, and the active one is still the same.
+    #[test]
+    fn a_moved_tab_leaves_the_others_in_their_order() {
+        const COUNT: usize = 5;
+        for active in 0..COUNT {
+            for from in 0..COUNT {
+                for to in 0..COUNT {
+                    let mut tabs = tabs(COUNT as u32, active);
+                    assert_eq!(tabs.move_to(from, to), from != to);
+                    let mut expected: Vec<u32> = (0..COUNT as u32).collect();
+                    let moved = expected.remove(from);
+                    expected.insert(to, moved);
+                    assert_eq!(pids(&tabs), expected, "{from} to {to}");
+                    assert_eq!(tabs.active(), Some(tab(active as u32)));
                 }
             }
         }
