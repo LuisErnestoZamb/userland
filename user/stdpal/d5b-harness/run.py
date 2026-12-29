@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Compile and prove the generated random, args and fs backends.
+"""Compile and prove the generated random, args, fs and errno backends.
 
 Run from user/stdpal/ with:
 
     python3 d5b-harness/run.py
 
-The syscall numbers, the open flags and the volume's slot count are re-read
-from the kernel sources on every run and pinned against the backend's own
+The syscall numbers, the open flags, the errnos and the volume's slot count are
+re-read from the kernel sources on every run and pinned against the backend's own
 constants, so a drift fails closed.
 """
 
@@ -25,12 +25,12 @@ KERNEL_REPO = Path(
 OUT = STDPAL / "target" / "d5b-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 TOOLCHAIN = "nightly-2026-11-20"
-EXPECTED_TESTS = "test result: ok. 10 passed;"
+EXPECTED_TESTS = "test result: ok. 13 passed;"
 
 
 def constant(source: str, name: str) -> int:
     match = re.search(
-        rf"^\s*(?:pub\s+)?const\s+{name}\s*:\s*\w+\s*=\s*(0x[0-9a-fA-F]+|[0-9_]+)\s*;",
+        rf"^\s*(?:pub\s+)?const\s+{name}\s*:\s*\w+\s*=\s*(-?0x[0-9a-fA-F]+|-?[0-9_]+)\s*;",
         source,
         flags=re.MULTILINE,
     )
@@ -53,6 +53,12 @@ def pin_constants() -> None:
             raise RuntimeError(f"{mine} differs from the kernel's {live}")
     if constant(volume, "SLOTS") != constant(backend, "DIRENT_SLOTS"):
         raise RuntimeError("DIRENT_SLOTS differs from the volume's SLOTS")
+    syscall = (KERNEL_REPO / "kernel/src/userland/syscall.rs").read_text(encoding="utf-8")
+    errors = (SYS / "io/error/reemplazo.rs").read_text(encoding="utf-8")
+    for name in ("EINVAL", "EFAULT", "EIO", "E2BIG", "ENOEXEC", "EAGAIN",
+                 "ENOMEM", "EPERM", "ENOENT", "ENOSYS"):
+        if constant(syscall, name) != constant(errors, name):
+            raise RuntimeError(f"{name} differs from the kernel's")
 
 
 def run(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -79,8 +85,8 @@ def main() -> int:
     tests = run([str(binary)])
     print(tests.stdout, end="")
     if EXPECTED_TESTS not in tests.stdout:
-        raise RuntimeError("the harness did not run exactly 10 passing tests")
-    print("D5B_HARNESS_OK tests=10")
+        raise RuntimeError("the harness did not run exactly 13 passing tests")
+    print("D5B_HARNESS_OK tests=13")
     return 0
 
 
