@@ -12,6 +12,7 @@
 
 use user_app::{Pane, Text};
 use user_desktop::pace::{MenuSurface, Turns};
+use user_desktop::pointer::{Button, Pointer};
 use user_desktop::shell::{MenuKind, Shell, System, Target};
 use user_desktop::view;
 use user_gpui::tab_strip::Hit;
@@ -147,24 +148,6 @@ impl System for Machine {
     }
 }
 
-/// Where the pointer is. The kernel sends relative movements, and both ends
-/// stop at the panel's edges.
-struct Pointer {
-    x: i32,
-    y: i32,
-    pressed: bool,
-}
-
-impl Pointer {
-    /// Apply one record; true when the left button went down.
-    fn apply(&mut self, size: Size<Pixels>, dx: i32, dy: i32, buttons: u32) -> bool {
-        self.x = self.x.saturating_add(dx).clamp(0, size.width.0 - 1);
-        self.y = self.y.saturating_add(dy).clamp(0, size.height.0 - 1);
-        let was_pressed = core::mem::replace(&mut self.pressed, buttons & 1 != 0);
-        self.pressed && !was_pressed
-    }
-}
-
 fn fatal(what: &str, errno: i64) -> ! {
     let line = Text::<96>::of(format_args!("FATAL: desktop: {what} errno={errno}\n"));
     sys::write_str(line.as_str());
@@ -216,11 +199,7 @@ impl Desktop {
             shell,
             machine,
             turns: Turns::default(),
-            pointer: Pointer {
-                x: size.width.0 / 2,
-                y: size.height.0 / 2,
-                pressed: false,
-            },
+            pointer: Pointer::new(size),
             painted_hover: None,
             painted_row: None,
         }
@@ -307,12 +286,13 @@ impl Desktop {
         match event.kind {
             1 => self.shell.key(&mut self.machine, i64::from(event.a)),
             2 => {
-                let pressed = self.pointer.apply(self.size, event.a, event.b, event.c);
+                let button = self.pointer.apply(self.size, event.a, event.b, event.c);
                 let target = self.target();
-                if pressed {
-                    self.shell.press(&mut self.machine, target);
-                } else if let Target::MenuRow(row) = target {
-                    self.shell.select_row(row);
+                match (button, target) {
+                    (Button::Pressed, _) => self.shell.press(&mut self.machine, target),
+                    (Button::Dropped, _) => self.shell.drop_tab(target),
+                    (_, Target::MenuRow(row)) => self.shell.select_row(row),
+                    _ => {}
                 }
             }
             _ => {}

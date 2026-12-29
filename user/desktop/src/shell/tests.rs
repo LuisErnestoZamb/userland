@@ -616,6 +616,99 @@ fn keys_go_to_the_program_on_the_screen_except_tab() {
 }
 
 #[test]
+fn two_keys_move_the_active_tab_and_reach_no_program() {
+    let mut desk = Desk::new(&good(&["A", "B", "C"]));
+    // Without tabs they do nothing.
+    desk.key(sys::KEY_CTRL_L);
+    desk.key(sys::KEY_CTRL_R);
+    for name in ["A", "B", "C"] {
+        desk.open(name);
+    }
+    desk.shell.take_changed();
+    desk.type_key(sys::KEY_CTRL_R);
+    assert!(!desk.shell.take_changed(), "it is the last one already");
+    desk.type_key(sys::KEY_CTRL_L);
+    assert!(desk.shell.take_changed());
+    assert_eq!(desk.tabs(), ["A", "C", "B"]);
+    desk.key(sys::KEY_CTRL_L);
+    desk.key(sys::KEY_CTRL_L);
+    assert_eq!(desk.tabs(), ["C", "A", "B"]);
+    assert_eq!(desk.active().as_deref(), Some("C"));
+    desk.key(sys::KEY_CTRL_R);
+    assert_eq!(desk.tabs(), ["A", "C", "B"]);
+    // The Tab key and the clicks follow the order in sight.
+    desk.key(sys::KEY_TAB);
+    assert_eq!(desk.active().as_deref(), Some("B"));
+    desk.press(Target::Strip(Hit::Tab(1)));
+    assert_eq!(desk.active().as_deref(), Some("C"));
+    // Closed and opened again, it goes last.
+    desk.press(Target::Strip(Hit::Close(0)));
+    desk.open("A");
+    assert_eq!(desk.tabs(), ["C", "B", "A"]);
+    // The settings move too, and a menu keeps the keys for itself.
+    open_settings(&mut desk);
+    desk.key(sys::KEY_CTRL_L);
+    assert_eq!(desk.tabs(), ["C", "B", SETTINGS, "A"]);
+    desk.click(Target::Strip(Hit::Plus));
+    desk.type_key(sys::KEY_CTRL_L);
+    assert_eq!(desk.tabs(), ["C", "B", SETTINGS, "A"]);
+    assert!(desk.machine.programs.iter().all(|p| p.keys.is_empty()));
+}
+
+#[test]
+fn a_dragged_tab_goes_where_it_is_dropped() {
+    let mut desk = Desk::new(&good(&["A", "B", "C", "D"]));
+    for name in ["A", "B", "C", "D"] {
+        desk.open(name);
+    }
+    let mut drag = |from, to, expected: [&str; 4]| {
+        desk.click(from);
+        desk.shell.drop_tab(to);
+        desk.rest();
+        assert_eq!(desk.tabs(), expected, "{from:?} to {to:?}");
+        desk.active().unwrap()
+    };
+    let strip = Target::Strip;
+    let (tab, close) = (|at| strip(Hit::Tab(at)), |at| strip(Hit::Close(at)));
+    assert_eq!(drag(tab(0), tab(2), ["B", "C", "A", "D"]), "A");
+    assert_eq!(drag(tab(3), close(0), ["D", "B", "C", "A"]), "D");
+    assert_eq!(drag(tab(1), strip(Hit::Plus), ["D", "C", "A", "B"]), "B");
+    assert_eq!(drag(tab(0), strip(Hit::Page(3)), ["C", "A", "B", "D"]), "D");
+    // Only a tab can be dragged, and only along the strip.
+    for (from, to) in [
+        (tab(1), tab(1)),
+        (tab(1), Target::Elsewhere),
+        (tab(1), strip(Hit::System)),
+        (strip(Hit::Page(1)), tab(3)),
+        (Target::Elsewhere, tab(3)),
+    ] {
+        drag(from, to, ["C", "A", "B", "D"]);
+    }
+    // One drop for each press.
+    desk.shell.drop_tab(tab(0));
+    assert_eq!(desk.tabs(), ["C", "A", "B", "D"]);
+}
+
+/// The strip changes under a tab while it is dragged.
+#[test]
+fn a_dragged_tab_is_the_same_one_after_another_closes() {
+    let mut desk = Desk::new(&good(&["A", "B", "C", "D"]));
+    for name in ["A", "B", "C", "D"] {
+        desk.open(name);
+    }
+    desk.press(Target::Strip(Hit::Tab(1)));
+    desk.machine.end("A", 1);
+    desk.rest();
+    desk.shell.drop_tab(Target::Strip(Hit::Tab(2)));
+    assert_eq!(desk.tabs(), ["C", "D", "B"]);
+    desk.press(Target::Strip(Hit::Tab(0)));
+    desk.machine.end("C", 1);
+    desk.rest();
+    desk.shell.drop_tab(Target::Strip(Hit::Tab(1)));
+    assert_eq!(desk.tabs(), ["D", "B"]);
+}
+
+#[test]
 fn on_the_home_screen_a_digit_opens_that_program() {
     let mut desk = Desk::new(&[("A", Good), ("B", Good)]);
     desk.key(b'2'.into());
@@ -1536,7 +1629,7 @@ fn any_order_of_inputs_and_failures_keeps_the_rules() {
         };
         for _ in 0..400 {
             desk.machine.dying_turns = random(3) as u32;
-            match random(10) {
+            match random(12) {
                 0 => desk.ask(NAMES[random(5)]),
                 1 => desk.type_key(sys::KEY_TAB),
                 2 => desk.click(Target::Strip(Hit::Tab(random(5)))),
@@ -1560,6 +1653,11 @@ fn any_order_of_inputs_and_failures_keeps_the_rules() {
                 7 => {
                     desk.click(Target::Strip(Hit::System));
                     desk.click(Target::MenuRow(2));
+                }
+                8 => desk.type_key([sys::KEY_CTRL_L, sys::KEY_CTRL_R][random(2)]),
+                9 => {
+                    desk.shell.drop_tab(Target::Strip(Hit::Tab(random(5))));
+                    desk.check_always();
                 }
                 _ => desk.turns(random(40) as u32),
             }

@@ -11,6 +11,7 @@ pub mod launcher;
 pub mod notice;
 pub mod pace;
 pub mod permission;
+pub mod pointer;
 pub mod programs;
 pub mod settings;
 pub mod shell;

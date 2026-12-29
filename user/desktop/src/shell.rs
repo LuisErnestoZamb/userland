@@ -226,6 +226,9 @@ pub struct Shell {
     /// How many times the programs ran.
     turns: u32,
     next_id: u32,
+    /// The tab the left button went down on, for [`Self::drop_tab`]. Its id,
+    /// because the others may close or move meanwhile.
+    grabbed: Option<u32>,
     changed: bool,
 }
 
@@ -249,6 +252,7 @@ impl Shell {
             inbox: Inbox::new(),
             turns: 0,
             next_id: 0,
+            grabbed: None,
             changed: true,
         }
     }
@@ -383,8 +387,12 @@ impl Shell {
     }
 
     /// One key. A menu takes them all while it is open, and so does the question
-    /// about a folder; otherwise Tab is always the shell's. The rest is for the
-    /// active tab. In the settings Esc closes it. A program gets its keys also
+    /// about a folder; otherwise three are always the shell's: Tab goes to the
+    /// next tab, and Ctrl+L and Ctrl+R move the active one a place to the left or
+    /// to the right. Ctrl and an arrow cannot do it, because the kernel gives them
+    /// the arrow's code, and Shift and an arrow select text. The programs use
+    /// Ctrl with A, C, V and X, and Ctrl with H, I, J or M is another key's code.
+    /// The rest is for the active tab. In the settings Esc closes it. A program gets its keys also
     /// while its window is not back yet: they go to its inbox, behind the ones
     /// typed before. A program that is still opening takes none: Esc cancels it, and
     /// the others are dropped, because nobody saw what they would do.
@@ -410,6 +418,10 @@ impl Shell {
                 self.notice = None;
                 self.tabs.activate_next();
                 self.changed = true;
+            } else if key == sys::KEY_CTRL_L {
+                self.changed |= self.tabs.move_left();
+            } else if key == sys::KEY_CTRL_R {
+                self.changed |= self.tabs.move_right();
             } else if tab.content == Content::Settings {
                 if key == sys::KEY_ESC {
                     self.close(system, tab);
@@ -435,6 +447,7 @@ impl Shell {
 
     /// The left button went down on `target`.
     pub fn press(&mut self, system: &mut impl System, target: Target) {
+        self.grabbed = None;
         let menu_was_open = self.menu_kind();
         if let Target::MenuRow(row) = target {
             return self.open_row(system, row);
@@ -445,6 +458,9 @@ impl Shell {
                 self.notice = None;
                 self.tabs.activate(index);
                 self.changed = true;
+                if let Target::Strip(Hit::Tab(_)) = target {
+                    self.grabbed = self.tabs.active().map(|tab| tab.id);
+                }
             }
             Target::Strip(Hit::Close(index)) => {
                 if let Some(tab) = self.tabs.get(index) {
@@ -469,6 +485,23 @@ impl Shell {
             Target::Retry if menu_was_open.is_none() => self.retry(system),
             _ => {}
         }
+    }
+
+    /// The left button went up on `target` after a drag. The tab it went down on
+    /// goes to the place of the tab there. An arrow stands for the tab it goes
+    /// to, so a tab can leave its page, and the plus for the end of the strip.
+    /// Anywhere else nothing moves.
+    pub fn drop_tab(&mut self, target: Target) {
+        let grabbed = self.grabbed.take();
+        let Some(from) = grabbed.and_then(|id| self.tabs.position(|tab| tab.id == id)) else {
+            return;
+        };
+        let to = match target {
+            Target::Strip(Hit::Tab(index) | Hit::Close(index) | Hit::Page(index)) => index,
+            Target::Strip(Hit::Plus) => self.tabs.len() - 1,
+            _ => return,
+        };
+        self.changed |= self.tabs.move_to(from, to);
     }
 
     /// The pointer is over a row of the menu, or a key moved the selection.

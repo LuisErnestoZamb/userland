@@ -382,6 +382,8 @@ pub const KEY_SELECT_PGDN: i64 = 0x8F;
 /// A letter with Ctrl held is its control code, 1 for A to 26 for Z.
 pub const KEY_CTRL_A: i64 = 0x01;
 pub const KEY_CTRL_C: i64 = 0x03;
+pub const KEY_CTRL_L: i64 = 0x0C;
+pub const KEY_CTRL_R: i64 = 0x12;
 pub const KEY_CTRL_V: i64 = 0x16;
 pub const KEY_CTRL_X: i64 = 0x18;
 
