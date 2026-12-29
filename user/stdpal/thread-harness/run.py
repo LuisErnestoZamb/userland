@@ -11,8 +11,8 @@ lives in `harness.rs`, so its three kernel-layer mutations edit that file
 temporarily and restore it — same restore-and-verify discipline, one extra
 restored path.
 
-Gates: the nine-patch series prepares, the harness compiles with
-`-D warnings`, 15 tests pass, and each of the six required mutations turns
+Gates: the patch series prepares, the harness compiles with
+`-D warnings`, 17 tests pass, and each of the seven required mutations turns
 the suite red for its named witness. The thread/futex/yield/clock numbers
 and the per-process thread cap are re-read from the live kernel sources on
 every run and pinned against the backends' own constants, and the seam's
@@ -46,7 +46,7 @@ SEAM = TREE / "std/src/sys/reemplazo.rs"
 KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 HARNESS = STDPAL / "thread-harness/harness.rs"
 
-EXPECTED_TESTS = "test result: ok. 15 passed;"
+EXPECTED_TESTS = "test result: ok. 17 passed;"
 
 
 def run(
@@ -194,7 +194,6 @@ def assert_pal_constants(caps: dict[str, int]) -> None:
             [
                 f"const NR_FUTEX_WAIT: u64 = {caps['NR_FUTEX_WAIT']};",
                 f"const NR_FUTEX_WAKE: u64 = {caps['NR_FUTEX_WAKE']};",
-                f"const NR_CLOCK_MONOTONIC: u64 = {caps['NR_CLOCK_MONOTONIC']};",
                 "const EAGAIN: i64 = -11;",
             ],
         ],
@@ -273,11 +272,11 @@ JOIN_WAIT_BLOCK = """            if fake.threads.get(&tid).is_some_and(|t| t.sta
 
 
 def mutations(
-    thread_source: str, futex_source: str, harness_source: str
+    thread_source: str, futex_source: str, harness_source: str, nr_clock_monotonic: int
 ) -> list[tuple[str, Path, str, str]]:
-    """The six mutations, each with its named witness test.
+    """The seven mutations, each with its named witness test.
 
-    Three mutate the generated backends (the `std` side), three mutate the
+    Four mutate the generated backends (the `std` side), three mutate the
     fake kernel in `harness.rs` (the kernel-model side — in a host harness
     the model *is* the kernel, so packet 41's kernel-layer mutations land
     there).
@@ -294,13 +293,21 @@ def mutations(
     )
     wait_ignores_expected = replace_once(
         futex_source,
-        "            reemplazo_syscall3(NR_FUTEX_WAIT, addr, u64::from(expected), deadline)",
+        "            reemplazo_syscall3(NR_FUTEX_WAIT, addr, u64::from(expected), timeout_ns)",
         "            reemplazo_syscall3(\n"
         "                NR_FUTEX_WAIT,\n"
         "                addr,\n"
         "                u64::from(futex.load(core::sync::atomic::Ordering::Relaxed)),\n"
-        "                deadline,\n"
+        "                timeout_ns,\n"
         "            )",
+    )
+    # The defect that patch 0014 fixed: a clock reading passed as the timeout.
+    wait_passes_a_clock_reading = replace_once(
+        futex_source,
+        "        let timeout_ns = (piece.as_nanos() as u64).max(1);\n",
+        "        // SAFETY: `clock_monotonic` takes no pointer.\n"
+        f"        let now = unsafe {{ reemplazo_syscall({nr_clock_monotonic}, 0, 0) }} as u64;\n"
+        "        let timeout_ns = now + piece.as_nanos() as u64;\n",
     )
     join_returns_early = replace_once(harness_source, JOIN_WAIT_BLOCK, "")
     create_returns_zero = replace_once(harness_source, "            i64::from(tid)\n", "            0\n")
@@ -316,6 +323,8 @@ def mutations(
          "futex_wake_wakes_one_waiter"),
         ("futex_wait_ignores_expected", FUTEX_PAL, wait_ignores_expected,
          "futex_wait_returns_immediately_when_the_value_differs"),
+        ("futex_wait_passes_a_clock_reading", FUTEX_PAL, wait_passes_a_clock_reading,
+         "futex_wait_timeout_does_not_grow_with_the_uptime"),
         ("join_returns_before_exit", HARNESS, join_returns_early,
          "thread_join_blocks_until_the_target_exits"),
         ("create_returns_zero_on_success", HARNESS, create_returns_zero,
@@ -341,7 +350,9 @@ def main() -> int:
     original_thread = THREAD_PAL.read_text(encoding="utf-8")
     original_futex = FUTEX_PAL.read_text(encoding="utf-8")
     original_harness = HARNESS.read_text(encoding="utf-8")
-    mutation_cases = mutations(original_thread, original_futex, original_harness)
+    mutation_cases = mutations(
+        original_thread, original_futex, original_harness, caps["NR_CLOCK_MONOTONIC"]
+    )
     try:
         binary = OUT / "thread-harness"
         compile_result = run(compile_command(binary, host), LOGS / "compile.log")
@@ -356,7 +367,7 @@ def main() -> int:
         print(main_result.stdout, end="", flush=True)
         if EXPECTED_TESTS not in main_result.stdout:
             raise RuntimeError(
-                f"main harness did not run exactly 15 passing tests; see {LOGS / 'tests.log'}"
+                f"main harness did not run exactly 17 passing tests; see {LOGS / 'tests.log'}"
             )
 
         for name, path, mutated, test_name in mutation_cases:
@@ -396,7 +407,7 @@ def main() -> int:
     if HARNESS.read_text(encoding="utf-8") != original_harness:
         raise RuntimeError("harness was not restored after the mutation sweep")
     print(
-        f"THREAD_HARNESS_OK tests=15 mutations={len(mutation_cases)} survivors=0"
+        f"THREAD_HARNESS_OK tests=17 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 

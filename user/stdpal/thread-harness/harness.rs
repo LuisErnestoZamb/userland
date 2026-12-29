@@ -25,8 +25,8 @@
 //! - **`futex_wait` (56)** returns 0 immediately on a value mismatch (the
 //!   fast path — the value is read under the same lock `futex_wake` takes,
 //!   so a wake cannot slip between the check and the park), parks on a
-//!   condvar until woken (`0`), returns `-11` at the absolute deadline
-//!   (one `clock_monotonic` epoch, `timeout_ns == 0` meaning none), enforces
+//!   condvar until woken (`0`), returns `-11` once `timeout_ns` has passed
+//!   since the call (a duration, not a clock reading; `0` means none), enforces
 //!   the **no-progress rule** (an infinite wait while fewer than two fake
 //!   threads are runnable is `-1`; a finite wait is legal even alone), and
 //!   returns `-2` for a null address.
@@ -186,8 +186,9 @@ struct FakeKernel {
     /// `(address, wake flag)` pairs parked in `futex_wait`.
     waiters: Vec<(u64, Arc<AtomicBool>)>,
     calls: Vec<Call>,
-    /// The monotonic timeline `clock_monotonic` (42) reports and the futex
-    /// deadlines are compared against — one epoch, exactly as row 56 says.
+    /// The start of the timeline that `clock_monotonic` (42) reports and the
+    /// futex deadlines are computed on. A test moves it back to give the fake
+    /// an uptime.
     start: Instant,
     /// When set, the next `thread_create` fails with this errno (the
     /// failure-path test's switch).
@@ -401,7 +402,8 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
                 return -2; // EFAULT
             }
             let expected = a2 as u32;
-            let deadline = if a3 == 0 { None } else { Some(a3) };
+            // Row 56: `a3` is relative, and the kernel adds its own reading.
+            let deadline = if a3 == 0 { None } else { Some(fake.now_ns().saturating_add(a3)) };
             // Read-then-park under the same lock `futex_wake` takes, so a
             // wake can never slip between the value check and the park.
             if unsafe { word_at(a1) }.load(Ordering::Relaxed) != expected {
@@ -812,6 +814,33 @@ fn futex_wait_times_out_on_the_deadline() {
     assert!(!woken, "an unwoken wait must time out (EAGAIN maps to false)");
     assert!(elapsed >= Duration::from_millis(50), "the deadline must be honored (elapsed {elapsed:?})");
     assert!(elapsed < Duration::from_secs(3), "the wait must stay bounded (elapsed {elapsed:?})");
+}
+
+/// A machine that has been up for a while: a backend that passes a clock
+/// reading instead of a duration waits for the whole uptime as well.
+#[test]
+fn futex_wait_timeout_does_not_grow_with_the_uptime() {
+    const UPTIME: Duration = Duration::from_secs(3);
+    reset();
+    kernel().start = Instant::now().checked_sub(UPTIME).expect("the host is up for longer");
+    let word = std::sync::atomic::Atomic::<u32>::new(0);
+    let started = Instant::now();
+    let woken = futex_pal::futex_wait(&word, 0, Some(Duration::from_millis(60)));
+    let elapsed = started.elapsed();
+    assert!(!woken, "an unwoken wait must time out");
+    assert!(elapsed >= Duration::from_millis(60), "the wait ended early (elapsed {elapsed:?})");
+    assert!(elapsed < UPTIME / 2, "the uptime was added to the timeout (elapsed {elapsed:?})");
+    assert_eq!(last_call(NR_FUTEX_WAIT).a3, 60_000_000, "timeout_ns is the duration itself");
+}
+
+/// `timeout_ns == 0` is the kernel's "no deadline", so a zero timeout must
+/// not reach it as 0.
+#[test]
+fn futex_wait_with_a_zero_timeout_expires() {
+    reset();
+    let word = std::sync::atomic::Atomic::<u32>::new(0);
+    assert!(!futex_pal::futex_wait(&word, 0, Some(Duration::ZERO)), "a zero timeout expires");
+    assert!(futex_pal::futex_wait(&word, 1, Some(Duration::ZERO)), "a changed value is not one");
 }
 
 #[test]

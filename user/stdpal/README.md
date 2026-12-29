@@ -79,7 +79,7 @@ directory or in the kernel constants that the harnesses read.
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=13 mutations=8 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
 | `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=13` |
-| `thread` | threads, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=15 mutations=6 survivors=0` |
+| `thread` | threads, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=17 mutations=7 survivors=0` |
 
 To run one alone, from this directory: `python3 <step>-harness/run.py`. It
 reads the kernel's constants from `../../../reemplazo`, or from
