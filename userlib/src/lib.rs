@@ -166,6 +166,10 @@ pub const NR_FS_GRANT: u64 = 89;
 /// `fs_revoke(pid: u64, root: *const u8, root_len: u64) -> 0` (90): see
 /// [`fs_revoke`].
 pub const NR_FS_REVOKE: u64 = 90;
+/// `fs_mkdir(path: *const u8, path_len: u64) -> 0` (91): see [`fs_mkdir`].
+pub const NR_FS_MKDIR: u64 = 91;
+/// `fs_rmdir(path: *const u8, path_len: u64) -> 0` (92): see [`fs_rmdir`].
+pub const NR_FS_RMDIR: u64 = 92;
 /// Size of one driver info entry in bytes (must match kernel).
 pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
@@ -194,6 +198,8 @@ pub const O_WRONLY: u64 = 1;
 pub const O_RDWR: u64 = 2;
 /// Create the file when it does not exist.
 pub const O_CREAT: u64 = 0x40;
+/// With [`O_CREAT`]: [`EEXIST`] when the name is taken, so the file is new.
+pub const O_EXCL: u64 = 0x80;
 /// Truncate an existing file on open.
 pub const O_TRUNC: u64 = 0x200;
 /// Start every write at end of file.
@@ -237,8 +243,15 @@ pub const ENOEXEC: i64 = -8;
 pub const ENOMEM: i64 = -12;
 pub const EPERM: i64 = -13;
 /// `gfx_framebuffer_size` found no real framebuffer is active, `spawn_path`
-/// found no such program, or `open`, `fs_unlink` or `fs_rename` no such file.
+/// found no such program, or `open`, `fs_unlink`, `fs_rename`, `fs_mkdir` or
+/// `fs_rmdir` no such file or parent directory.
 pub const ENOENT: i64 = -14;
+/// The name is taken ([`O_EXCL`], [`fs_mkdir`]).
+pub const EEXIST: i64 = -17;
+/// A file is where a directory must be ([`fs_mkdir`], [`fs_rmdir`]).
+pub const ENOTDIR: i64 = -20;
+/// The directory has something in it ([`fs_rmdir`]).
+pub const ENOTEMPTY: i64 = -39;
 pub const ENOSYS: i64 = -38;
 /// `SockRecv` had no data ready: call `yield_now` and retry (hito 5). From
 /// `spawn_path`: too many processes are running.
@@ -248,7 +261,8 @@ pub const EAGAIN: i64 = -11;
 /// Linux's `EBUSY`, deliberately *not* the unified `EAGAIN` (`-11`, the
 /// network's "no data ready"): the number is frozen because changing it
 /// would silently change every live `Waitpid` caller (see
-/// `kernel/src/userland/spawn.rs`, the only producer).
+/// `kernel/src/userland/spawn.rs`). From [`fs_rmdir`]: a process has the
+/// directory open.
 pub const EBUSY: i64 = -16;
 
 /// Write `s` to stdout (fd 1). Returns the byte count, or a negative errno.
@@ -548,6 +562,21 @@ pub fn fs_truncate(fd: i64, len: u64) -> i64 {
 #[inline]
 pub fn fs_unlink(path: &[u8]) -> i64 {
     arch::syscall2(NR_FS_UNLINK, path.as_ptr() as u64, path.len() as u64)
+}
+
+/// Create an empty directory. Its parent must exist ([`ENOENT`]) and the name be
+/// free ([`EEXIST`]). [`EPERM`] when the volume is full or the program may not
+/// use the path.
+#[inline]
+pub fn fs_mkdir(path: &[u8]) -> i64 {
+    arch::syscall2(NR_FS_MKDIR, path.as_ptr() as u64, path.len() as u64)
+}
+
+/// Remove an empty directory: [`ENOTEMPTY`] when it is not, [`ENOTDIR`] when it
+/// is a file, [`EBUSY`] while a process has it open.
+#[inline]
+pub fn fs_rmdir(path: &[u8]) -> i64 {
+    arch::syscall2(NR_FS_RMDIR, path.as_ptr() as u64, path.len() as u64)
 }
 
 /// Rename a regular file, preserving its storage slot and any source fds.
