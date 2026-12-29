@@ -1,0 +1,446 @@
+diff --git a/library/std/src/sys/alloc/reemplazo.rs b/library/std/src/sys/alloc/reemplazo.rs
+--- a/library/std/src/sys/alloc/reemplazo.rs
++++ b/library/std/src/sys/alloc/reemplazo.rs
+@@ -1,31 +1,262 @@
+-//! Mapping-backed allocator for Reemplazo.
++//! Arena and free-list allocator for Reemplazo.
+ //!
+-//! Every nonzero allocation is one distinct anonymous mapping. The request
+-//! length is always `page_round(layout.size())`, and `dealloc` recomputes that
+-//! same rounded length so the kernel can match the whole mapping exactly.
+-//! The mapping base is the returned pointer: page alignment satisfies every
+-//! layout alignment through 4096. Larger alignments are refused with null
+-//! because the live `munmap` cannot trim a sub-range, and an over-allocated
+-//! mapping's base could not be recovered from `(ptr, layout)`.
++//! The kernel gives a process few mappings, whole pages only, and never hands
++//! out an address twice, so one mapping per allocation runs out of all three.
++//! There are two kinds of allocation, told apart by `layout.size()` alone:
+ //!
+-//! `realloc` deliberately uses map-new/copy-min/unmap-old (R1), so its peak
+-//! holds the old and new mappings at once. Failed allocation leaves the old
+-//! block untouched. A failed release or invalid release layout aborts through
+-//! `crate::process::abort`, never by unwinding through `GlobalAlloc`.
++//! - Up to `ARENA_MAX` bytes: a block of the arena, a set of mappings of
++//!   `CHUNK_LEN` bytes or more that are never unmapped. Free blocks form one
++//!   list in address order. Each holds its own header, and touching blocks are
++//!   merged, also across two chunks that touch. A live block has no header:
++//!   its length is `block_len(layout)`.
++//! - Above it: one anonymous mapping of `page_round(layout.size())` bytes.
++//!   `dealloc` recomputes that length, so the kernel can match the mapping
++//!   exactly. Its addresses are spent for good once it is released.
++//!
++//! Alignments through 4096 are served. Larger ones are refused with null: a
++//! mapping is only page-aligned, and `munmap` cannot trim it.
++//!
++//! An invalid release aborts through `crate::process::abort`, never by
++//! unwinding through `GlobalAlloc`: a null or misaligned pointer, a block that
++//! overlaps a free one (a double free), or a mapping that the kernel refuses.
+ 
+ use core::alloc::Layout;
++use core::cell::UnsafeCell;
+ use core::ptr;
++use core::sync::atomic::{AtomicU32, Ordering};
+ 
+-use super::super::reemplazo::reemplazo_syscall;
++use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall3};
+ 
+ const PAGE_SIZE: usize = 4096;
+ const NR_MMAP: u64 = 31;
+ const NR_MUNMAP: u64 = 32;
++const NR_FUTEX_WAIT: u64 = 56;
++const NR_FUTEX_WAKE: u64 = 57;
++
++/// The arena's unit: every block starts at a multiple of it and is a multiple
++/// of it long, so any free block has room for its header.
++const GRAIN: usize = 16;
++
++/// What the arena asks the kernel for at a time: small enough not to waste
++/// much of a 128-page process, large enough to need few of its 38 mappings.
++pub(crate) const CHUNK_LEN: usize = 8 * PAGE_SIZE;
++
++/// The largest arena allocation. A thread's default stack with its TLS block
++/// (17 pages) is under it, so starting threads does not spend addresses.
++pub(crate) const ARENA_MAX: usize = 24 * PAGE_SIZE;
++
++/// The header of a free block, at the block's first byte.
++struct FreeBlock {
++    len: usize,
++    next: *mut FreeBlock,
++}
++
++const _: () = assert!(size_of::<FreeBlock>() <= GRAIN && align_of::<FreeBlock>() <= GRAIN);
++
++const UNLOCKED: u32 = 0;
++const LOCKED: u32 = 1;
++const CONTENDED: u32 = 2;
++
++struct Arena {
++    lock: AtomicU32,
++    /// The free block with the lowest address, or null.
++    head: UnsafeCell<*mut FreeBlock>,
++}
++
++// SAFETY: `head`, and every block reachable from it, is only touched through
++// an `ArenaGuard`, and `lock` lets one exist at a time.
++unsafe impl Sync for Arena {}
++
++static ARENA: Arena =
++    Arena { lock: AtomicU32::new(UNLOCKED), head: UnsafeCell::new(ptr::null_mut()) };
++
++/// The right to use the free list, until it is dropped.
++///
++/// The list's invariant, which every method keeps: the blocks are free arena
++/// memory that nobody else uses, mapped for good, `GRAIN`-aligned, a nonzero
++/// multiple of `GRAIN` long, in ascending address order, and no two overlap
++/// or touch.
++struct ArenaGuard;
++
++impl ArenaGuard {
++    /// A futex lock. `std`'s own `Mutex` is not used here so that the
++    /// allocator depends on nothing but the syscall seam.
++    fn lock() -> Self {
++        let word = &ARENA.lock;
++        if word
++            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
++            .is_err()
++        {
++            while word.swap(CONTENDED, Ordering::Acquire) != UNLOCKED {
++                // SAFETY: the word is a live static, and 0 means no deadline.
++                // The kernel compares it with CONTENDED before it sleeps, so
++                // an unlock that came first is not missed.
++                let result = unsafe {
++                    reemplazo_syscall3(
++                        NR_FUTEX_WAIT,
++                        word.as_ptr() as u64,
++                        u64::from(CONTENDED),
++                        0,
++                    )
++                };
++                if result != 0 {
++                    // No thread is left that could release the lock.
++                    fatal();
++                }
++            }
++        }
++        Self
++    }
++
++    fn head(&mut self) -> *mut *mut FreeBlock {
++        ARENA.head.get()
++    }
++
++    /// Take `len` bytes at a multiple of `align` from the first block that
++    /// has them. What is left before and after stays free.
++    fn take(&mut self, len: usize, align: usize) -> Option<usize> {
++        let mut link = self.head();
++        // SAFETY: `link` is the head or the `next` field of a listed block,
++        // and the guard gives exclusive access to all of them. The header of
++        // the rest goes at `start + len`, inside the same free block, with at
++        // least GRAIN bytes because every quantity is a multiple of GRAIN.
++        unsafe {
++            while !(*link).is_null() {
++                let block = *link;
++                let base = block.expose_provenance();
++                let start = base.next_multiple_of(align);
++                let front = start - base;
++                let FreeBlock { len: block_len, next } = block.read();
++                if block_len >= front && block_len - front >= len {
++                    let rest = block_len - front - len;
++                    let after = if rest == 0 { next } else { write_block(start + len, rest, next) };
++                    if front == 0 {
++                        *link = after;
++                    } else {
++                        block.write(FreeBlock { len: front, next: after });
++                    }
++                    return Some(start);
++                }
++                link = &raw mut (*block).next;
++            }
++        }
++        None
++    }
++
++    /// Take the `len` bytes at exactly `start`, if a free block begins there.
++    fn take_at(&mut self, start: usize, len: usize) -> bool {
++        let mut link = self.head();
++        // SAFETY: as in `take`.
++        unsafe {
++            while !(*link).is_null() && (*link).addr() < start {
++                link = &raw mut (**link).next;
++            }
++            let block = *link;
++            if block.is_null() || block.addr() != start || (*block).len < len {
++                return false;
++            }
++            let FreeBlock { len: block_len, next } = block.read();
++            let rest = block_len - len;
++            *link = if rest == 0 { next } else { write_block(start + len, rest, next) };
++        }
++        true
++    }
++
++    /// Add `[start, start + len)` to the list, merged with what it touches.
++    ///
++    /// # Safety
++    ///
++    /// The range is arena memory (or a new chunk) that nobody uses any more,
++    /// and `len` is a nonzero multiple of `GRAIN`.
++    unsafe fn put(&mut self, start: usize, len: usize) {
++        let Some(end) = start.checked_add(len) else {
++            fatal();
++        };
++        if !start.is_multiple_of(GRAIN) {
++            fatal();
++        }
++        let mut link = self.head();
++        let mut before: *mut FreeBlock = ptr::null_mut();
++        // SAFETY: as in `take` for the listed blocks. The caller hands over
++        // the range, and it is checked not to overlap a listed block before
++        // anything is written.
++        unsafe {
++            while !(*link).is_null() && (*link).addr() < start {
++                before = *link;
++                link = &raw mut (*before).next;
++            }
++            let after = *link;
++            let overlaps_before = !before.is_null() && before.addr() + (*before).len > start;
++            let overlaps_after = !after.is_null() && end > after.addr();
++            if overlaps_before || overlaps_after {
++                // A double free: going on would give one block to two owners.
++                fatal();
++            }
++            let (len, next) = if !after.is_null() && after.addr() == end {
++                (len + (*after).len, (*after).next)
++            } else {
++                (len, after)
++            };
++            if !before.is_null() && before.addr() + (*before).len == start {
++                (*before).len += len;
++                (*before).next = next;
++            } else {
++                *link = write_block(start, len, next);
++            }
++        }
++    }
++
++    /// Map a new chunk that holds `len` bytes and add it to the list.
++    fn grow(&mut self, len: usize) -> bool {
++        let needed = len.next_multiple_of(PAGE_SIZE);
++        let mut chunk = needed.max(CHUNK_LEN);
++        let mut base = map(chunk);
++        if base.is_null() && needed < chunk {
++            // Close to the page limit, ask only for what is needed.
++            chunk = needed;
++            base = map(chunk);
++        }
++        if base.is_null() {
++            return false;
++        }
++        // SAFETY: a mapping made just now, `chunk` bytes long, whole pages.
++        // Nobody else knows its address, and it is never unmapped.
++        unsafe { self.put(base.expose_provenance(), chunk) };
++        true
++    }
++}
++
++impl Drop for ArenaGuard {
++    fn drop(&mut self) {
++        if ARENA.lock.swap(UNLOCKED, Ordering::Release) == CONTENDED {
++            // SAFETY: the word is a live static, and 1 is the most threads to
++            // wake.
++            if unsafe { reemplazo_syscall(NR_FUTEX_WAKE, ARENA.lock.as_ptr() as u64, 1) } < 0 {
++                fatal();
++            }
++        }
++    }
++}
++
++/// Write a free block's header at address `start`.
++///
++/// # Safety
++///
++/// `[start, start + len)` is free arena memory held by the caller, `start` is
++/// `GRAIN`-aligned and `len` is at least `GRAIN`.
++unsafe fn write_block(start: usize, len: usize, next: *mut FreeBlock) -> *mut FreeBlock {
++    // The address may be in another chunk than the pointer it was computed
++    // from; the provenance of every chunk is exposed.
++    let block = ptr::with_exposed_provenance_mut::<FreeBlock>(start);
++    // SAFETY: the caller's range has room for the header and its alignment.
++    unsafe { block.write(FreeBlock { len, next }) };
++    block
++}
+ 
+ /// Round a valid layout up to the one length used for both mmap and munmap.
+ ///
+ /// Zero-sized layouts, alignments above one page, and arithmetic overflow are
+-/// not representable by this stateless allocator and return `None`.
++/// not representable by this allocator and return `None`.
+ fn mapping_len(layout: Layout) -> Option<usize> {
+     if layout.size() == 0 || layout.align() > PAGE_SIZE {
+         return None;
+@@ -37,6 +268,20 @@ fn mapping_len(layout: Layout) -> Option<usize> {
+         .checked_mul(PAGE_SIZE)
+ }
+ 
++/// The length of the arena block for this size, or `None` when the allocation
++/// is a mapping of its own.
++fn block_len(size: usize) -> Option<usize> {
++    if size > ARENA_MAX { None } else { Some(size.next_multiple_of(GRAIN)) }
++}
++
++/// Map `len` bytes of zeroed pages, or null.
++fn map(len: usize) -> *mut u8 {
++    // SAFETY: the seam receives the live mmap number and a nonzero rounded
++    // length; no pointer argument crosses the privilege boundary.
++    let result = unsafe { reemplazo_syscall(NR_MMAP, len as u64, 0) };
++    if result <= 0 { ptr::null_mut() } else { ptr::with_exposed_provenance_mut(result as usize) }
++}
++
+ /// Terminate without unwinding or allocating through the allocator again.
+ #[cold]
+ #[inline(never)]
+@@ -44,7 +289,6 @@ fn fatal() -> ! {
+     crate::process::abort()
+ }
+ 
+-#[inline]
+ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
+     // `__rdl_alloc` can forward a zero-sized layout even though the
+     // `GlobalAlloc` contract excludes it. Null is the defensive refusal.
+@@ -54,24 +298,33 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
+     let Some(mapped_len) = mapping_len(layout) else {
+         return ptr::null_mut();
+     };
+-    // SAFETY: the seam receives the live mmap number and a nonzero rounded
+-    // length; no pointer argument crosses the privilege boundary.
+-    let result = unsafe { reemplazo_syscall(NR_MMAP, mapped_len as u64, 0) };
+-    if result <= 0 {
+-        ptr::null_mut()
+-    } else {
+-        result as *mut u8
++    let Some(len) = block_len(layout.size()) else {
++        return map(mapped_len);
++    };
++    let align = layout.align().max(GRAIN);
++    let mut arena = ArenaGuard::lock();
++    let mut start = arena.take(len, align);
++    if start.is_none() && arena.grow(len) {
++        start = arena.take(len, align);
++    }
++    match start {
++        Some(start) => ptr::with_exposed_provenance_mut(start),
++        None => ptr::null_mut(),
+     }
+ }
+ 
+-#[inline]
+ pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+-    // SAFETY: the kernel's mmap contract allocates zero-filled pages, so the
+-    // ordinary mapping allocation already supplies the requested zeroing.
+-    unsafe { alloc(layout) }
++    // SAFETY: the caller's contract is that of `alloc`.
++    let pointer = unsafe { alloc(layout) };
++    // A mapping of its own is new, so the kernel zeroed it. A block of the
++    // arena may have been used before.
++    if !pointer.is_null() && block_len(layout.size()).is_some() {
++        // SAFETY: a live block of at least `layout.size()` bytes, not shared.
++        unsafe { pointer.write_bytes(0, layout.size()) };
++    }
++    pointer
+ }
+ 
+-#[inline]
+ pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
+     let Some(mapped_len) = mapping_len(layout) else {
+         fatal();
+@@ -79,6 +332,12 @@ pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
+     if ptr.is_null() {
+         fatal();
+     }
++    if let Some(len) = block_len(layout.size()) {
++        // SAFETY: the GlobalAlloc caller gives back a live block with its
++        // original layout, so `len` is the length `alloc` took for it.
++        unsafe { ArenaGuard::lock().put(ptr.expose_provenance(), len) };
++        return;
++    }
+     // SAFETY: the GlobalAlloc caller supplies the original live base and
+     // layout. The kernel independently checks exact base and rounded length.
+     let result = unsafe { reemplazo_syscall(NR_MUNMAP, ptr as u64, mapped_len as u64) };
+@@ -89,29 +348,71 @@ pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
+     }
+ }
+ 
+-#[inline]
++/// Change the size of a live allocation without moving it, if that is possible.
++///
++/// # Safety
++///
++/// `ptr` is live with `layout`, and `new_layout` has the same alignment.
++unsafe fn resize_in_place(ptr: *mut u8, layout: Layout, new_layout: Layout) -> bool {
++    match (block_len(layout.size()), block_len(new_layout.size())) {
++        (Some(old_len), Some(new_len)) => {
++            let start = ptr.expose_provenance();
++            if new_len == old_len {
++                true
++            } else if new_len < old_len {
++                // SAFETY: the caller's block is `old_len` long and gives up
++                // its tail, a nonzero multiple of GRAIN.
++                unsafe { ArenaGuard::lock().put(start + new_len, old_len - new_len) };
++                true
++            } else {
++                ArenaGuard::lock().take_at(start + old_len, new_len - old_len)
++            }
++        }
++        // The same pages, so `dealloc` will compute the length that was mapped.
++        (None, None) => mapping_len(layout) == mapping_len(new_layout),
++        _ => false,
++    }
++}
++
+ pub unsafe fn realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+     // This is defensive: upstream does not forward a zero new size. Preserve
+-    // the old allocation and its bytes rather than mapping page_round(0).
++    // the old allocation and its bytes.
+     if new_size == 0 || ptr.is_null() {
+         return ptr::null_mut();
+     }
+     let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+         return ptr::null_mut();
+     };
++    // SAFETY: the caller's allocation is live with `layout`, and the new
++    // layout was made with the same alignment.
++    if unsafe { resize_in_place(ptr, layout, new_layout) } {
++        return ptr;
++    }
+     // SAFETY: the new layout has the old allocation's alignment and nonzero
+-    // size. Null from alloc leaves the old mapping live and untouched.
++    // size. Null from alloc leaves the old allocation live and untouched.
+     let new_ptr = unsafe { alloc(new_layout) };
+     if new_ptr.is_null() {
+         return ptr::null_mut();
+     }
+     let copy_len = usize::min(layout.size(), new_size);
+-    // SAFETY: both mappings are live and disjoint because the kernel never
+-    // reuses addresses. copy_len is bounded by both layout sizes; only after
+-    // the copy does dealloc release the old mapping using its original layout.
++    // SAFETY: both allocations are live, so they are disjoint. copy_len is
++    // bounded by both layout sizes; only after the copy does dealloc release
++    // the old one, with its original layout.
+     unsafe {
+         ptr::copy_nonoverlapping(ptr, new_ptr, copy_len);
+         dealloc(ptr, layout);
+     }
+     new_ptr
+ }
++
++/// Forget every chunk, for a harness that starts its fake kernel again.
++///
++/// # Safety
++///
++/// No arena allocation is used afterwards, and no other thread is allocating.
++#[cfg(reemplazo_harness)]
++pub(crate) unsafe fn forget_arena() {
++    let mut arena = ArenaGuard::lock();
++    // SAFETY: the guard gives exclusive access to the head.
++    unsafe { *arena.head() = ptr::null_mut() };
++}

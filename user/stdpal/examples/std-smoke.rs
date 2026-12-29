@@ -6,7 +6,7 @@
 //!
 //! 1. `STD_LINKED_FORMAT_OK` — `format!`/`String`/`fmt::Write`;
 //! 2. `STD_LINKED_ALLOC_OK` — `Vec`/`String`/`HashMap` growth through the
-//!    mapping-backed `GlobalAlloc` (patch `0005`) and the free path;
+//!    arena-backed `GlobalAlloc` (patch `0011`) and the free path;
 //! 3. `STD_LINKED_FS_OK` — `std::fs` over the kernel volume (patch `0010`):
 //!    write, seek, truncate, rename, list and remove, byte-exact;
 //! 4. `STD_LINKED_THREAD_OK` — `std::thread::spawn`/`join` with issue #2's
@@ -105,9 +105,9 @@ pub extern "C" fn main() -> ! {
     must(rendered == "3,5+8=16", "format render");
     println!("STD_LINKED_FORMAT_OK {rendered}");
 
-    // 2. alloc — growth through the mapping-backed GlobalAlloc (patch
-    //    0005) plus HashMap's fail-closed random keys (patch 0004); the
-    //    drops take the munmap path.
+    // 2. alloc — growth through the arena-backed GlobalAlloc (patch 0011)
+    //    plus HashMap's fail-closed random keys (patch 0004); the drops
+    //    give the blocks back to the arena.
     let mut values: Vec<u64> = Vec::new();
     for index in 0..8_192u64 {
         values.push(index * 3);

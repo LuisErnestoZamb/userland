@@ -16,6 +16,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0008-std-stdio-tls-reemplazo-s1.patch` | the seam's **three-register** form `reemplazo_syscall3` (still one `int 0x80`, one harness extern — `write`/`read` carry the length in `rdx`), the `target_os = "reemplazo"` arm and `sys/stdio/reemplazo.rs` backend (S1's console `stdin`/`stdout`/`stderr` over syscalls 0/4), `run_dtors` — the TLS-destructor walk `0003` deferred to UAL-8, now walking the **calling thread's** table only (issue #2) — with its `pub(crate)` re-export, and `sys/exit`'s reemplazo arm (the walk's process-exit caller, kernel exit 1) |
 | `patches/0009-std-random-args-reemplazo-s1.patch` | `sys/random/reemplazo.rs` now draws from `random_bytes` (45), so `HashMap` seeds are real, and `sys/args/reemplazo.rs` reads the `proc_args` record (50) |
 | `patches/0010-std-fs-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/fs` and its backend over 10–15 and 46–49. What the kernel does not offer (mkdir, rmdir, links, times, locks, duplicate, exclusive create, sync) is `Unsupported`; a missing path is the kernel's `EINVAL`. `env` and `paths` stay on upstream's `unsupported` arm: the kernel carries no environment and no working directory. `python3 d5b-harness/run.py` is the host proof of both patches |
+| `patches/0011-std-alloc-arena-reemplazo-s1.patch` | `sys/alloc/reemplazo` with an arena and a free list instead of one mapping per allocation (issue #78, S1), locked with the futex calls 56/57 |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
@@ -251,13 +252,17 @@ answer to the STOP was to delete the script instead of repointing it. Its
 question and its observed result are quoted above; nothing else called it.
 
 The allocator's compile-only state now exists only as the `0001` patch's S0
-baseline: applying `0005` replaces it with one mapping per nonzero allocation,
-using `page_round(layout.size())` for both `mmap` and `munmap`. Page alignment
-serves layout alignments through 4096; larger alignments return null because
-the live whole-mapping `munmap` cannot recover and trim an over-allocated base.
-Failed release aborts without unwinding, and `realloc` uses
-map-new/copy-min/unmap-old. This is a host-proved allocator plus a link proof,
-not a ring-3 runtime claim.
+baseline: applying `0005` replaces it with one mapping per nonzero allocation, and `0011`
+replaces that with two kinds. Up to 96 KiB an allocation is a block of the
+arena: mappings of 32 KiB or more that are never unmapped, with one free list
+in address order that merges neighbours, so releasing and allocating again
+spends neither mappings nor addresses. Above 96 KiB it is a mapping of its own,
+with `page_round(layout.size())` for both `mmap` and `munmap`; the kernel does
+not reuse its addresses, so these still add up against the 4 MiB window. Layout
+alignments through 4096 are served and larger ones return null. An invalid
+release aborts without unwinding. `realloc` resizes an arena block in place when
+the space after it allows, and otherwise allocates, copies and releases. This is
+a host-proved allocator plus a link proof, not a ring-3 runtime claim.
 
 The committed D4 regression harness is deliberately **not** part of
 `cargo xtask check`, because it needs the pinned nightly's generated `rust-src`.
@@ -291,7 +296,7 @@ python3 thread-harness/run.py
 The runner prepares the source, writes current cap constants under `target/`,
 compiles the exact generated `sys/alloc/reemplazo.rs` with
 `--cfg reemplazo_harness`, `--check-cfg=cfg(reemplazo_harness)`, and
-`--check-cfg=cfg(test)`, runs 17 tests, and then proves all seven required PAL
-mutations fail. It restores the generated PAL after the sweep. The `std` build
+`--check-cfg=cfg(test)`, runs 25 tests, and then proves that every PAL mutation
+fails. It restores the generated PAL after the sweep. The `std` build
 uses the same cfg declaration through command-line `RUSTFLAGS`, never through
 `.cargo/config.toml` or an upstream lint allowance.

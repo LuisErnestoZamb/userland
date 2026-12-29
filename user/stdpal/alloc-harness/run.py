@@ -31,6 +31,8 @@ PAL = STDPAL / "target/stdpal/rust-src/library/std/src/sys/alloc/reemplazo.rs"
 MM_POLICY = KERNEL_REPO / "mmpolicy/src/lib.rs"
 KERNEL_MEMORY = KERNEL_REPO / "kernel/src/memory.rs"
 KERNEL_SYSCALL = KERNEL_REPO / "kernel/src/userland/syscall.rs"
+KERNEL_THREAD = KERNEL_REPO / "kernel/src/userland/thread.rs"
+TESTS = 25
 TABLE_FRAME_CAP = "MAX_TABLE_FRAMES_PER_PROCESS"
 TABLE_FRAME_REQUIRED = "MAX_TABLE_FRAMES_REQUIRED"
 
@@ -179,6 +181,9 @@ def generate_caps(host: str) -> dict[str, int]:
     user_base, user_end, user_stack = user_window(memory)
     nr_mmap, nr_mmap_line = source_constant(syscall, "NR_MMAP")
     nr_munmap, nr_munmap_line = source_constant(syscall, "NR_MUNMAP")
+    thread = KERNEL_THREAD.read_text(encoding="utf-8")
+    nr_futex_wait, nr_futex_wait_line = source_constant(thread, "NR_FUTEX_WAIT")
+    nr_futex_wake, nr_futex_wake_line = source_constant(thread, "NR_FUTEX_WAKE")
     table_frames, table_frames_required = table_frame_caps()
 
     caps = {
@@ -197,6 +202,8 @@ def generate_caps(host: str) -> dict[str, int]:
         "USER_STACK_SIZE": user_stack,
         "NR_MMAP": nr_mmap,
         "NR_MUNMAP": nr_munmap,
+        "NR_FUTEX_WAIT": nr_futex_wait,
+        "NR_FUTEX_WAKE": nr_futex_wake,
     }
     lines = [
         "// Generated from the live tree by alloc-harness/run.py; do not edit.",
@@ -215,6 +222,8 @@ def generate_caps(host: str) -> dict[str, int]:
         f"const USER_STACK_SIZE: u64 = {user_stack}; // kernel/src/memory.rs (64 * 1024)",
         f"const NR_MMAP: u64 = {nr_mmap}; // kernel/src/userland/syscall.rs:{nr_mmap_line}",
         f"const NR_MUNMAP: u64 = {nr_munmap}; // kernel/src/userland/syscall.rs:{nr_munmap_line}",
+        f"const NR_FUTEX_WAIT: u64 = {nr_futex_wait}; // kernel/src/userland/thread.rs:{nr_futex_wait_line}",
+        f"const NR_FUTEX_WAKE: u64 = {nr_futex_wake}; // kernel/src/userland/thread.rs:{nr_futex_wake_line}",
         "",
     ]
     OUT.mkdir(parents=True, exist_ok=True)
@@ -228,7 +237,13 @@ def generate_caps(host: str) -> dict[str, int]:
 
 
 def assert_pal_constants(source: str, caps: dict[str, int]) -> None:
-    for name, rust_type in (("PAGE_SIZE", "usize"), ("NR_MMAP", "u64"), ("NR_MUNMAP", "u64")):
+    for name, rust_type in (
+        ("PAGE_SIZE", "usize"),
+        ("NR_MMAP", "u64"),
+        ("NR_MUNMAP", "u64"),
+        ("NR_FUTEX_WAIT", "u64"),
+        ("NR_FUTEX_WAKE", "u64"),
+    ):
         declaration = f"const {name}: {rust_type} = {caps[name]};"
         if source.count(declaration) != 1:
             raise RuntimeError(
@@ -328,6 +343,36 @@ def mutations(original: str) -> list[tuple[str, str | None, str]]:
         "        return;\n"
         "    };",
     )
+    no_reuse = replace_once(
+        original,
+        "        unsafe { ArenaGuard::lock().put(ptr.expose_provenance(), len) };\n        return;",
+        "        let _ = len;\n        return;",
+    )
+    no_merge = replace_once(
+        original,
+        "if !after.is_null() && after.addr() == end {",
+        "if false && !after.is_null() && after.addr() == end {",
+    )
+    dirty_zeroed = replace_once(
+        original,
+        "        unsafe { pointer.write_bytes(0, layout.size()) };",
+        "        let _ = pointer;",
+    )
+    no_overlap_check = replace_once(
+        original,
+        "if overlaps_before || overlaps_after {",
+        "if false && (overlaps_before || overlaps_after) {",
+    )
+    unaligned_block = replace_once(
+        original,
+        "let start = base.next_multiple_of(align);",
+        "let start = base.next_multiple_of(align.min(GRAIN));",
+    )
+    no_small_chunk = replace_once(
+        original,
+        "if base.is_null() && needed < chunk {",
+        "if false && base.is_null() && needed < chunk {",
+    )
     return [
         ("non_harness_arm", None, "length_classes_use_rounded_mmap_and_munmap"),
         ("round_down", round_down, "length_classes_use_rounded_mmap_and_munmap"),
@@ -337,6 +382,12 @@ def mutations(original: str) -> list[tuple[str, str | None, str]]:
         ("drop_null_release_check", no_null_release_check, "fatal_refusals_abort_without_unwind"),
         ("nonnull_zero_size", nonnull_zero, "zero_size_and_zeroed_allocation"),
         ("fresh_pointer_realloc_zero", fresh_realloc_zero, "realloc_zero_is_defensive_and_preserves_old"),
+        ("no_reuse", no_reuse, "churn_does_not_spend_the_window"),
+        ("no_merge", no_merge, "freed_neighbours_merge_in_any_order"),
+        ("dirty_zeroed", dirty_zeroed, "zero_size_and_zeroed_allocation"),
+        ("no_overlap_check", no_overlap_check, "fatal_refusals_abort_without_unwind"),
+        ("unaligned_block", unaligned_block, "alignment_coverage_and_refusal"),
+        ("no_small_chunk", no_small_chunk, "live_page_cap_is_enomem_and_the_arena_uses_every_page"),
         ("drop_mapping_len_refusal", drop_mapping_len_refusal, "fatal_refusals_abort_without_unwind"),
     ]
 
@@ -364,8 +415,8 @@ def main() -> int:
             LOGS / "tests.log",
         )
         print(main_result.stdout, end="", flush=True)
-        if "test result: ok. 17 passed;" not in main_result.stdout:
-            raise RuntimeError("main harness did not run exactly 17 passing tests")
+        if f"test result: ok. {TESTS} passed;" not in main_result.stdout:
+            raise RuntimeError(f"main harness did not run exactly {TESTS} passing tests")
 
         for name, mutated, test_name in mutation_cases:
             PAL.write_text(original if mutated is None else mutated, encoding="utf-8")
@@ -395,7 +446,7 @@ def main() -> int:
 
     if PAL.read_text(encoding="utf-8") != original:
         raise RuntimeError("generated PAL was not restored after the mutation sweep")
-    print(f"ALLOC_HARNESS_OK tests=17 mutations={len(mutation_cases)} survivors=0")
+    print(f"ALLOC_HARNESS_OK tests={TESTS} mutations={len(mutation_cases)} survivors=0")
     return 0
 
 

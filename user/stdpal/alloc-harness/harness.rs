@@ -10,6 +10,7 @@ use std::alloc::Layout;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Output};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 // `reemplazo.rs` calls crate::process::abort in the std build; this is the
@@ -322,11 +323,23 @@ fn arena_ptr() -> *mut u8 {
     unsafe { std::ptr::addr_of_mut!(ARENA.0).cast::<u8>() }
 }
 
+/// The allocator must not keep blocks of the fake kernel's previous life.
+fn forget_arena() {
+    // SAFETY: the callers hold SERIAL, so nothing else is allocating, and no
+    // test uses an old pointer after a reset.
+    #[cfg(reemplazo_harness)]
+    unsafe {
+        pal::forget_arena()
+    };
+}
+
 fn reset() {
+    forget_arena();
     kernel().reset();
 }
 
 fn reset_std() {
+    forget_arena();
     kernel().reset_with_std_charge();
 }
 
@@ -342,9 +355,30 @@ fn force_next_munmap(errno: i64) {
     kernel().fail_next_munmap = Some(errno);
 }
 
+/// Times that a thread found the allocator's lock taken.
+static FUTEX_WAITS: AtomicUsize = AtomicUsize::new(0);
+
+/// The allocator's futex calls. A wait may end early: the real one returns 0
+/// for a changed value too, and the caller has to look again.
+fn futex(nr: u64, address: u64, value: u64) -> i64 {
+    if nr == NR_FUTEX_WAKE {
+        return 1;
+    }
+    FUTEX_WAITS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the allocator passes the address of its own static lock word.
+    let word = unsafe { &*(address as *const AtomicU32) };
+    if u64::from(word.load(Ordering::Relaxed)) == value {
+        std::thread::yield_now();
+    }
+    0
+}
+
 /// The sole host symbol referenced by the PAL's cfg(reemplazo_harness) arm.
 #[unsafe(no_mangle)]
 pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64) -> i64 {
+    if nr == NR_FUTEX_WAIT || nr == NR_FUTEX_WAKE {
+        return futex(nr, a1, a2);
+    }
     let mut fake = kernel();
     let Ok(first) = usize::try_from(a1) else {
         return fake.refuse(-1);
@@ -426,11 +460,39 @@ fn assert_nonunwinding_abort(case: &str) -> Output {
     output
 }
 
+/// `count` whole pages that are a mapping of their own, not an arena block.
+fn mapping_layout(count: usize) -> Layout {
+    assert!(count * PAGE_SIZE > pal::ARENA_MAX);
+    layout(count * PAGE_SIZE, 16)
+}
+
+/// The smallest allocation, in pages, that is a mapping of its own.
+const LARGE_PAGES: usize = pal::ARENA_MAX / PAGE_SIZE + 1;
+
+/// A cheap deterministic generator (xorshift64), so a failure repeats.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
 #[test]
 fn length_classes_use_rounded_mmap_and_munmap() {
     let _serial = serial();
     assert_eq!(MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING * PAGE_SIZE);
-    for size in [1, 4095, 4096, 4097, MAX_MAPPING_BYTES] {
+    let first = pal::ARENA_MAX;
+    for size in [
+        first + 1,
+        first + 4095,
+        first + 4096,
+        first + 4097,
+        MAX_MAPPING_BYTES,
+    ] {
         reset();
         let layout = layout(size, 1);
         let pointer = alloc(layout);
@@ -447,25 +509,60 @@ fn length_classes_use_rounded_mmap_and_munmap() {
 }
 
 #[test]
+fn arena_length_classes_keep_their_bytes() {
+    let _serial = serial();
+    for size in [1, 15, 16, 17, 4095, 4096, 4097, 32769, pal::ARENA_MAX] {
+        reset_std();
+        let layout = layout(size, 1);
+        let first = alloc(layout);
+        assert!(!first.is_null(), "size {size}");
+        fill(first, size);
+        let neighbour = alloc(layout);
+        assert!(!neighbour.is_null(), "size {size}");
+        // SAFETY: the neighbour is live for `size` bytes.
+        unsafe { neighbour.write_bytes(0xFF, size) };
+        assert_filled(first, size);
+        dealloc(first, layout);
+        dealloc(neighbour, layout);
+        assert_eq!(snapshot().munmap_calls, 0, "the arena is never unmapped");
+    }
+}
+
+#[test]
 fn alignment_coverage_and_refusal() {
     let _serial = serial();
-    reset();
-    for align in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
-        let pointer = alloc(layout(37, align));
-        assert!(!pointer.is_null(), "align {align}");
-        assert_eq!((pointer as usize) % align, 0, "align {align}");
-        dealloc(pointer, layout(37, align));
+    reset_std();
+    let mut held = Vec::new();
+    for align in [
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 64, 4096, 1,
+    ] {
+        for size in [37, 4097] {
+            let layout = layout(size, align);
+            let pointer = alloc(layout);
+            assert!(!pointer.is_null(), "align {align}");
+            assert_eq!((pointer as usize) % align, 0, "align {align}");
+            fill(pointer, size);
+            held.push((pointer, layout));
+        }
     }
+    for (pointer, layout) in held {
+        assert_filled(pointer, layout.size());
+        dealloc(pointer, layout);
+    }
+    let large = layout(pal::ARENA_MAX + 1, 4096);
+    let pointer = alloc(large);
+    assert!(!pointer.is_null());
+    assert_eq!((pointer as usize) % 4096, 0);
+    dealloc(pointer, large);
     for align in [8192, 16384] {
-        let before = snapshot();
-        assert!(
-            alloc(layout(37, align)).is_null(),
-            "align {align} must refuse"
-        );
-        let after = snapshot();
-        assert_eq!(after.next, before.next);
-        assert_eq!(after.live_pages, before.live_pages);
-        assert_eq!(after.mmap_calls, before.mmap_calls);
+        for size in [37, pal::ARENA_MAX + 1] {
+            let before = snapshot();
+            assert!(
+                alloc(layout(size, align)).is_null(),
+                "align {align} must refuse"
+            );
+            assert_eq!(snapshot().mmap_calls, before.mmap_calls);
+        }
     }
 }
 
@@ -476,20 +573,127 @@ fn zero_size_and_zeroed_allocation() {
     let zero = layout(0, 1);
     assert!(alloc(zero).is_null());
     assert!(alloc_zeroed(zero).is_null());
-    let layout = layout(5000, 16);
-    let pointer = alloc_zeroed(layout);
-    assert!(!pointer.is_null());
-    // SAFETY: the successful mapping covers layout.size() initialized bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, layout.size()) };
-    assert!(bytes.iter().all(|byte| *byte == 0));
-    dealloc(pointer, layout);
+    for size in [5000, pal::ARENA_MAX + 1] {
+        let layout = layout(size, 16);
+        // The second round gets the arena block that the first one wrote on.
+        for round in 0..2 {
+            let pointer = alloc_zeroed(layout);
+            assert!(!pointer.is_null());
+            // SAFETY: the allocation covers layout.size() initialized bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(pointer, size) };
+            assert!(
+                bytes.iter().all(|byte| *byte == 0),
+                "size {size} round {round}"
+            );
+            // SAFETY: the allocation is live for `size` bytes, and `bytes` is
+            // not used again.
+            unsafe { pointer.write_bytes(0xA5, size) };
+            dealloc(pointer, layout);
+        }
+    }
+}
+
+/// Issue #78, R1: one mapping per allocation stopped near 34 live pieces.
+#[test]
+fn more_live_pieces_than_mappings() {
+    let _serial = serial();
+    reset_std();
+    const PIECES: usize = 2000;
+    assert!(PIECES > MAX_LIVE_VMAS);
+    let sizes = [24, 100, 1, 300, 64];
+    let mut held = Vec::new();
+    for index in 0..PIECES {
+        let layout = layout(sizes[index % sizes.len()], 8);
+        let pointer = alloc(layout);
+        assert!(!pointer.is_null(), "piece {index}");
+        // SAFETY: the piece is live for its whole size.
+        unsafe { pointer.write_bytes((index % 251) as u8, layout.size()) };
+        held.push((pointer, layout));
+    }
+    let full = snapshot();
+    for (index, (pointer, layout)) in held.iter().enumerate() {
+        // SAFETY: the piece is live and initialized for its whole size.
+        let bytes = unsafe { std::slice::from_raw_parts(*pointer, layout.size()) };
+        assert!(
+            bytes.iter().all(|byte| *byte == (index % 251) as u8),
+            "piece {index}"
+        );
+    }
+    for (pointer, layout) in held {
+        dealloc(pointer, layout);
+    }
+    println!(
+        "LIVE_PIECES pieces={PIECES} arena_pages={} arena_vmas={}",
+        full.live_pages - LOADER_PAGES,
+        full.live_vmas - STD_RESERVED_VMAS
+    );
+}
+
+/// Issue #78, R1: addresses are not reused by the kernel, so one mapping per
+/// allocation stopped at 1024 one-page cycles even with everything released.
+#[test]
+fn churn_does_not_spend_the_window() {
+    let _serial = serial();
+    // The last one is a thread's stack with its TLS block.
+    for size in [1, 48, 4096, 5000, 17 * PAGE_SIZE] {
+        reset_std();
+        let layout = layout(size, 16);
+        let first = alloc(layout);
+        assert!(!first.is_null());
+        dealloc(first, layout);
+        let warm = snapshot();
+        let cycles = 4 * MAX_WINDOW_SPAN / PAGE_SIZE;
+        assert!(cycles > 1024);
+        for cycle in 0..cycles {
+            let pointer = alloc(layout);
+            assert!(!pointer.is_null(), "size {size} cycle {cycle}");
+            dealloc(pointer, layout);
+        }
+        let after = snapshot();
+        assert_eq!(after.mmap_calls, warm.mmap_calls, "size {size}");
+        assert_eq!(after.next, warm.next, "size {size}");
+        println!(
+            "CHURN size={size} cycles={cycles} window_pages={}",
+            after.next / PAGE_SIZE
+        );
+    }
 }
 
 #[test]
-fn mappings_are_distinct_and_addresses_never_reused() {
+fn freed_neighbours_merge_in_any_order() {
+    let _serial = serial();
+    reset_std();
+    let small = layout(1000, 8);
+    let chunks = 3;
+    let mut held = Vec::new();
+    while snapshot().mmap_calls <= chunks {
+        let pointer = alloc(small);
+        assert!(!pointer.is_null());
+        held.push(pointer);
+    }
+    // The even ones first, then the odd ones from the end: each release meets
+    // no free neighbour, one, or two.
+    for pointer in held.iter().step_by(2) {
+        dealloc(*pointer, small);
+    }
+    for pointer in held.iter().skip(1).step_by(2).rev() {
+        dealloc(*pointer, small);
+    }
+    let before = snapshot();
+    // It only fits if the blocks of three chunks are one block again.
+    let whole = layout(chunks * pal::CHUNK_LEN, 16);
+    assert!(whole.size() <= pal::ARENA_MAX);
+    let pointer = alloc(whole);
+    assert!(!pointer.is_null());
+    assert_eq!(snapshot().mmap_calls, before.mmap_calls);
+    dealloc(pointer, whole);
+}
+
+#[test]
+fn large_mappings_are_distinct_and_addresses_never_reused() {
     let _serial = serial();
     reset();
-    let layout = layout(100, 8);
+    let layout = mapping_layout(LARGE_PAGES);
     let first = alloc(layout);
     let second = alloc(layout);
     assert!(!first.is_null() && !second.is_null());
@@ -510,92 +714,139 @@ fn mappings_are_distinct_and_addresses_never_reused() {
 fn fake_kernel_requires_whole_exact_unmap() {
     let _serial = serial();
     reset();
-    let layout = layout(5000, 1);
+    let layout = layout(pal::ARENA_MAX + 5000, 1);
+    let mapped = page_round(layout.size());
     let pointer = alloc(layout);
     assert!(!pointer.is_null());
-    assert_eq!(
-        reemplazo_harness_syscall(NR_MUNMAP, pointer as u64, 4096),
-        -1
-    );
-    assert_eq!(
-        reemplazo_harness_syscall(NR_MUNMAP, pointer as u64, 5000),
-        -1
-    );
-    assert_eq!(snapshot().live_pages, 2);
+    for wrong in [mapped - PAGE_SIZE, layout.size()] {
+        assert_eq!(
+            reemplazo_harness_syscall(NR_MUNMAP, pointer as u64, wrong as u64),
+            -1
+        );
+    }
+    assert_eq!(snapshot().live_pages, mapped / PAGE_SIZE);
     dealloc(pointer, layout);
     assert_eq!(snapshot().live_pages, 0);
     assert_eq!(
-        reemplazo_harness_syscall(NR_MUNMAP, pointer as u64, 8192),
+        reemplazo_harness_syscall(NR_MUNMAP, pointer as u64, mapped as u64),
         -1
     );
 }
 
 #[test]
-fn realloc_grow_copy_release_and_peak() {
+fn large_realloc_grow_copy_release_and_peak() {
     let _serial = serial();
     reset_std();
-    let old = layout(8000, 16);
+    let old = mapping_layout(LARGE_PAGES);
     let pointer = alloc(old);
     assert!(!pointer.is_null());
     fill(pointer, old.size());
     let before = snapshot();
-    let new_size = 16000;
-    let new_pointer = realloc(pointer, old, new_size);
+    let new = mapping_layout(LARGE_PAGES + 2);
+    let new_pointer = realloc(pointer, old, new.size());
     assert!(!new_pointer.is_null());
     assert_ne!(new_pointer, pointer);
     assert_filled(new_pointer, old.size());
     let after = snapshot();
-    assert_eq!(after.live_pages, LOADER_PAGES + 4);
+    assert_eq!(after.live_pages, LOADER_PAGES + LARGE_PAGES + 2);
     assert_eq!(after.live_vmas, STD_RESERVED_VMAS + 1);
-    assert_eq!(after.peak_live_pages, LOADER_PAGES + 2 + 4);
+    assert_eq!(after.peak_live_pages, LOADER_PAGES + 2 * LARGE_PAGES + 2);
     assert_eq!(after.peak_live_vmas, STD_RESERVED_VMAS + 2);
-    assert_eq!(
-        after.cumulative_bytes,
-        before.cumulative_bytes + 4 * PAGE_SIZE
-    );
-    dealloc(new_pointer, layout(new_size, 16));
+    assert_eq!(after.cumulative_bytes, before.cumulative_bytes + new.size());
+    dealloc(new_pointer, new);
     assert_eq!(snapshot().live_pages, LOADER_PAGES);
 }
 
 #[test]
-fn realloc_shrink_never_reuses_old_mapping() {
+fn large_realloc_stays_only_with_the_same_pages() {
     let _serial = serial();
-    for (old_size, new_size) in [(8000, 5000), (8000, 4096)] {
-        reset();
-        let old = layout(old_size, 16);
-        let pointer = alloc(old);
-        assert!(!pointer.is_null());
-        fill(pointer, old_size);
-        let new_pointer = realloc(pointer, old, new_size);
-        assert!(!new_pointer.is_null());
-        assert_ne!(new_pointer, pointer, "R1 must not do an in-place shrink");
-        assert_filled(new_pointer, new_size);
-        dealloc(new_pointer, layout(new_size, 16));
-        assert_eq!(snapshot().live_pages, 0);
-    }
+    reset();
+    let old = mapping_layout(LARGE_PAGES + 1);
+    let pointer = alloc(old);
+    assert!(!pointer.is_null());
+    fill(pointer, old.size());
+    // The same number of pages: nothing to do, and the release still matches.
+    let same = layout(old.size() - 100, 16);
+    assert_eq!(realloc(pointer, old, same.size()), pointer);
+    // One page less is another mapping: `munmap` cannot release a part.
+    let less = mapping_layout(LARGE_PAGES);
+    let moved = realloc(pointer, same, less.size());
+    assert!(!moved.is_null());
+    assert_ne!(moved, pointer);
+    assert_filled(moved, less.size());
+    dealloc(moved, less);
+    assert_eq!(snapshot().live_pages, 0);
+}
+
+#[test]
+fn arena_realloc_in_place_or_moved_keeps_the_bytes() {
+    let _serial = serial();
+    reset_std();
+    let old = layout(1000, 16);
+    let pointer = alloc(old);
+    assert!(!pointer.is_null());
+    fill(pointer, old.size());
+    // Free space follows: it grows where it is.
+    let grown = layout(9000, 16);
+    assert_eq!(realloc(pointer, old, grown.size()), pointer);
+    assert_filled(pointer, old.size());
+    fill(pointer, grown.size());
+    // It shrinks where it is, and the tail is free for the next one.
+    let shrunk = layout(500, 16);
+    assert_eq!(realloc(pointer, grown, shrunk.size()), pointer);
+    let neighbour = alloc(shrunk);
+    assert_eq!(neighbour as usize, pointer as usize + 512);
+    fill(neighbour, shrunk.size());
+    // The neighbour is in the way now: it moves.
+    let moved = realloc(pointer, shrunk, grown.size());
+    assert!(!moved.is_null());
+    assert_ne!(moved, pointer);
+    assert_filled(moved, shrunk.size());
+    assert_filled(neighbour, shrunk.size());
+    assert_eq!(snapshot().mmap_calls, 1);
+    dealloc(moved, grown);
+    dealloc(neighbour, shrunk);
+}
+
+#[test]
+fn realloc_crosses_between_arena_and_mapping() {
+    let _serial = serial();
+    reset_std();
+    let small = layout(pal::ARENA_MAX, 16);
+    let pointer = alloc(small);
+    assert!(!pointer.is_null());
+    fill(pointer, small.size());
+    let large = layout(pal::ARENA_MAX + 1, 16);
+    let mapped = realloc(pointer, small, large.size());
+    assert!(!mapped.is_null());
+    assert_filled(mapped, small.size());
+    assert_eq!(snapshot().last_mmap_request, page_round(large.size()));
+    let back = realloc(mapped, large, 3000);
+    assert!(!back.is_null());
+    assert_filled(back, 3000);
+    assert_eq!(snapshot().last_munmap_request, page_round(large.size()));
+    dealloc(back, layout(3000, 16));
 }
 
 #[test]
 fn realloc_failure_preserves_old_block_and_charge() {
     let _serial = serial();
-    reset_std();
-    let old = layout(8000, 16);
-    let pointer = alloc(old);
-    assert!(!pointer.is_null());
-    fill(pointer, old.size());
-    let before = snapshot();
-    force_next_mmap(-12);
-    let new_pointer = realloc(pointer, old, 16000);
-    assert!(new_pointer.is_null());
-    assert_filled(pointer, old.size());
-    let after = snapshot();
-    assert_eq!(after.live_pages, before.live_pages);
-    assert_eq!(after.live_vmas, before.live_vmas);
-    assert_eq!(after.next, before.next);
-    assert_eq!(after.cumulative_bytes, before.cumulative_bytes);
-    assert_eq!(after.last_errno, -12);
-    dealloc(pointer, old);
-    assert_eq!(snapshot().live_pages, LOADER_PAGES);
+    for old in [layout(8000, 16), mapping_layout(LARGE_PAGES)] {
+        reset_std();
+        let pointer = alloc(old);
+        assert!(!pointer.is_null());
+        fill(pointer, old.size());
+        let before = snapshot();
+        force_next_mmap(-12);
+        assert!(realloc(pointer, old, 26 * PAGE_SIZE).is_null());
+        assert_filled(pointer, old.size());
+        let after = snapshot();
+        assert_eq!(after.live_pages, before.live_pages);
+        assert_eq!(after.live_vmas, before.live_vmas);
+        assert_eq!(after.next, before.next);
+        assert_eq!(after.last_errno, -12);
+        dealloc(pointer, old);
+    }
 }
 
 #[test]
@@ -610,9 +861,6 @@ fn realloc_zero_is_defensive_and_preserves_old() {
     assert!(realloc(pointer, old, 0).is_null());
     assert_filled(pointer, old.size());
     let after = snapshot();
-    assert_eq!(after.live_pages, before.live_pages);
-    assert_eq!(after.live_vmas, before.live_vmas);
-    assert_eq!(after.next, before.next);
     assert_eq!(after.mmap_calls, before.mmap_calls);
     assert_eq!(after.munmap_calls, before.munmap_calls);
     dealloc(pointer, old);
@@ -629,87 +877,175 @@ fn per_mapping_cap_is_einval_not_enomem() {
 }
 
 #[test]
-fn live_page_cap_is_enomem() {
+fn live_page_cap_is_enomem_and_the_arena_uses_every_page() {
     let _serial = serial();
     reset_std();
-    // One mapping holds at most MAX_PAGES_PER_MAPPING pages, so the live cap is
-    // reached in several mappings, each within that limit.
+    let budget = MAX_LIVE_PAGES - LOADER_PAGES;
+    let chunk_pages = pal::CHUNK_LEN / PAGE_SIZE;
+    // Leave less than one chunk, so the arena has to ask for single pages.
+    // Two mappings, because one cannot be that long.
+    let large = mapping_layout((budget - chunk_pages / 2) / 2);
+    let mappings = [alloc(large), alloc(large)];
+    assert!(mappings.iter().all(|mapping| !mapping.is_null()));
+    let left = budget - 2 * large.size() / PAGE_SIZE;
+    assert!(left < chunk_pages);
+    let page = layout(PAGE_SIZE, 1);
     let mut held = Vec::new();
-    let mut remaining = MAX_LIVE_PAGES - LOADER_PAGES;
-    while remaining > 0 {
-        let pages = remaining.min(MAX_PAGES_PER_MAPPING);
-        let chunk = layout(pages * PAGE_SIZE, 1);
-        let pointer = alloc(chunk);
-        assert!(!pointer.is_null());
-        held.push((pointer, chunk));
-        remaining -= pages;
+    loop {
+        let pointer = alloc(page);
+        if pointer.is_null() {
+            break;
+        }
+        held.push(pointer);
     }
-    assert_eq!(snapshot().live_pages, MAX_LIVE_PAGES);
-    assert!(alloc(layout(1, 1)).is_null());
-    assert_eq!(snapshot().last_errno, -12);
-    for (pointer, chunk) in held {
-        dealloc(pointer, chunk);
+    let full = snapshot();
+    assert_eq!(full.last_errno, -12);
+    assert_eq!(full.live_pages, MAX_LIVE_PAGES);
+    assert_eq!(held.len(), left);
+    // A refusal leaves the allocator usable.
+    let last = held.pop().unwrap();
+    dealloc(last, page);
+    assert_eq!(alloc(page), last);
+    held.push(last);
+    for pointer in held {
+        dealloc(pointer, page);
     }
-    assert_eq!(snapshot().live_pages, LOADER_PAGES);
+    for mapping in mappings {
+        dealloc(mapping, large);
+    }
 }
 
+/// The arena alone cannot reach the kernel's limit of live mappings.
 #[test]
-fn vma_cap_is_enomem_and_slots_are_reused() {
+fn pages_run_out_before_mappings() {
     let _serial = serial();
     reset_std();
-    let layout = layout(1, 1);
-    let capacity = MAX_LIVE_VMAS - STD_RESERVED_VMAS;
-    let mut pointers = [ptr::null_mut(); MAX_LIVE_VMAS];
-    for slot in pointers.iter_mut().take(capacity) {
-        *slot = alloc(layout);
-        assert!(!slot.is_null());
+    let layout = layout(64, 8);
+    let mut pieces = 0;
+    while !alloc(layout).is_null() {
+        pieces += 1;
     }
-    assert_eq!(snapshot().live_vmas, MAX_LIVE_VMAS);
-    assert!(alloc(layout).is_null());
-    assert_eq!(snapshot().last_errno, -12);
-    let old_next = snapshot().next;
-    dealloc(pointers[0], layout);
-    let replacement = alloc(layout);
-    assert!(!replacement.is_null());
-    assert_ne!(replacement, pointers[0]);
-    assert!(snapshot().next > old_next);
-    pointers[0] = replacement;
-    for pointer in pointers.into_iter().take(capacity) {
-        dealloc(pointer, layout);
-    }
-    assert_eq!(snapshot().live_pages, LOADER_PAGES);
-    assert_eq!(snapshot().live_vmas, STD_RESERVED_VMAS);
+    let full = snapshot();
+    assert_eq!(full.live_pages, MAX_LIVE_PAGES);
+    assert!(full.live_vmas < MAX_LIVE_VMAS);
+    assert_eq!(pieces, (MAX_LIVE_PAGES - LOADER_PAGES) * PAGE_SIZE / 64);
+    println!("ARENA_FULL pieces={pieces} vmas={}", full.live_vmas);
 }
 
+/// What is left of the old limit: a large allocation spends its addresses.
 #[test]
-fn window_is_the_cumulative_runaway_bound() {
+fn window_is_the_cumulative_bound_of_large_mappings() {
     let _serial = serial();
     reset_std();
-    let layout = layout(1, 1);
-    let cycles = MAX_WINDOW_SPAN / PAGE_SIZE;
+    let layout = mapping_layout(LARGE_PAGES);
+    let cycles = MAX_WINDOW_SPAN / layout.size();
     for cycle in 0..cycles {
         let pointer = alloc(layout);
         assert!(!pointer.is_null(), "cycle {cycle}");
         dealloc(pointer, layout);
         assert_eq!(snapshot().live_pages, LOADER_PAGES);
     }
-    let before = snapshot();
-    assert_eq!(before.next, MAX_WINDOW_SPAN);
-    assert_eq!(before.cumulative_bytes, MAX_WINDOW_SPAN);
     assert!(alloc(layout).is_null());
     let after = snapshot();
     assert_eq!(after.last_errno, -12);
     assert_eq!(after.live_pages, LOADER_PAGES);
-    assert_eq!(after.next, before.next);
     println!(
-        "WINDOW cycles={cycles} errno={} live_pages={} cumulative_pages={} next_mapping=null",
-        after.last_errno,
-        after.live_pages,
-        after.cumulative_bytes / PAGE_SIZE
+        "WINDOW large_pages={LARGE_PAGES} cycles={cycles} errno={} next_mapping=null",
+        after.last_errno
     );
     println!(
         "WINDOW_PRECONDITION brk_end={BRK_END:#x} stack_base={STACK_BASE:#x} user_end={USER_END:#x} window={MAX_WINDOW_SPAN} holds=true"
     );
+}
+
+/// One operation of the mixed load: allocate, change the size, or release.
+fn mixed_step(random: &mut Random, held: &mut Vec<(*mut u8, Layout)>) -> bool {
+    let size = match random.below(8) {
+        0 => 1 + random.below(20_000),
+        1..=3 => 1 + random.below(1500),
+        _ => 1 + random.below(120),
+    };
+    match random.below(5) {
+        0 | 1 if held.len() < 60 => {
+            let layout = layout(size, 1 << random.below(9));
+            let pointer = alloc(layout);
+            if pointer.is_null() {
+                return false;
+            }
+            assert_eq!((pointer as usize) % layout.align(), 0);
+            fill(pointer, size);
+            held.push((pointer, layout));
+        }
+        2 if !held.is_empty() => {
+            let index = random.below(held.len());
+            let (pointer, old) = held[index];
+            let moved = realloc(pointer, old, size);
+            if moved.is_null() {
+                return false;
+            }
+            assert_eq!((moved as usize) % old.align(), 0);
+            assert_filled(moved, old.size().min(size));
+            fill(moved, size);
+            held[index] = (moved, layout(size, old.align()));
+        }
+        _ if !held.is_empty() => {
+            let (pointer, layout) = held.swap_remove(random.below(held.len()));
+            assert_filled(pointer, layout.size());
+            dealloc(pointer, layout);
+        }
+        _ => {}
+    }
+    true
+}
+
+#[test]
+fn mixed_load_stays_inside_the_budget() {
+    let _serial = serial();
+    reset_std();
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let mut held = Vec::new();
+    for step in 0..50_000 {
+        assert!(mixed_step(&mut random, &mut held), "step {step} refused");
+    }
+    for (pointer, layout) in held {
+        assert_filled(pointer, layout.size());
+        dealloc(pointer, layout);
+    }
+    let after = snapshot();
+    println!(
+        "MIXED steps=50000 arena_pages={} mmap_calls={}",
+        after.live_pages - LOADER_PAGES,
+        after.mmap_calls
+    );
+}
+
+#[test]
+fn threads_share_the_arena() {
+    let _serial = serial();
+    reset_std();
+    std::thread::scope(|scope| {
+        for seed in 1..=4_u64 {
+            scope.spawn(move || {
+                let mut random = Random(seed * 0x9E37_79B9);
+                let mut held = Vec::new();
+                for _ in 0..20_000 {
+                    // Together they may reach the page limit: a refusal is
+                    // legal here, damage is not.
+                    let _ = mixed_step(&mut random, &mut held);
+                }
+                for (pointer, layout) in held {
+                    assert_filled(pointer, layout.size());
+                    dealloc(pointer, layout);
+                }
+            });
+        }
+    });
+    let after = snapshot();
+    println!(
+        "THREADS threads=4 futex_waits={}",
+        FUTEX_WAITS.load(Ordering::Relaxed)
+    );
+    assert!(after.live_pages <= MAX_LIVE_PAGES);
 }
 
 #[test]
@@ -727,39 +1063,26 @@ fn acceptance_fixture_accounting() {
     }
     let new_pointer = realloc(old_pointer, old, 16000);
     assert!(!new_pointer.is_null());
-    let peak = snapshot();
-    assert_eq!(peak.live_pages, LOADER_PAGES + 6 + 4);
-    assert_eq!(peak.live_vmas, STD_RESERVED_VMAS + 7);
-    assert_eq!(peak.peak_live_pages, LOADER_PAGES + 6 + 2 + 4);
-    assert_eq!(peak.peak_live_vmas, STD_RESERVED_VMAS + 8);
-    assert_eq!(peak.cumulative_bytes, (2 + 6 + 4) * PAGE_SIZE);
     for pointer in pointers {
         dealloc(pointer, small);
     }
     dealloc(new_pointer, layout(16000, 16));
     let final_state = snapshot();
-    assert_eq!(final_state.live_pages, LOADER_PAGES);
-    assert_eq!(final_state.live_vmas, STD_RESERVED_VMAS);
+    // One chunk held it all: eight pages, twelve with a mapping for each.
+    assert_eq!(
+        final_state.peak_live_pages,
+        LOADER_PAGES + pal::CHUNK_LEN / PAGE_SIZE
+    );
+    assert_eq!(final_state.peak_live_vmas, STD_RESERVED_VMAS + 1);
     assert_eq!(MAX_TABLE_FRAMES_PER_PROCESS, MAX_TABLE_FRAMES_REQUIRED);
     println!(
-        "ACCOUNTING loader_pages={} reserved_vmas={} fixture_peak_pages={} fixture_peak_vmas={} cumulative_pages={} final_pages={}",
-        LOADER_PAGES,
-        STD_RESERVED_VMAS,
-        peak.peak_live_pages,
-        peak.peak_live_vmas,
-        peak.cumulative_bytes / PAGE_SIZE,
-        final_state.live_pages
+        "ACCOUNTING loader_pages={LOADER_PAGES} reserved_vmas={STD_RESERVED_VMAS} fixture_peak_pages={} fixture_peak_vmas={} cumulative_pages={}",
+        final_state.peak_live_pages,
+        final_state.peak_live_vmas,
+        final_state.cumulative_bytes / PAGE_SIZE
     );
     println!(
-        "CAPS pages={} mapping_bytes={} vmas={} window_bytes={} table_frames={} table_frames_required={} table_frame_charge=not_modelled user_pages={} user_tables={}",
-        MAX_LIVE_PAGES,
-        MAX_MAPPING_BYTES,
-        MAX_LIVE_VMAS,
-        MAX_WINDOW_SPAN,
-        MAX_TABLE_FRAMES_PER_PROCESS,
-        MAX_TABLE_FRAMES_REQUIRED,
-        MAX_USER_PAGES,
-        MAX_USER_TABLES
+        "CAPS pages={MAX_LIVE_PAGES} mapping_bytes={MAX_MAPPING_BYTES} vmas={MAX_LIVE_VMAS} window_bytes={MAX_WINDOW_SPAN} table_frames={MAX_TABLE_FRAMES_PER_PROCESS} table_frames_required={MAX_TABLE_FRAMES_REQUIRED} table_frame_charge=not_modelled user_pages={MAX_USER_PAGES} user_tables={MAX_USER_TABLES}"
     );
 }
 
@@ -768,6 +1091,10 @@ fn fatal_refusals_abort_without_unwind() {
     for case in [
         "failed_munmap",
         "double_dealloc",
+        "double_dealloc_merged",
+        "double_dealloc_large",
+        "release_over_a_free_block",
+        "misaligned_release",
         "over_cap_release_length",
         "invalid_dealloc_layout",
         "null_release",
@@ -778,13 +1105,13 @@ fn fatal_refusals_abort_without_unwind() {
 
 #[test]
 fn over_budget_abort_is_loud() {
-    let output = assert_nonunwinding_abort("window_exhaustion");
+    let output = assert_nonunwinding_abort("page_exhaustion");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stdout.contains("memory allocation of 1 bytes failed")
             || stderr.contains("memory allocation of 1 bytes failed"),
-        "window exhaustion must print its allocation failure\nstdout={stdout}\nstderr={stderr}"
+        "exhaustion must print its allocation failure\nstdout={stdout}\nstderr={stderr}"
     );
     println!(
         "OVER_BUDGET errno=-12 pal=null abort=SIGABRT message=memory allocation of 1 bytes failed"
@@ -799,59 +1126,76 @@ fn abort_child() {
         return;
     };
     let _serial = serial();
+    reset_std();
+    let small = layout(1, 1);
+    let large = mapping_layout(LARGE_PAGES);
     match case.as_str() {
         "failed_munmap" => {
-            reset();
-            let layout = layout(1, 1);
-            let pointer = alloc(layout);
+            let pointer = alloc(large);
             assert!(!pointer.is_null());
             force_next_munmap(-1);
-            dealloc(pointer, layout);
+            dealloc(pointer, large);
         }
         "double_dealloc" => {
-            reset();
-            let layout = layout(1, 1);
-            let pointer = alloc(layout);
+            // The next piece is live, so the free block starts at `pointer`.
+            let pointer = alloc(small);
+            assert!(!alloc(small).is_null());
+            dealloc(pointer, small);
+            dealloc(pointer, small);
+        }
+        "double_dealloc_merged" => {
+            // Both are free, so the second one is inside the merged block.
+            let first = alloc(small);
+            let second = alloc(small);
+            dealloc(first, small);
+            dealloc(second, small);
+            dealloc(second, small);
+        }
+        "double_dealloc_large" => {
+            let pointer = alloc(large);
             assert!(!pointer.is_null());
-            dealloc(pointer, layout);
-            dealloc(pointer, layout);
+            dealloc(pointer, large);
+            dealloc(pointer, large);
+        }
+        "release_over_a_free_block" => {
+            // A length that reaches into the free block behind it.
+            let pointer = alloc(small);
+            assert!(!pointer.is_null());
+            dealloc(pointer, layout(100, 1));
+        }
+        "misaligned_release" => {
+            let pointer = alloc(layout(64, 1));
+            assert!(!pointer.is_null());
+            dealloc(pointer.wrapping_add(8), small);
         }
         "over_cap_release_length" => {
-            reset();
-            let pointer = alloc(layout(1, 1));
+            let pointer = alloc(large);
             assert!(!pointer.is_null());
             // This over-cap length reaches the kernel's munmap rejection; it is
             // not the PAL's mapping_len == None refusal.
             dealloc(pointer, layout(isize::MAX as usize, 1));
         }
         "invalid_dealloc_layout" => {
-            reset();
-            let pointer = alloc(layout(1, 1));
+            let pointer = alloc(small);
             assert!(!pointer.is_null());
             // A zero-sized release layout makes the PAL's mapping_len return
-            // None before any syscall. It is unreachable from a valid release.
+            // None. It is unreachable from a valid release.
             dealloc(pointer, layout(0, 1));
         }
         "null_release" => {
-            reset();
             // Distinguish the PAL's explicit null refusal from the fake's
             // generic EINVAL rejection: a mutant that forwards null instead
             // receives success here and makes the parent test fail loudly.
             force_next_munmap(0);
-            dealloc(ptr::null_mut(), layout(1, 1));
+            dealloc(ptr::null_mut(), large);
         }
-        "window_exhaustion" => {
-            reset_std();
-            let layout = layout(1, 1);
-            loop {
-                let pointer = alloc(layout);
-                if pointer.is_null() {
-                    // This is upstream's AllocError -> nounwind allocation
-                    // error handler -> abort endpoint, not a caught panic.
-                    std::alloc::handle_alloc_error(layout);
-                }
+        "page_exhaustion" => loop {
+            if alloc(small).is_null() {
+                // This is upstream's AllocError -> nounwind allocation
+                // error handler -> abort endpoint, not a caught panic.
+                std::alloc::handle_alloc_error(small);
             }
-        }
+        },
         other => panic!("unknown abort case {other}"),
     }
 }
