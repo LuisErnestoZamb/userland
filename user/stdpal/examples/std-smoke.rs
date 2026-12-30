@@ -20,8 +20,8 @@
 //!    `SystemTime` is after 2001, with the argument count `std::env::args`
 //!    reports (patch `0009`; a boot module has none);
 //! 6. `STD_ALLOC_ARENA_OK` — more live blocks than the kernel gives mappings,
-//!    and more alloc/free cycles than the address window has pages: both fail
-//!    with one mapping per allocation;
+//!    and alloc/free cycles that add up to more than the address window: both
+//!    fail with one mapping per allocation;
 //! 7. `STD_STDERR_OK` — the marker itself is written through `io::stderr`,
 //!    and nowhere else, so its arrival is the proof;
 //! 8. `STD_HASHMAP_OK` — a `HashMap` with every key and value checked, seeded
@@ -146,14 +146,22 @@ fn directories() -> io::Result<()> {
     Ok(())
 }
 
-/// The kernel's limits for one process (`mmpolicy`): live mappings, and pages of
-/// the address window, which are never handed out twice.
+/// The kernel's limits for one process (`mmpolicy`): live mappings, and the
+/// address window, whose addresses are never handed out twice.
+/// `alloc-harness/run.py` fails when they are not the kernel's.
 const MAX_LIVE_VMAS: usize = 38;
-const WINDOW_PAGES: usize = 1024;
+const WINDOW_MIB: usize = 1006;
 
 const LIVE_BLOCKS: usize = 64;
-const CYCLES: usize = 2 * WINDOW_PAGES;
-const _: () = assert!(LIVE_BLOCKS > MAX_LIVE_VMAS && CYCLES > WINDOW_PAGES);
+const _: () = assert!(LIVE_BLOCKS > MAX_LIVE_VMAS);
+
+/// The largest block that the allocator serves from its arena (`ARENA_MAX` in
+/// patch `0011`), so the window is crossed in the fewest cycles.
+const CYCLE_LEN: usize = 96 * 1024;
+/// One more than fit in the window: if each cycle spent new addresses, the last
+/// one would be refused.
+const CYCLES: usize = (WINDOW_MIB << 20) / CYCLE_LEN + 1;
+const _: () = assert!(CYCLES * CYCLE_LEN > WINDOW_MIB << 20);
 
 /// A block of `len` bytes, all `fill`. A refused allocation is a failed case.
 fn block(len: usize, fill: u8) -> Vec<u8> {
@@ -197,9 +205,18 @@ fn arena() {
     );
 
     const SIZES: [usize; 4] = [16, 500, 4096, 20_000];
-    for cycle in 0..CYCLES {
-        let (len, fill) = (SIZES[cycle % SIZES.len()], cycle as u8);
+    for fill in 0..=u8::MAX {
+        let len = SIZES[usize::from(fill) % SIZES.len()];
         must(holds(&block(len, fill), len, fill), "arena cycle contents");
+    }
+    for _ in 0..CYCLES {
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(CYCLE_LEN).is_err() {
+            fail("arena spent the address window");
+        }
+        // One byte is enough: filling them all would write 1 GiB.
+        bytes.push(1_u8);
+        black_box(&mut bytes);
     }
     must(intact(&live), "arena live blocks after the cycles");
 }
@@ -612,8 +629,10 @@ fn tls_destructor() {
 }
 
 /// Each stack is a mapping, and these are far more than a process may have, so a
-/// leak fails too.
-const DETACHED: usize = 2 * WINDOW_PAGES * 4096 / CHILD_STACK;
+/// leak fails. They do not cross the address window: that would take over 25,000
+/// threads. `thread-harness` checks that ended threads' stacks are used again.
+const DETACHED: usize = 256;
+const _: () = assert!(DETACHED > MAX_LIVE_VMAS);
 
 fn detached_threads() {
     let (sender, receiver) = mpsc::channel();

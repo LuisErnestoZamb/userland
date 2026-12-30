@@ -31,6 +31,7 @@ PAL = STDPAL / "target/stdpal/rust-src/library/std/src/sys/alloc/reemplazo.rs"
 MM_POLICY = KERNEL_REPO / "mmpolicy/src/lib.rs"
 KERNEL_MEMORY = KERNEL_REPO / "kernel/src/memory.rs"
 KERNEL_SYSCALL = KERNEL_REPO / "kernel/src/userland/syscall.rs"
+STD_SMOKE = STDPAL / "examples/std-smoke.rs"
 KERNEL_THREAD = KERNEL_REPO / "kernel/src/userland/thread.rs"
 TESTS = 26
 TABLE_FRAME_CAP = "MAX_TABLE_FRAMES_PER_PROCESS"
@@ -177,6 +178,16 @@ def generate_caps(host: str) -> dict[str, int]:
     table_frames_required = compiled[TABLE_FRAME_REQUIRED]
     mapping_bytes = compiled["MAX_MAPPING_BYTES"]
     window_bytes = compiled["MAX_WINDOW_SPAN"]
+    # `std-smoke` cannot read the policy. With an old window its cycles no longer
+    # cross the real one, and it would pass without proving that memory is reused.
+    smoke = STD_SMOKE.read_text(encoding="utf-8")
+    smoke_vmas, _ = source_constant(smoke, "MAX_LIVE_VMAS")
+    smoke_window = source_constant(smoke, "WINDOW_MIB")[0] << 20
+    if (smoke_vmas, smoke_window) != (live_vmas, window_bytes):
+        raise RuntimeError(
+            f"{STD_SMOKE}: MAX_LIVE_VMAS={smoke_vmas} and a window of {smoke_window} bytes, "
+            f"but the kernel has {live_vmas} and {window_bytes}"
+        )
 
     caps = {
         "PAGE_SIZE": page_size,
