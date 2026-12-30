@@ -248,7 +248,10 @@ fn arena() {
 
     // Above that size each block is a mapping, and what the kernel took back it
     // gives out again: nothing else is mapped meanwhile.
-    let place = || block(CYCLE_LEN + 1, 0x5A).as_ptr().addr();
+    let place = || {
+        let bytes = block(CYCLE_LEN + 1, 0x5A);
+        bytes.as_ptr().addr()
+    };
     let first = place();
     must(
         (0..MAPPED_CYCLES).all(|_| place() == first),
