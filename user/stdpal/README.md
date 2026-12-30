@@ -86,7 +86,7 @@ directory or in the kernel constants that the harnesses read.
 | `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=17` |
 | `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=25 mutations=14 survivors=0` |
 | `process` | `Command`: arguments, exit status, `wait`, `kill`, and what it refuses | `PROCESS_HARNESS_OK tests=14 mutations=7 survivors=0` |
-| `pipe` | `io::pipe`: order, waiting, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=11 mutations=5 survivors=0` |
+| `pipe` | `io::pipe`, and the standard streams over a pipe: order, waiting and its limit, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=15 mutations=9 survivors=0` |
 
 To run one alone, from this directory: `python3 <step>-harness/run.py`. It
 reads the kernel's constants from `../../../reemplazo`, or from
@@ -128,6 +128,8 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 - `Command` with an environment, a working directory, or streams that are not
   inherited, and so `output`: all are `Unsupported`. `process::id` panics,
   because no system call gives it;
+- a read or a write that waits for a pipe for more than 60 s: it is `TimedOut`,
+  also when the other end is only slow;
 - a pipe as a stream of a child, and `try_clone` of an end. A child also holds
   both ends of its parent's pipes until it ends, because the kernel gives them
   to it, so meanwhile a reader in the parent does not see the end;
