@@ -54,8 +54,8 @@ const CHILD_TAG: &[u8] = b"pipe";
 /// the same code base under a second PCB.
 const IMAGE_PATH: &[u8] = b"/GIT.ELF";
 
-/// Byte-for-byte payload the child writes and the parent re-reads. It fits one
-/// `PIPE_CAP` (4 KiB) ring with room to spare.
+/// Byte-for-byte payload the child writes and the parent re-reads. It fits in
+/// the smallest ring of a pipe (4 KiB) with room to spare.
 const PAYLOAD: &[u8] = b"pipe: ring-3 child -> parent, byte-exact\n";
 const READ_CAP: usize = 128;
 const MAX_POLLS: u32 = 200_000;
@@ -185,8 +185,8 @@ fn child_flow() -> ! {
             written += n as usize;
             continue;
         }
-        // A 4 KiB ring never fills on this payload; a refusal or a stall is a
-        // real failure, not a retry.
+        // Even the smallest ring (4 KiB) never fills on this payload; a refusal
+        // or a stall is a real failure, not a retry.
         if n == sys::EAGAIN && polls < MAX_POLLS {
             polls += 1;
             let _ = sys::yield_now();

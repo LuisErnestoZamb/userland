@@ -430,6 +430,7 @@ fn typed_line() -> String {
 
 const NR_CLOSE: u64 = 11;
 const NR_READ: u64 = 12;
+const NR_WRITE: u64 = 13;
 const NR_WAITPID: u64 = 23;
 const NR_MMAP: u64 = 31;
 const NR_MUNMAP: u64 = 32;
@@ -1073,9 +1074,9 @@ fn processes() {
     );
 }
 
-/// More than twice what the kernel keeps for one pipe (4096), so that the writer
-/// has to wait for the reader.
-const PIPE_BYTES: usize = 10_000;
+/// More than twice what the largest pipe holds, so that the writer has to wait for
+/// the reader.
+const PIPE_BYTES: usize = 2 * MAX_CAPACITY + 1000;
 /// How many are open at once. The kernel had room for 8 (issue #92).
 const PIPES: usize = 40;
 
@@ -1138,17 +1139,55 @@ fn pipes() {
     }
 }
 
-/// What a pipe of the kernel holds (`PIPE_CAP` in `fdtable/src/pipes.rs`).
-const PIPE_CAP: usize = 4096;
+/// The least and the most that a pipe holds, as in the kernel's
+/// `fdtable/src/pipes.rs`. The memory that is free when it is made says which
+/// power of two between them it is (issue #92).
+const MIN_CAPACITY: usize = 4096;
+const MAX_CAPACITY: usize = 65_536;
 /// The lines of `std-rt`'s cases `print` and `both`, the same number as there.
-const PRINTED_LINES: usize = 1000;
+const PRINTED_LINES: usize = 9000;
 /// Enough for the child to start and to fill the pipe. It would print all of it
 /// in this time if somebody read.
-const NOBODY_READS: Duration = Duration::from_secs(1);
+const NOBODY_READS: Duration = Duration::from_secs(2);
+
+/// How many bytes this new pipe holds: it is filled, and then emptied again.
+fn capacity_of(reader: u64, writer: u64) -> usize {
+    let mut bytes = vec![0_u8; MAX_CAPACITY];
+    let fill = || {
+        // SAFETY: `write` reads this live buffer, passed with its length.
+        unsafe {
+            syscall(
+                NR_WRITE,
+                [writer, bytes.as_ptr() as u64, bytes.len() as u64],
+            )
+        }
+    };
+    let held = fill();
+    let more = fill();
+    if more != EAGAIN {
+        fail(&format!("full pipe: it took {held} bytes and then {more}"));
+    }
+    // SAFETY: `read` writes into this live buffer, passed with its length.
+    let count = unsafe {
+        syscall(
+            NR_READ,
+            [reader, bytes.as_mut_ptr() as u64, bytes.len() as u64],
+        )
+    };
+    let capacity = usize::try_from(held).unwrap_or(0);
+    if count != held
+        || !capacity.is_power_of_two()
+        || !(MIN_CAPACITY..=MAX_CAPACITY).contains(&capacity)
+    {
+        fail(&format!("full pipe: it took {held} bytes and gave {count}"));
+    }
+    capacity
+}
 
 /// Start `std-rt` with the writing end of a pipe as its stdout, and read only
-/// after the pipe is full. Returns how many bytes it printed.
-fn printing_into_a_full_pipe() -> usize {
+/// after the pipe is full. Returns how many bytes it printed, and how many the
+/// pipe holds.
+fn printing_into_a_full_pipe() -> (usize, usize) {
     let mut ends = [0_u64; 2];
     // SAFETY: `pipe_create` writes two `u64` into this live buffer of 16 bytes.
     let made = unsafe {
@@ -1161,6 +1200,7 @@ fn printing_into_a_full_pipe() -> usize {
         fail(&format!("full pipe: create: {made}"));
     }
     let [reader, writer] = ends;
+    let capacity = capacity_of(reader, writer);
     let close = |end: u64, case: &str| {
         // SAFETY: `close` takes a descriptor, and no address.
         must(unsafe { syscall(NR_CLOSE, [end]) } == 0, case);
@@ -1197,7 +1237,7 @@ fn printing_into_a_full_pipe() -> usize {
     }
 
     let mut printed = Vec::new();
-    let mut chunk = [0_u8; PIPE_CAP + 1];
+    let mut chunk = vec![0_u8; MAX_CAPACITY];
     let start = Instant::now();
     loop {
         // SAFETY: `read` writes into this live buffer, passed with its length.
@@ -1212,8 +1252,8 @@ fn printing_into_a_full_pipe() -> usize {
             EAGAIN => thread::sleep(POLL),
             1.. => {
                 // The first read takes all that the pipe holds.
-                if printed.is_empty() && count != PIPE_CAP as i64 {
-                    fail(&format!("full pipe: it held {count} bytes"));
+                if printed.is_empty() && count != capacity as i64 {
+                    fail(&format!("full pipe: it held {count} bytes of {capacity}"));
                 }
                 printed.extend_from_slice(&chunk[..count as usize]);
             }
@@ -1228,7 +1268,7 @@ fn printing_into_a_full_pipe() -> usize {
     if status != 0 {
         fail(&format!("full pipe: exit status {status}"));
     }
-    printed.len()
+    (printed.len(), capacity)
 }
 
 /// `std-rt` printed these lines, all of them and in order.
@@ -1236,7 +1276,7 @@ fn all_lines(case: &str, printed: &[u8], line: &str) {
     let expected: String = (0..PRINTED_LINES)
         .map(|number| format!("{line} {number}\n"))
         .collect();
-    if expected.len() <= 2 * PIPE_CAP {
+    if expected.len() <= 2 * MAX_CAPACITY {
         fail(&format!("{case}: too little to fill a pipe"));
     }
     if printed != expected.as_bytes() {
@@ -1515,8 +1555,8 @@ pub extern "C" fn main() -> ! {
     println!("STD_PIPE_OK bytes={PIPE_BYTES}");
 
     // 15. a child that prints into a pipe that nobody reads yet.
-    let bytes = printing_into_a_full_pipe();
-    println!("STD_PIPE_FULL_OK bytes={bytes}");
+    let (bytes, capacity) = printing_into_a_full_pipe();
+    println!("STD_PIPE_FULL_OK bytes={bytes} capacity={capacity}");
 
     // 16. what a child prints, taken by `Command::output`.
     let bytes = output();

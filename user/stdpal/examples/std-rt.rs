@@ -20,8 +20,8 @@ const LONG: Duration = Duration::from_secs(60);
 const ARGUMENTS: [&str; 4] = ["/GIT.ELF", "arguments", "", "forty two"];
 
 /// How many lines the cases `print` and `both` give, the same as `PRINTED_LINES`
-/// in `std-smoke`: more than a pipe holds.
-const PRINTED_LINES: usize = 1000;
+/// in `std-smoke`: more than twice what the largest pipe holds.
+const PRINTED_LINES: usize = 9000;
 
 /// How many short arguments the case `many` has, and the bytes that all of them
 /// take with their NULs, the same as `MANY` and `ARGV_CAP` in `std-smoke`.
