@@ -89,12 +89,12 @@ use sys::process::reemplazo::{Command, ExitStatus, Process, Stdio, output, read_
 
 const EINVAL: i64 = -1;
 const EAGAIN: i64 = -11;
+const ENOMEM: i64 = -12;
 const EPERM: i64 = -13;
 const EBUSY: i64 = -16;
 
 const PIPE_FD_TAG: u64 = 0x8000_0000;
 const PIPE_CAP: usize = 4096;
-const MAX_PIPES: usize = 8;
 
 /// What a child does before it ends, in order.
 enum Step {
@@ -134,7 +134,7 @@ impl Ring {
 /// The ring and the end that a descriptor names.
 fn place(fd: u64) -> Option<(usize, usize)> {
     let body = usize::try_from(fd.checked_sub(PIPE_FD_TAG)?).ok()?;
-    (body < MAX_PIPES * 2).then_some((body >> 1, body & 1))
+    Some((body >> 1, body & 1))
 }
 
 #[derive(Default)]
@@ -144,7 +144,10 @@ struct Kernel {
     next: Option<Result<Child, i64>>,
     spawned: Vec<(Vec<u8>, Vec<u8>)>,
     maps: Vec<[u64; 3]>,
-    rings: [Ring; MAX_PIPES],
+    /// By number. The place of a closed one is used again.
+    rings: Vec<Ring>,
+    /// How many pipes there is memory for; `None` for as many as asked.
+    room: Option<usize>,
     waits: usize,
     kills: usize,
     /// `kill` answers this and does nothing.
@@ -214,10 +217,15 @@ impl Kernel {
     fn pipe_call(&mut self, nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
         if nr == 60 {
             assert_eq!(a2, 16);
-            let free = |ring: &Ring| !ring.open(0) && !ring.open(1);
-            let Some(index) = self.rings.iter().position(free) else {
-                return EPERM;
-            };
+            let is_free = |ring: &Ring| !ring.open(0) && !ring.open(1);
+            let used = self.rings.iter().filter(|ring| !is_free(ring)).count();
+            if self.room.is_some_and(|room| used >= room) {
+                return ENOMEM;
+            }
+            let index = self.rings.iter().position(is_free).unwrap_or(used);
+            if index == self.rings.len() {
+                self.rings.push(Ring::default());
+            }
             self.rings[index] = Ring {
                 ours: [true; 2],
                 ..Ring::default()
@@ -270,7 +278,7 @@ impl Kernel {
                 continue;
             }
             let (index, end) = place(value).ok_or(EINVAL)?;
-            if !self.rings[index].ours[end] {
+            if !self.rings.get(index).is_some_and(|ring| ring.ours[end]) {
                 return Err(EINVAL);
             }
             if end != usize::from(stream != 0) {
@@ -536,13 +544,13 @@ fn a_refused_spawn_leaves_no_pipe() {
     assert_eq!(kernel(|k| (k.open_ends(), k.spawned.len())), (0, 1));
 
     // Two of the three pipes can be made, so the kernel is not asked to start it.
-    let others: Vec<_> = (0..MAX_PIPES - 2)
-        .map(|_| sys::pipe::pipe().unwrap())
-        .collect();
+    kernel(|k| k.room = Some(22));
+    let others: Vec<_> = (0..20).map(|_| sys::pipe::pipe().unwrap()).collect();
     let error = command(&[]).spawn(Stdio::MakePipe, true).err().unwrap();
-    assert_eq!(error.raw_os_error(), Some(EPERM as i32));
+    assert_eq!(error.raw_os_error(), Some(ENOMEM as i32));
+    assert_eq!(kernel(|k| (k.open_ends(), k.spawned.len())), (40, 1));
     drop(others);
-    assert_eq!(kernel(|k| (k.open_ends(), k.spawned.len())), (0, 1));
+    assert_eq!(kernel(|k| k.open_ends()), 0);
 }
 
 /// More than two pipes hold, and different for each stream.

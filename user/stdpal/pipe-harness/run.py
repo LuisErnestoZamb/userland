@@ -57,7 +57,7 @@ MUTATIONS = [
      "the_end_of_one_pipe_is_not_the_end_of_the_other"),
     ("ends_are_not_closed", BACKEND,
      "        unsafe { reemplazo_syscall(NR_CLOSE, self.fd, 0) };\n", "",
-     "a_ninth_pipe_is_refused_until_one_is_closed"),
+     "only_memory_limits_the_number_of_pipes"),
     ("long_buffers_are_not_cut", BACKEND,
      "const MAX_IO_LEN: usize = 64 * 1024;", "const MAX_IO_LEN: usize = 65 * 1024;",
      "a_buffer_over_the_kernels_limit_is_cut"),
@@ -89,6 +89,7 @@ def pin_constants(backend: str, wait: str) -> None:
     pipe = (userland / "pipe.rs").read_text(encoding="utf-8")
     files = (userland / "fs.rs").read_text(encoding="utf-8")
     calls = (userland / "syscall.rs").read_text(encoding="utf-8")
+    harness = (STDPAL / "pipe-harness/harness.rs").read_text(encoding="utf-8")
     for source, name in (
         (pipe, "NR_PIPE_CREATE"),
         (files, "NR_CLOSE"), (files, "NR_READ"), (files, "NR_WRITE"),
@@ -98,11 +99,14 @@ def pin_constants(backend: str, wait: str) -> None:
     for source, name in ((pipe, "EAGAIN"), (calls, "EPERM")):
         if constant(source, name) != constant(wait, name):
             raise RuntimeError(f"{name} differs from the kernel's")
-    # The fake kernel has the size of the real one.
-    fake = (STDPAL / "pipe-harness/harness.rs").read_text(encoding="utf-8")
-    for name in ("PIPE_CAP", "MAX_PIPES"):
-        if constant(pipe, name) != constant(fake, name):
-            raise RuntimeError(f"the harness's {name} differs from the kernel's")
+    if constant(calls, "ENOMEM") != constant(harness, "ENOMEM"):
+        raise RuntimeError("the harness's ENOMEM differs from the kernel's")
+    # The fake kernel's pipes have the size of the real ones, and no fixed number.
+    table = (KERNEL_REPO / "fdtable/src/pipes.rs").read_text(encoding="utf-8")
+    if constant(table, "PIPE_CAP") != constant(harness, "PIPE_CAP"):
+        raise RuntimeError("the harness's PIPE_CAP differs from the kernel's")
+    if "return ENOMEM;" not in pipe or "MAX_PIPES" in pipe + table:
+        raise RuntimeError("the kernel's pipes have another limit than the memory")
     limit = "const MAX_IO_LEN: usize = 64 * 1024;"
     if limit not in backend or limit not in (userland / "userptr.rs").read_text(
         encoding="utf-8"

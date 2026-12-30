@@ -91,6 +91,10 @@ def pin_constants(backend: str) -> None:
     ):
         if constant(kernel, live) != constant(backend, mine):
             raise RuntimeError(f"{mine} differs from the kernel's {live}")
+    table = (KERNEL_REPO / "fdtable/src/pipes.rs").read_text(encoding="utf-8")
+    fake = (STDPAL / "process-harness/harness.rs").read_text(encoding="utf-8")
+    if constant(table, "PIPE_CAP") != constant(fake, "PIPE_CAP"):
+        raise RuntimeError("the harness's PIPE_CAP differs from the kernel's")
     requests = (KERNEL_REPO / "fdtable/src/stdio.rs").read_text(encoding="utf-8")
     for name in ("REQUEST_INHERIT", "REQUEST_NULL"):
         if constant(requests, name) != constant(backend, name):

@@ -43,9 +43,9 @@ const NR_PIPE_CREATE: u64 = 60;
 const PIPE_FD_TAG: u64 = 0x8000_0000;
 /// `pipe_create`'s output record: two little-endian `u64` fds.
 const PIPE_FDS_LEN: usize = 16;
-/// A tagged fd past the kernel's `MAX_PIPES * 2` (8 × 2) entry window: it can
-/// never resolve, so the kernel must answer `EINVAL`.
-const FOREIGN_FD: i64 = (PIPE_FD_TAG | 0x3e) as i64;
+/// A tagged fd with a larger number than any pipe gets: it can never resolve, so
+/// the kernel must answer `EINVAL`.
+const FOREIGN_FD: i64 = (PIPE_FD_TAG | 0x7fff_fffe) as i64;
 
 /// The child's argv[0]; any other spawn into this module is a programming bug.
 const CHILD_TAG: &[u8] = b"pipe";
@@ -68,8 +68,8 @@ const ARGV_BASE: usize = 0x0000_0080_3fff_0100;
 const ARGV_SECOND: usize = ARGV_BASE + 0x60 + 5;
 
 /// `pipe_create(out: *mut u8, out_len: u64) -> 0` (60). Returns `0` or a
-/// negative errno (`EINVAL` for a wrong-sized buffer, `EPERM` if the table is
-/// full).
+/// negative errno (`EINVAL` for a wrong-sized buffer, `ENOMEM` without
+/// memory).
 fn pipe_create(out: &mut [u8; PIPE_FDS_LEN]) -> i64 {
     let ret: i64;
     // SAFETY: `int 0x80` enters the kernel through its DPL3 gate. `out` is a

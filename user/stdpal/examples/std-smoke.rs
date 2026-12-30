@@ -51,8 +51,8 @@
 //!     and this program's own `Stdout` as a stream;
 //! 14. `STD_PIPE_OK` — `std::io::pipe` (patch `0019`) between threads: more bytes
 //!     than the kernel keeps, in order, a read that waits for a late writer, the
-//!     end after the last writer, `BrokenPipe` without a reader, and more pipes
-//!     one after the other than the kernel has;
+//!     end after the last writer, `BrokenPipe` without a reader, and 40 pipes
+//!     open at once, twice;
 //! 15. `STD_PIPE_FULL_OK` — `std-rt` with a pipe as its stdout (system call 94)
 //!     prints more than the pipe holds while nobody reads: `println!` waits
 //!     (patch `0020`), then every line arrives in order, and the child ends with
@@ -918,8 +918,8 @@ fn processes() {
 /// More than twice what the kernel keeps for one pipe (4096), so that the writer
 /// has to wait for the reader.
 const PIPE_BYTES: usize = 10_000;
-/// More than the kernel has (8).
-const PIPES: usize = 20;
+/// How many are open at once. The kernel had room for 8 (issue #92).
+const PIPES: usize = 40;
 
 fn piped<T>(case: &str, result: io::Result<T>) -> T {
     result.unwrap_or_else(|e| fail(&format!("pipe {case}: {e}")))
@@ -963,12 +963,24 @@ fn pipes() {
     );
     drop(writer);
 
-    for _ in 0..PIPES {
-        drop(piped("create after others", io::pipe()));
+    // Each keeps its own bytes, and the second round has the memory of the first.
+    for _ in 0..2 {
+        let mut open: Vec<_> = (0..PIPES)
+            .map(|_| piped("create beside others", io::pipe()))
+            .collect();
+        for (number, (_, writer)) in open.iter_mut().enumerate() {
+            piped("write beside others", writer.write_all(&[number as u8; 3]));
+        }
+        for (number, (mut reader, writer)) in open.into_iter().enumerate() {
+            drop(writer);
+            let mut bytes = Vec::new();
+            piped("read beside others", reader.read_to_end(&mut bytes));
+            must(bytes == [number as u8; 3], "pipe bytes beside others");
+        }
     }
 }
 
-/// What a pipe of the kernel holds (`PIPE_CAP` in `kernel/src/userland/pipe.rs`).
+/// What a pipe of the kernel holds (`PIPE_CAP` in `fdtable/src/pipes.rs`).
 const PIPE_CAP: usize = 4096;
 /// The lines of `std-rt`'s cases `print` and `both`, the same number as there.
 const PRINTED_LINES: usize = 1000;
