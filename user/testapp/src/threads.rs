@@ -66,6 +66,65 @@ impl Worker {
     }
 }
 
+/// What [`takes_memory`] asks for first.
+const MEMORY: usize = 1 << 20;
+
+/// More memory than any program had before reemplazo's issue #90, and then all
+/// that is free for programs. The end of the program gives everything back.
+pub extern "C" fn takes_memory(_: u64) -> ! {
+    take_memory();
+    sys::thread_exit(15)
+}
+
+fn take_memory() {
+    let first = match sys::mmap(MEMORY) {
+        Ok(first) => first,
+        Err(errno) => return say(format_args!("testapp: no memory errno={errno}\n")),
+    };
+    // SAFETY: the kernel has just mapped these `MEMORY` zeroed bytes, aligned to
+    // a page, for this process; nothing else has their address and nothing
+    // unmaps them.
+    let words = unsafe {
+        core::slice::from_raw_parts_mut(first.as_ptr().cast::<u64>(), MEMORY / size_of::<u64>())
+    };
+    let clean = words.iter().all(|word| *word == 0);
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = !(index as u64);
+    }
+    // Volatile, so that what is compared comes from the memory.
+    let kept = words.iter().enumerate().all(|(index, word)| {
+        // SAFETY: `word` is a reference to one of those.
+        let read = unsafe { core::ptr::from_ref(word).read_volatile() };
+        read == !(index as u64)
+    });
+    let state = if clean && kept { "whole" } else { "differs" };
+
+    // Twice as much while there is, then half: the last page too, and few
+    // mappings.
+    let (mut size, mut total, mut errno) = (MEMORY, MEMORY, 0);
+    let mut grows = true;
+    while size >= PAGE {
+        match sys::mmap(size) {
+            Ok(_) => {
+                total += size;
+                if grows {
+                    size *= 2;
+                    continue;
+                }
+            }
+            Err(refused) => {
+                errno = refused;
+                grows = false;
+            }
+        }
+        size /= 2;
+    }
+    let (first, total) = (MEMORY / 1024, total / 1024);
+    say(format_args!(
+        "testapp: memory {first} KiB {state}, {total} KiB in all errno={errno}\n"
+    ));
+}
+
 fn say(line: core::fmt::Arguments<'_>) {
     sys::write_str(Text::<97>::of(line).as_str());
 }

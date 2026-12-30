@@ -38,6 +38,11 @@ const LOADER_VMAS: usize = 4; // three PT_LOADs + one stack VMA
 const SURFACE_VMAS: usize = 2; // D1's conservative live-surface allowance
 const STD_RESERVED_VMAS: usize = LOADER_VMAS + SURFACE_VMAS;
 
+/// The pages that the fake's machine has free, the loader's included. The
+/// kernel has no limit for one process but the memory (reemplazo issue #90); so
+/// few let a test use them up.
+const MAX_LIVE_PAGES: usize = 128;
+
 /// The fake's cumulative window. It is smaller than the kernel's, which is
 /// nearly the whole user region, so that a test can use it up.
 const MAX_WINDOW_SPAN: usize = 1024 * PAGE_SIZE;
@@ -217,7 +222,7 @@ impl FakeKernel {
     }
 
     /// mmpolicy/src/lib.rs:1199-1232 (`VmaSet::plan`) and :1243-1288
-    /// (`reserve`): free VMA, live-page budget, then the one-way window.
+    /// (`reserve`): free VMA, free memory, then the one-way window.
     fn mmap(&mut self, requested: usize) -> i64 {
         self.mmap_calls += 1;
         self.last_mmap_request = requested;
@@ -496,7 +501,7 @@ fn length_classes_use_rounded_mmap_and_munmap() {
         first + 4095,
         first + 4096,
         first + 4097,
-        // All that a process may have, in one mapping.
+        // All the memory that there is, in one mapping.
         MAX_LIVE_PAGES * PAGE_SIZE,
     ] {
         reset();
@@ -882,9 +887,9 @@ fn longer_than_the_user_region_is_einval_not_enomem() {
     assert_eq!(snapshot().live_pages, 0);
 }
 
-/// Reemplazo issue #90: no limit for one mapping but that of the process.
+/// Reemplazo issue #90: no limit for one mapping but the memory that is free.
 #[test]
-fn one_mapping_over_the_process_limit_is_enomem() {
+fn one_mapping_over_the_free_memory_is_enomem() {
     let _serial = serial();
     reset();
     assert!(alloc(mapping_layout(MAX_LIVE_PAGES + 1)).is_null());

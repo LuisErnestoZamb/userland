@@ -38,7 +38,6 @@ TABLE_FRAME_REQUIRED = "MAX_TABLE_FRAMES_REQUIRED"
 COMPILED_CAPS = {
     TABLE_FRAME_CAP,
     TABLE_FRAME_REQUIRED,
-    "MIN_PROCESS_PAGES",
     "MAX_MAPPING_BYTES",
     "MAX_WINDOW_SPAN",
 }
@@ -176,16 +175,12 @@ def generate_caps(host: str) -> dict[str, int]:
     compiled = compiled_caps()
     table_frames = compiled[TABLE_FRAME_CAP]
     table_frames_required = compiled[TABLE_FRAME_REQUIRED]
-    # The kernel computes each boot's limit from the memory of the machine
-    # (reemplazo issue #90). The allocator is proven with the smallest one.
-    live_pages = compiled["MIN_PROCESS_PAGES"]
     mapping_bytes = compiled["MAX_MAPPING_BYTES"]
     window_bytes = compiled["MAX_WINDOW_SPAN"]
 
     caps = {
         "PAGE_SIZE": page_size,
         "MAX_MAPPING_BYTES": mapping_bytes,
-        "MAX_LIVE_PAGES": live_pages,
         "MAX_LIVE_VMAS": live_vmas,
         "KERNEL_WINDOW_SPAN": window_bytes,
         "MAX_TABLE_FRAMES_PER_PROCESS": table_frames,
@@ -202,7 +197,6 @@ def generate_caps(host: str) -> dict[str, int]:
         "// Generated from the live tree by alloc-harness/run.py; do not edit.",
         f"const PAGE_SIZE: usize = {page_size}; // mmpolicy/src/lib.rs:{page_line}",
         f"const MAX_MAPPING_BYTES: usize = {mapping_bytes}; // compiled from mmpolicy",
-        f"const MAX_LIVE_PAGES: usize = {live_pages}; // mmpolicy::budget::MIN_PROCESS_PAGES",
         f"const MAX_LIVE_VMAS: usize = {live_vmas}; // mmpolicy/src/lib.rs:{vma_line}",
         f"const KERNEL_WINDOW_SPAN: u64 = {window_bytes}; // mmpolicy::MAX_WINDOW_SPAN",
         f"const MAX_TABLE_FRAMES_PER_PROCESS: usize = {table_frames}; // compiled from mmpolicy",
