@@ -30,6 +30,7 @@ cargo -Zjson-target-spec build --release \
 | S2 (futex timeout, detach, stack guard) | 0 → **0** | patches `0014`, `0015` and `0016`; proved by `thread-harness/` and in ring 3 | `038016d` + `21d6cba` + `731b0af` |
 | S3 (runtime start) | 0 → **0** | patch `0017`; linked by `link-harness/`, and run by `std-smoke` | — |
 | S3 (processes) | 0 → **0** | patch `0018`; proved by `process-harness/`, and run by `std-smoke` | — |
+| S3 (pipes) | 0 → **0** | patch `0019`; proved by `pipe-harness/`, and run by `std-smoke` | — |
 
 The test counts in a row are those of its commit. Today's are in `README.md`,
 section 3: 25 tests and 14 mutations for `thread-harness/`, for example.

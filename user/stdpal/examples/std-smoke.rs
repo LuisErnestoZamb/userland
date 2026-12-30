@@ -49,7 +49,11 @@
 //!     did not succeed, a status is 0 to 255, and what is not supported is an
 //!     error: more arguments than the kernel takes, an environment, a directory,
 //!     and streams that are not inherited;
-//! 14. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
+//! 14. `STD_PIPE_OK` — `std::io::pipe` (patch `0019`) between threads: more bytes
+//!     than the kernel keeps, in order, a read that waits for a late writer, the
+//!     end after the last writer, `BrokenPipe` without a reader, and more pipes
+//!     one after the other than the kernel has;
+//! 15. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
 //!     and the process leaves through std's real exit path (patch `0008`'s
 //!     TLS-destructor walk, then kernel exit syscall 1), which the kernel
 //!     answers with `USER_RETURN_OK`.
@@ -875,6 +879,59 @@ fn processes() {
     );
 }
 
+/// More than twice what the kernel keeps for one pipe (4096), so that the writer
+/// has to wait for the reader.
+const PIPE_BYTES: usize = 10_000;
+/// More than the kernel has (8).
+const PIPES: usize = 20;
+
+fn piped<T>(case: &str, result: io::Result<T>) -> T {
+    result.unwrap_or_else(|e| fail(&format!("pipe {case}: {e}")))
+}
+
+/// Everything that could wait for ever does so in a child, for `finish`.
+fn pipes() {
+    let byte = |index: usize| (index % 251) as u8;
+    let (mut reader, mut writer) = piped("create", io::pipe());
+    let reading = child("pipe reader", move || {
+        let mut late = [0; 4];
+        piped("late read", reader.read_exact(&mut late));
+        let mut rest = Vec::new();
+        piped("read to the end", reader.read_to_end(&mut rest));
+        (late, rest)
+    });
+    thread::sleep(POLL * 5);
+    must(!reading.is_finished(), "pipe read did not wait");
+    let writing = child("pipe writer", move || {
+        piped("late write", writer.write_all(b"late"));
+        let bytes: Vec<u8> = (0..PIPE_BYTES).map(byte).collect();
+        piped("write", writer.write_all(&bytes));
+    });
+    finish("pipe writer", writing);
+    let (late, rest) = finish("pipe reader", reading);
+    must(&late == b"late", "pipe late bytes");
+    must(
+        rest.len() == PIPE_BYTES && (0..PIPE_BYTES).all(|index| rest[index] == byte(index)),
+        "pipe bytes",
+    );
+
+    let (reader, mut writer) = piped("create", io::pipe());
+    must(
+        matches!(reader.try_clone(), Err(e) if e.kind() == io::ErrorKind::Unsupported),
+        "pipe try_clone",
+    );
+    drop(reader);
+    must(
+        matches!(writer.write(b"x"), Err(e) if e.kind() == io::ErrorKind::BrokenPipe),
+        "pipe without a reader",
+    );
+    drop(writer);
+
+    for _ in 0..PIPES {
+        drop(piped("create after others", io::pipe()));
+    }
+}
+
 /// Fail loud: the lane greps for this exact prefix and turns it red.
 fn fail(case: &str) -> ! {
     println!("STD_SMOKE_FAIL: {case}");
@@ -1031,7 +1088,11 @@ pub extern "C" fn main() -> ! {
     processes();
     println!("STD_PROCESS_OK");
 
-    // 14. exit status — every check above passed, so the status is 0.
+    // 14. pipes between threads.
+    pipes();
+    println!("STD_PIPE_OK bytes={PIPE_BYTES}");
+
+    // 15. exit status — every check above passed, so the status is 0.
     println!("STD_LINKED_EXIT_OK status=0");
     std::process::exit(0)
 }

@@ -1,0 +1,184 @@
+diff --git a/library/std/src/sys/pipe/mod.rs b/library/std/src/sys/pipe/mod.rs
+--- a/library/std/src/sys/pipe/mod.rs
++++ b/library/std/src/sys/pipe/mod.rs
+@@ -13,6 +13,10 @@ cfg_select! {
+         mod motor;
+         pub use motor::{Pipe, pipe};
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        pub use reemplazo::{Pipe, pipe};
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::{Pipe, pipe};
+diff --git a/library/std/src/sys/pipe/reemplazo.rs b/library/std/src/sys/pipe/reemplazo.rs
+new file mode 100644
+--- /dev/null
++++ b/library/std/src/sys/pipe/reemplazo.rs
+@@ -0,0 +1,165 @@
++//! Pipes for Reemplazo: `pipe_create` (60), and `close`, `read` and `write`
++//! (11, 12 and 13) on its two descriptors.
++//!
++//! The kernel's calls never wait: they answer `EAGAIN` while the pipe is empty,
++//! or full. So `read` and `write` ask again until there is something to do. They
++//! let the other threads run first, and sleep between tries after [`YIELDS`] of
++//! them, so that a long wait does not keep the processor busy.
++//!
++//! A child gets both ends of each pipe that its parent has when it starts,
++//! because the kernel gives them, but `std` in the child has no way to reach
++//! them. Until that child ends, dropping the last writer here is not the end of
++//! the pipe for its reader.
++
++use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall3};
++use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
++use crate::thread;
++use crate::time::Duration;
++
++const NR_CLOSE: u64 = 11;
++const NR_READ: u64 = 12;
++const NR_WRITE: u64 = 13;
++const NR_PIPE_CREATE: u64 = 60;
++
++/// From `read`: empty, with a writer. From `write`: full, with a reader.
++const EAGAIN: i64 = -11;
++/// From `write`: there is no reader any more. The ABI has no `EPIPE`.
++const EPERM: i64 = -13;
++
++/// The kernel refuses a longer buffer.
++const MAX_IO_LEN: usize = 64 * 1024;
++
++const YIELDS: u32 = 32;
++const PAUSE: Duration = Duration::from_millis(1);
++
++/// One end of a pipe, which only this value names.
++#[derive(Debug)]
++pub struct Pipe {
++    fd: u64,
++}
++
++/// The reading end and the writing end. The kernel has eight pipes for all
++/// processes, and refuses the next one with `EPERM`.
++pub fn pipe() -> io::Result<(Pipe, Pipe)> {
++    let mut ends = [0_u64; 2];
++    // SAFETY: a live, exclusively borrowed buffer with its exact length, for two
++    // `u64`, which the kernel writes.
++    let result = unsafe {
++        reemplazo_syscall(NR_PIPE_CREATE, ends.as_mut_ptr() as u64, size_of_val(&ends) as u64)
++    };
++    if result != 0 {
++        return Err(io::Error::from_raw_os_error(result as i32));
++    }
++    let [reader, writer] = ends.map(|fd| Pipe { fd });
++    Ok((reader, writer))
++}
++
++/// Ask until the answer is not `EAGAIN`.
++fn until_ready(ask: impl Fn() -> i64) -> i64 {
++    let mut tries = 0;
++    loop {
++        let answer = ask();
++        if answer != EAGAIN {
++            return answer;
++        }
++        if tries < YIELDS {
++            tries += 1;
++            thread::yield_now();
++        } else {
++            thread::sleep(PAUSE);
++        }
++    }
++}
++
++impl Pipe {
++    /// A descriptor cannot be duplicated.
++    pub fn try_clone(&self) -> io::Result<Self> {
++        crate::sys::unsupported()
++    }
++
++    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        let length = buf.len().min(MAX_IO_LEN);
++        if length == 0 {
++            return Ok(0);
++        }
++        let at = buf.as_mut_ptr() as u64;
++        // SAFETY: `buf` is exclusively borrowed and at least `length` long.
++        let read =
++            until_ready(|| unsafe { reemplazo_syscall3(NR_READ, self.fd, at, length as u64) });
++        match usize::try_from(read) {
++            Ok(read) => Ok(read.min(length)),
++            Err(_) => Err(io::Error::from_raw_os_error(read as i32)),
++        }
++    }
++
++    pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let mut chunk = [0_u8; 512];
++        let length = cursor.capacity().min(chunk.len());
++        let read = self.read(&mut chunk[..length])?;
++        cursor.append(&chunk[..read]);
++        Ok(())
++    }
++
++    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        match bufs.iter_mut().find(|buf| !buf.is_empty()) {
++            Some(buf) => self.read(buf),
++            None => Ok(0),
++        }
++    }
++
++    pub fn is_read_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn read_to_end(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
++        let mut chunk = [0_u8; 512];
++        let mut total = 0;
++        loop {
++            let read = self.read(&mut chunk)?;
++            if read == 0 {
++                return Ok(total);
++            }
++            buf.try_reserve(read)?;
++            buf.extend_from_slice(&chunk[..read]);
++            total += read;
++        }
++    }
++
++    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
++        let length = buf.len().min(MAX_IO_LEN);
++        if length == 0 {
++            return Ok(0);
++        }
++        let at = buf.as_ptr() as u64;
++        // SAFETY: `buf` is at least `length` long and only read.
++        let written =
++            until_ready(|| unsafe { reemplazo_syscall3(NR_WRITE, self.fd, at, length as u64) });
++        match usize::try_from(written) {
++            Ok(written) => Ok(written.min(length)),
++            Err(_) if written == EPERM => Err(io::const_error!(
++                io::ErrorKind::BrokenPipe,
++                "the reading end of the pipe is closed",
++            )),
++            Err(_) => Err(io::Error::from_raw_os_error(written as i32)),
++        }
++    }
++
++    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        match bufs.iter().find(|buf| !buf.is_empty()) {
++            Some(buf) => self.write(buf),
++            None => Ok(0),
++        }
++    }
++
++    pub fn is_write_vectored(&self) -> bool {
++        false
++    }
++}
++
++impl Drop for Pipe {
++    fn drop(&mut self) {
++        // SAFETY: a descriptor, and no address. It is not used after this. An
++        // errno has nowhere to go, as upstream.
++        unsafe { reemplazo_syscall(NR_CLOSE, self.fd, 0) };
++    }
++}

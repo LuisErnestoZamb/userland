@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Compile and prove the exact generated pipe backend (patch 0019).
+
+Run from user/stdpal/ with:
+
+    python3 pipe-harness/run.py
+
+The syscall numbers, the errnos and the sizes are re-read from the kernel
+sources on every run and pinned against the backend's own constants, so a drift
+fails closed. Each mutation of the generated backend must turn its named test
+red; the backend is restored after them.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+STDPAL = Path(__file__).resolve().parent.parent
+KERNEL_REPO = Path(
+    os.environ.get("REEMPLAZO_KERNEL_REPO") or (STDPAL.parent.parent.parent / "reemplazo")
+)
+OUT = STDPAL / "target" / "pipe-harness"
+SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
+BACKEND = SYS / "pipe/reemplazo.rs"
+TOOLCHAIN = "nightly-2026-11-20"
+TESTS = 11
+
+# Name, text of the backend, its replacement, and the test that must fail.
+MUTATIONS = [
+    ("empty_is_the_end",
+     "        if tries < YIELDS {",
+     "        if tries == YIELDS {\n            return 0;\n        } else if tries < YIELDS {",
+     "a_read_waits_for_the_writer_asleep"),
+    ("wait_never_sleeps",
+     "        if tries < YIELDS {", "        if tries < u32::MAX {",
+     "a_read_waits_for_the_writer_asleep"),
+    ("broken_pipe_is_a_refusal",
+     "            Err(_) if written == EPERM =>", "            Err(_) if written == 1 =>",
+     "a_write_without_a_reader_is_a_broken_pipe"),
+    ("ends_are_not_closed",
+     "        unsafe { reemplazo_syscall(NR_CLOSE, self.fd, 0) };\n", "",
+     "a_ninth_pipe_is_refused_until_one_is_closed"),
+    ("long_buffers_are_not_cut",
+     "const MAX_IO_LEN: usize = 64 * 1024;", "const MAX_IO_LEN: usize = 65 * 1024;",
+     "a_buffer_over_the_kernels_limit_is_cut"),
+]
+
+
+def constant(source: str, name: str) -> int:
+    match = re.search(
+        rf"^\s*(?:pub(?:\([a-z]+\))?\s+)?const\s+{name}\s*:\s*\w+\s*=\s*(-?[0-9_]+)\s*;",
+        source,
+        flags=re.MULTILINE,
+    )
+    if match is None:
+        raise RuntimeError(f"cannot re-read constant {name}")
+    return int(match.group(1).replace("_", ""))
+
+
+def pin_constants(backend: str) -> None:
+    userland = KERNEL_REPO / "kernel/src/userland"
+    pipe = (userland / "pipe.rs").read_text(encoding="utf-8")
+    files = (userland / "fs.rs").read_text(encoding="utf-8")
+    calls = (userland / "syscall.rs").read_text(encoding="utf-8")
+    for source, name in (
+        (pipe, "NR_PIPE_CREATE"), (pipe, "EAGAIN"), (calls, "EPERM"),
+        (files, "NR_CLOSE"), (files, "NR_READ"), (files, "NR_WRITE"),
+    ):
+        if constant(source, name) != constant(backend, name):
+            raise RuntimeError(f"{name} differs from the kernel's")
+    # The fake kernel has the size of the real one.
+    fake = (STDPAL / "pipe-harness/harness.rs").read_text(encoding="utf-8")
+    for name in ("PIPE_CAP", "MAX_PIPES"):
+        if constant(pipe, name) != constant(fake, name):
+            raise RuntimeError(f"the harness's {name} differs from the kernel's")
+    limit = "const MAX_IO_LEN: usize = 64 * 1024;"
+    if limit not in backend or limit not in (userland / "userptr.rs").read_text(
+        encoding="utf-8"
+    ):
+        raise RuntimeError("MAX_IO_LEN differs from the kernel's")
+
+
+def run(command: list[str], fails: bool = False) -> str:
+    result = subprocess.run(
+        command, cwd=STDPAL, capture_output=True, text=True, timeout=600, check=False
+    )
+    if (result.returncode != 0) != fails:
+        print(result.stdout, result.stderr, file=sys.stderr)
+        raise RuntimeError(f"{' '.join(command)} exited {result.returncode}")
+    return result.stdout
+
+
+def compile_harness(name: str) -> str:
+    binary = OUT / name
+    run([
+        "rustc", f"+{TOOLCHAIN}", "--edition=2024", "--test", "-D", "warnings",
+        "--cfg", "reemplazo_harness", "--check-cfg=cfg(reemplazo_harness)",
+        "--check-cfg=cfg(test)",
+        "-o", str(binary), "pipe-harness/harness.rs",
+    ])
+    return str(binary)
+
+
+def main() -> int:
+    OUT.mkdir(parents=True, exist_ok=True)
+    run(["./prepare-sysroot.sh"])
+    original = BACKEND.read_text(encoding="utf-8")
+    pin_constants(original)
+    tests = run([compile_harness("pipe-harness")])
+    print(tests, end="")
+    if f"test result: ok. {TESTS} passed;" not in tests:
+        raise RuntimeError(f"the harness did not run exactly {TESTS} passing tests")
+    try:
+        for name, old, new, test in MUTATIONS:
+            if original.count(old) != 1:
+                raise RuntimeError(f"mutation {name}: {original.count(old)} anchors")
+            BACKEND.write_text(original.replace(old, new), encoding="utf-8")
+            mutant = compile_harness(f"mutant-{name}")
+            red = run([mutant, "--exact", test], fails=True)
+            if f"test {test} ... FAILED" not in red:
+                raise RuntimeError(f"mutation {name} did not fail {test}")
+            print(f"MUTATION name={name} intended_test={test} SURVIVORS=0")
+    finally:
+        BACKEND.write_text(original, encoding="utf-8")
+    print(f"PIPE_HARNESS_OK tests={TESTS} mutations={len(MUTATIONS)} survivors=0")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        print(f"PIPE_HARNESS_FAIL: {error}", file=sys.stderr)
+        raise SystemExit(1)
