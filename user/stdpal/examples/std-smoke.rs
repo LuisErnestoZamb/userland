@@ -44,7 +44,12 @@
 //!     returned, 1 after an error or a panic, and a thread that sleeps does not
 //!     keep the process. That program prints the marker, without a line end, so
 //!     it only arrives if the runtime flushes stdout after `main`;
-//! 13. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
+//! 13. `STD_PROCESS_OK` — `std::process::Command` (patch `0018`) over the same
+//!     program: `status`, `spawn`, `try_wait`, `wait` and `kill`. A killed child
+//!     did not succeed, a status is 0 to 255, and what is not supported is an
+//!     error: more arguments than the kernel takes, an environment, a directory,
+//!     and streams that are not inherited;
+//! 14. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
 //!     and the process leaves through std's real exit path (patch `0008`'s
 //!     TLS-destructor walk, then kernel exit syscall 1), which the kernel
 //!     answers with `USER_RETURN_OK`.
@@ -61,6 +66,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::random::{Rng as _, SystemRng};
 use std::string::String;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -301,7 +307,8 @@ const ARGUMENTS: [&str; 3] = ["std-smoke", "--value", "forty two"];
 /// Neither success nor what `fail` gives, so only the comparison yields it.
 const ARGUMENTS_MATCH: i32 = 7;
 
-/// `std::process::Command` is not ported, so starting a process is a raw call.
+/// A raw call, for what `std` does not offer: a process whose first argument is
+/// not its own name, and the kernel's answer about an address.
 ///
 /// # Safety
 ///
@@ -738,7 +745,7 @@ fn stack_overflow_ends_the_process() {
     }
 }
 
-/// The cases of `std-rt.rs` and the exit status of each. The last one prints the
+/// Cases of `std-rt.rs` and the exit status of each. The last one prints the
 /// marker `STD_RT_OK`, so the others must have passed by then.
 const RT_CASES: [(&str, i64); 7] = [
     ("ok", 0),
@@ -750,15 +757,122 @@ const RT_CASES: [(&str, i64); 7] = [
     ("flush", 12),
 ];
 
+/// `std-rt` compares them with its own copy, `ARGUMENTS` there.
+const RT_ARGUMENTS: [&str; 3] = ["arguments", "", "forty two"];
+
 fn runtime() {
     for (case, expected) in RT_CASES {
-        let status = run(RT_IMAGE, &[case]);
+        let status = run(RT_IMAGE, &[RT_IMAGE, case]);
         if status != expected {
             fail(&format!("rt {case} status: {status}"));
         }
     }
     // The end of the line that the last case left open.
     println!();
+}
+
+fn rt_command(arguments: &[&str]) -> Command {
+    let mut command = Command::new(RT_IMAGE);
+    command.args(arguments);
+    command
+}
+
+fn started(mut command: Command) -> Child {
+    command
+        .spawn()
+        .unwrap_or_else(|e| fail(&format!("process spawn: {e}")))
+}
+
+/// Wait with a limit, so that a child that does not end fails with its case.
+fn ended(case: &str, child: &mut Child) -> ExitStatus {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) if start.elapsed() < ANSWER_LIMIT => thread::sleep(POLL),
+            Ok(None) => fail(&format!("process {case} did not end")),
+            Err(e) => fail(&format!("process {case} wait: {e}")),
+        }
+    }
+}
+
+/// `spawn` and `status` must both refuse it, with this kind.
+fn refused(case: &str, mut command: Command, kind: io::ErrorKind) {
+    let spawned = command.spawn().map(drop);
+    let status = command.status().map(drop);
+    for result in [spawned, status] {
+        if !matches!(&result, Err(e) if e.kind() == kind) {
+            fail(&format!("process {case}: {result:?}"));
+        }
+    }
+}
+
+fn processes() {
+    // `RT_ARGUMENTS` is as many as the kernel takes, with the program's name.
+    for (arguments, code) in [
+        (&["ok"][..], 0),
+        (&["code"], 9),
+        (&["panic"], 1),
+        (&["negative"], 255),
+        (&RT_ARGUMENTS, 14),
+    ] {
+        let status = rt_command(arguments)
+            .status()
+            .unwrap_or_else(|e| fail(&format!("process {arguments:?}: {e}")));
+        if status.code() != Some(code) || status.success() != (code == 0) {
+            fail(&format!("process {arguments:?}: {status}"));
+        }
+    }
+
+    let mut child = started(rt_command(&["code"]));
+    let first = ended("code", &mut child);
+    // Once it has ended, every call gives the same.
+    must(
+        first.code() == Some(9)
+            && matches!(child.wait(), Ok(status) if status == first)
+            && child.kill().is_ok(),
+        "process wait after the end",
+    );
+
+    let mut child = started(rt_command(&["sleep"]));
+    must(
+        matches!(child.try_wait(), Ok(None)),
+        "process try_wait of one that runs",
+    );
+    if let Err(e) = child.kill() {
+        fail(&format!("process kill: {e}"));
+    }
+    let killed = ended("kill", &mut child);
+    must(
+        !killed.success() && killed.code().is_none(),
+        "process killed is not success",
+    );
+
+    use io::ErrorKind::{ArgumentListTooLong, NotFound, Unsupported};
+    refused("missing", Command::new("/STDMISS.ELF"), NotFound);
+    refused(
+        "fifth argument",
+        rt_command(&["1", "2", "3", "4"]),
+        ArgumentListTooLong,
+    );
+    refused(
+        "long argument",
+        rt_command(&[&"x".repeat(160)]),
+        ArgumentListTooLong,
+    );
+    let changed = |change: fn(&mut Command) -> &mut Command| {
+        let mut command = rt_command(&["ok"]);
+        change(&mut command);
+        command
+    };
+    refused("env", changed(|c| c.env("KEY", "value")), Unsupported);
+    refused("cwd", changed(|c| c.current_dir("/")), Unsupported);
+    refused("null", changed(|c| c.stdin(Stdio::null())), Unsupported);
+    refused("piped", changed(|c| c.stdout(Stdio::piped())), Unsupported);
+    must(
+        matches!(rt_command(&["ok"]).output(), Err(e) if e.kind() == Unsupported),
+        "process output",
+    );
 }
 
 /// Fail loud: the lane greps for this exact prefix and turns it red.
@@ -913,7 +1027,11 @@ pub extern "C" fn main() -> ! {
     // 12. a program that starts through `lang_start`.
     runtime();
 
-    // 13. exit status — every check above passed, so the status is 0.
+    // 13. processes through `std`.
+    processes();
+    println!("STD_PROCESS_OK");
+
+    // 14. exit status — every check above passed, so the status is 0.
     println!("STD_LINKED_EXIT_OK status=0");
     std::process::exit(0)
 }

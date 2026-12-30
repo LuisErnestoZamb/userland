@@ -23,6 +23,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0015-std-thread-detach-reemplazo-s2.patch` | a `Thread` dropped without `join` is detached with `thread_detach` (93), so its place is free when it ends (issue #78, S2). Its stack goes to a list, kept in the stacks' own TLS blocks, and each later spawn or detach frees those whose thread the kernel no longer knows. A spawn that finds the table full while a detached thread is there tries again up to ten times, 1 ms apart: a finished `thread::scope` can be ahead of the end of its threads. `python3 thread-harness/run.py` is the host proof |
 | `patches/0016-std-thread-stack-guard-reemplazo-s2.patch` | a page that is never mapped below each thread's stack, so an overflow is a page fault that ends the process (issue #78, S2). A stack is a mapping of its own over `mmap` and `munmap` (31, 32), with the TLS block above it instead of below. The guard is a mapping released right after the stack was mapped above it: the kernel never gives out an address twice. The stacks of ended threads are kept for the next ones, up to three of at most 96 KiB, so that starting threads does not use up the addresses. `python3 thread-harness/run.py` is the host proof |
 | `patches/0017-std-start-reemplazo-s3.patch` | the `target_os = "reemplazo"` arm of `sys/pal`, with the entry point `reemplazo_start` of a program with an ordinary `fn main` (issue #78, S3): it calls the compiler's `main`, which goes through `lang_start`, and gives the status to `sys::exit`. The rest is `sys/pal/unsupported/common.rs`, as before. The name is not `_start` on purpose: the linker would find that in `std` for every image, and the link gate's empty image would no longer be one. `python3 link-harness/run.py` checks the entry; `std-smoke` runs it |
+| `patches/0018-std-process-reemplazo-s3.patch` | the `target_os = "reemplazo"` arm of `sys/process` and its backend over `spawn_path`, `waitpid` and `kill` (61, 23, 24), and an exit status of 0 to 255 in `sys/exit.rs` (issue #78, S3). The kernel gives the status and the errno in one register, drops the arguments after the fourth, and leaves the status 0 after a `kill`: the backend tells these apart. Streams are inherited; anything else, an environment and a directory are `Unsupported`. `python3 process-harness/run.py` is the host proof |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
@@ -59,6 +60,7 @@ make a later one fail to apply:
 | `0014` | `sys/sync/futex/reemplazo.rs` (`0007`) |
 | `0015` | `sys/thread/reemplazo.rs` (`0006`, `0007`) |
 | `0016` | `sys/thread/reemplazo.rs`, and a comment in `sys/alloc/reemplazo.rs` |
+| `0018` | the arm of `sys/exit.rs` (`0008`) |
 
 The series grows one patch per `std`-port slice; the preparer itself never
 changed to accommodate it.
