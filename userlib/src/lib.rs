@@ -1401,7 +1401,7 @@ pub fn wait_any(out_pid: &mut [u8], opts: u64) -> i64 {
 /// Create an anonymous pipe. `out` must be exactly [`PIPE_FDS_LEN`] bytes;
 /// the kernel writes the read fd then the write fd as little-endian `u64`s.
 /// Returns `0`, `EINVAL` for the wrong length, `EFAULT` for a bad buffer, or
-/// `EPERM` when the bounded pipe table is full.
+/// `ENOMEM` when there is no memory for one more.
 #[inline]
 pub fn pipe_create(out: &mut [u8]) -> i64 {
     arch::syscall2(NR_PIPE_CREATE, out.as_mut_ptr() as u64, out.len() as u64)

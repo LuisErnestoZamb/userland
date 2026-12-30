@@ -1,6 +1,6 @@
 //! Host proof for the exact generated pipe backend (patches `0019` to `0021`)
 //! over a fake kernel that models `kernel/src/userland/pipe.rs`: calls that never
-//! wait, over eight rings of 4096 bytes. The two ends are used by real threads.
+//! wait, over rings of 4096 bytes, as many as there is memory for. The two ends are used by real threads.
 //!
 //! The standard streams are here too, as a child has them that was started with
 //! pipes: the console's `write` (0) and `read` (4) then reach those pipes.
@@ -67,11 +67,11 @@ use sys::stdio::reemplazo::{Stderr, Stdin, Stdout};
 
 const EINVAL: i64 = -1;
 const EAGAIN: i64 = -11;
+const ENOMEM: i64 = -12;
 const EPERM: i64 = -13;
 
 const PIPE_FD_TAG: u64 = 0x8000_0000;
 const PIPE_CAP: usize = 4096;
-const MAX_PIPES: usize = 8;
 const MAX_IO_LEN: u64 = 64 * 1024;
 
 #[derive(Default)]
@@ -83,7 +83,10 @@ struct Ring {
 
 #[derive(Default)]
 struct Kernel {
-    rings: [Ring; MAX_PIPES],
+    /// By number. The place of a closed one is used again.
+    rings: Vec<Ring>,
+    /// How many pipes there is memory for; `None` for as many as asked.
+    room: Option<usize>,
     calls: usize,
     /// Closing an end that is not open.
     bad_closes: usize,
@@ -134,9 +137,15 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, _a4:
             if a2 != 16 {
                 return EINVAL;
             }
-            let Some(index) = k.rings.iter().position(|ring| ring.open == [false; 2]) else {
-                return EPERM;
-            };
+            let is_free = |ring: &Ring| ring.open == [false; 2];
+            let used = k.rings.iter().filter(|ring| !is_free(ring)).count();
+            if k.room.is_some_and(|room| used >= room) {
+                return ENOMEM;
+            }
+            let index = k.rings.iter().position(is_free).unwrap_or(used);
+            if index == k.rings.len() {
+                k.rings.push(Ring::default());
+            }
             k.rings[index] = Ring {
                 bytes: VecDeque::new(),
                 open: [true; 2],
@@ -297,12 +306,40 @@ fn a_write_without_a_reader_is_a_broken_pipe() {
 }
 
 #[test]
-fn a_ninth_pipe_is_refused_until_one_is_closed() {
+fn only_memory_limits_the_number_of_pipes() {
     let _guard = fresh();
-    let mut pipes: Vec<_> = (0..MAX_PIPES).map(|_| pipe().unwrap()).collect();
-    assert_eq!(pipe().unwrap_err().raw_os_error(), Some(EPERM as i32));
-    drop(pipes.pop());
-    pipes.push(pipe().unwrap());
+    kernel(|k| k.room = Some(300));
+    let mut pipes: Vec<_> = (0..300).map(|_| pipe().unwrap()).collect();
+    for (number, (_, writer)) in pipes.iter().enumerate() {
+        write_all(writer, &(number as u32).to_le_bytes()).unwrap();
+    }
+    assert_eq!(pipe().unwrap_err().raw_os_error(), Some(ENOMEM as i32));
+
+    // Those that exist go on: one that is full waits, and one without a reader
+    // is broken.
+    let (reader, writer) = pipes.pop().unwrap();
+    write_all(&writer, &[7; PIPE_CAP - 4]).unwrap();
+    let writing = in_time(move || (writer.write(b"x").unwrap(), writer));
+    std::thread::sleep(LATER);
+    assert!(writing.try_recv().is_err(), "a full pipe took more");
+    assert_eq!(reader.read(&mut [0; 4]).unwrap(), 4);
+    let (written, writer) = writing.recv_timeout(LIMIT).unwrap();
+    assert_eq!(written, 1);
+    drop(reader);
+    let error = writer.write(b"x").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+
+    // What a closed one had is for the next.
+    assert_eq!(pipe().unwrap_err().raw_os_error(), Some(ENOMEM as i32));
+    drop(writer);
+    let last = pipe().unwrap();
+    assert_eq!(pipe().unwrap_err().raw_os_error(), Some(ENOMEM as i32));
+    drop(last);
+    for (number, (reader, _)) in pipes.iter().enumerate() {
+        let mut bytes = [0; 8];
+        assert_eq!(reader.read(&mut bytes).unwrap(), 4);
+        assert_eq!(bytes[..4], (number as u32).to_le_bytes());
+    }
     drop(pipes);
     assert_eq!((open_ends(), kernel(|k| k.bad_closes)), (0, 0));
 }
