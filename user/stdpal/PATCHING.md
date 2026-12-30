@@ -27,6 +27,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0019-std-pipe-reemplazo-s3.patch` | the `target_os = "reemplazo"` arm of `sys/pipe` and its backend over `pipe_create`, `close`, `read` and `write` (60, 11 to 13), whose calls never wait (issue #78, S3): on `EAGAIN` it lets the others run and asks again, and after 32 times it sleeps 1 ms between tries. `EPERM` from a write is `BrokenPipe`, and `try_clone` is `Unsupported`. `python3 pipe-harness/run.py` is the host proof |
 | `patches/0020-std-stdio-pipe-wait-reemplazo-s3.patch` | `println!` and `stdin` wait too when they are a pipe (issue #78, S3): `write` (0) and `read` (4) then answer `EAGAIN`, which `0008` gave as an error. The wait of `0019` moves to `sys/pipe/reemplazo_wait.rs`, and both use it. It has a limit: after 60 s of only `EAGAIN` it is `TimedOut`, also for `io::pipe`. A print that fails after some bytes gives their count, as `Write` asks. `python3 pipe-harness/run.py` is the host proof |
 | `patches/0021-std-process-output-reemplazo-s3.patch` | `Command::output`, `Stdio::piped` and `Stdio::null` (issue #78, S3): every child starts with `spawn_stdio` (94), whose six arguments need `reemplazo_syscall6` in the seam, and `spawn` closes the child's ends as soon as the kernel gave them. `output` and `wait_with_output` read both pipes in turns, never waiting for one while the other has bytes; the limit of `0020` (60 s, `TimedOut`) is for a time without a byte from either, and it is an error of `wait_with_output` where upstream panics. A write without a reader (`EPERM`) is `BrokenPipe` for `println!` and `eprintln!` too, as for `io::pipe`. A `File`, an existing pipe and this process's own `Stdout` or `Stderr` as a stream are `Unsupported`. `process-harness`, `pipe-harness` and `stdio-harness` are the host proofs |
+| `patches/0022-std-thread-stacks-reused-reemplazo-s3.patch` | a thread's stack is one mapping and nothing more, given back as soon as the thread is gone (issue #66). The kernel gives out released addresses again and keeps the page below every mapping unmapped, so the guard of `0016`, which was a second mapping for a moment, and its three spare stacks are gone. The kernel has no maximum of threads: `thread_create` is `EAGAIN` without memory for one more, and the stack is `ENOMEM` when the process has its 38 mappings. A spawn that is refused either way while detached threads are there tries again up to ten times, 1 ms apart, as in `0015`. `python3 thread-harness/run.py` is the host proof |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
@@ -66,6 +67,7 @@ make a later one fail to apply:
 | `0018` | the arm of `sys/exit.rs` (`0008`) |
 | `0020` | `sys/pipe/{mod,reemplazo}.rs` (`0019`) and `sys/stdio/reemplazo.rs` (`0008`) |
 | `0021` | `sys/reemplazo.rs` (`0006`, `0007`), `sys/process/reemplazo.rs` (`0018`), `sys/pipe/{mod,reemplazo,reemplazo_wait}.rs` (`0019`, `0020`) and `sys/stdio/reemplazo.rs`; also upstream's `process.rs` |
+| `0022` | `sys/thread/reemplazo.rs` (`0006`, `0007`, `0015`, `0016`), and a comment in `sys/alloc/reemplazo.rs` |
 
 The series grows one patch per `std`-port slice; the preparer itself never
 changed to accommodate it.
@@ -283,11 +285,11 @@ The allocator's compile-only state now exists only as the `0001` patch's S0
 baseline: applying `0005` replaces it with one mapping per nonzero allocation,
 and `0011` replaces that with two kinds. Up to 96 KiB an allocation is a block
 of the arena: mappings of 32 KiB or more that are never unmapped, with one free
-list in address order that merges neighbours, so releasing and allocating again
+list in address order that merges neighbours of the same mapping, so releasing and allocating again
 spends neither mappings nor addresses. Above 96 KiB it is a mapping of its own,
-with `page_round(layout.size())` for both `mmap` and `munmap`; the kernel does
-not reuse its addresses, so these still add up against the window of 1006 MiB
-(`mmpolicy::MAX_WINDOW_SPAN`). Layout alignments through 4096 are served and
+with `page_round(layout.size())` for both `mmap` and `munmap`; the kernel gives
+out its addresses again, so the window of 1006 MiB (`mmpolicy::MAX_WINDOW_SPAN`)
+limits only what is allocated at one time. Layout alignments through 4096 are served and
 larger ones return null. An invalid release aborts without unwinding. `realloc`
 resizes an arena block in place when the space after it allows, and otherwise
 allocates, copies and releases. `std-smoke` runs it in ring 3: its cycles add
@@ -313,10 +315,10 @@ The D6 thread harness (packet 41 §8.5) proves the thread/futex/TLS
 backends over a fake kernel that models syscalls 31, 32, 52–57 and 93 — real host threads
 behind `thread_create`, join-once semantics, the futex fast path,
 deadlines, the no-progress rule, and the per-thread `set_current` spawn
-proof (issue #2: a second identity is accepted, main's survives), threads that nobody joins, and the guard below each stack — 25
-tests, with its fourteen mutations (the
+proof (issue #2: a second identity is accepted, main's survives), threads that nobody joins, many threads at once, and the guard below each stack — 27
+tests, with its fifteen mutations (the
 trampoline's destructor walk, `futex_wake`, `futex_wait`'s expected value,
-`futex_wait`'s relative timeout, join-before-exit, `thread_create`'s tid, the reap-once check, four of the detach path, and three of the guard and the spare stacks):
+`futex_wait`'s relative timeout, join-before-exit, `thread_create`'s tid, the reap-once check, five of the detach path, and three of the stack and its guard):
 
 ```sh
 python3 thread-harness/run.py

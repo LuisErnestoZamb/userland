@@ -5,8 +5,9 @@
 //! (`kernel/src/userland/thread.rs` and `docs/syscall-abi.md` rows 52–57):
 //!
 //! - **`thread_create` (52)** validates `tls` (non-zero, 16-byte aligned)
-//!   and a 16-byte-aligned non-zero `stack_top`, enforces
-//!   `MAX_THREADS_PER_PROC` (`EAGAIN`), assigns a monotonic non-zero tid
+//!   and a 16-byte-aligned non-zero `stack_top`, refuses with `EAGAIN` when
+//!   there are no frames for one more thread (a test says how many there are,
+//!   and no number of threads is too many), assigns a monotonic non-zero tid
 //!   (main is 0), and runs the entry on a **real host thread** with `arg`
 //!   in the first parameter — so `Thread::new`, the boxed `ThreadInit`,
 //!   and the entry trampoline are exercised end-to-end, including `a4`
@@ -21,11 +22,12 @@
 //! - **`thread_exit` (54)** records the code, wakes joiners, and parks the
 //!   host thread forever.
 //! - **`thread_detach` (93)** refuses an unknown or joined tid, and one that
-//!   somebody is joining, with `-1`. A detached thread's place is free as soon
+//!   somebody is joining, with `-1`. A detached thread's frames are free as soon
 //!   as it ends, or at once if it has; until then a second call is `0`, and
 //!   afterwards `-1`.
-//! - **`mmap` (31) and `munmap` (32)** give out rising page addresses in one
-//!   block of host memory, none twice, and take back whole mappings only.
+//! - **`mmap` (31) and `munmap` (32)** give out the lowest free place in one
+//!   block of host memory, with an unmapped page below each mapping, up to the
+//!   kernel's number of mappings, and take back whole mappings only.
 //! - **`tls_set` (55)** refuses 0 and misaligned bases with `-1` and
 //!   records the base on the calling thread.
 //! - **`futex_wait` (56)** returns 0 immediately on a value mismatch (the
@@ -62,23 +64,27 @@ use std::time::{Duration, Instant};
 pub use std::io;
 
 /// The process's mappings, which are only the threads' stacks and what a test
-/// adds. They outlive a test, because the backend's list of spares does. Taking
-/// the stack of a running thread is a failure.
+/// adds, placed as `mmpolicy::VmaSet` does. No test leaves one behind. Taking the
+/// stack of a running thread is a failure.
 mod memory {
-    use super::{BTreeMap, LazyLock, Mutex, State, kernel};
+    use super::{BTreeMap, LazyLock, MAX_LIVE_VMAS, Mutex, State, kernel};
     use std::alloc::{Layout, alloc_zeroed};
     use std::ops::Range;
 
     pub const PAGE: usize = 4096;
-    /// More than all the tests map.
-    const WINDOW: usize = 64 << 20;
+    /// More than any test has mapped at one time, and less than they all map.
+    const WINDOW: usize = 8 << 20;
+    /// The program and its first stack.
+    const FIXED_VMAS: usize = 4;
+    /// `mmpolicy::MAPPING_GUARD_BYTES`.
+    const GUARD: usize = PAGE;
 
     pub struct Memory {
-        next: usize,
+        start: usize,
         end: usize,
         live: BTreeMap<usize, usize>,
-        /// Another thread maps a page after this many more calls of `mmap`.
-        pub other_maps_after: Option<usize>,
+        /// The end of the highest mapping there ever was.
+        highest: usize,
     }
 
     pub static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(|| {
@@ -86,39 +92,35 @@ mod memory {
         // SAFETY: the size is not zero.
         let start = unsafe { alloc_zeroed(layout) } as usize;
         assert_ne!(start, 0);
-        let live = BTreeMap::new();
-        Mutex::new(Memory { next: start, end: start + WINDOW, live, other_maps_after: None })
+        Mutex::new(Memory { start, end: start + WINDOW, live: BTreeMap::new(), highest: start })
     });
 
     impl Memory {
-        fn take(&mut self, len: usize) -> i64 {
-            let base = self.next;
-            if len > self.end - base {
-                return -12; // ENOMEM
-            }
-            self.next += len;
-            self.live.insert(base, len);
-            base as i64
-        }
-
+        /// The lowest place with a free page below it and below the next one.
         pub fn map(&mut self, len: u64) -> i64 {
             if len == 0 || len > 1 << 30 {
                 return -1; // EINVAL
             }
-            match self.other_maps_after {
-                Some(0) => {
-                    self.other_maps_after = None;
-                    self.take(PAGE);
-                }
-                Some(calls) => self.other_maps_after = Some(calls - 1),
-                None => {}
+            let len = (len as usize).next_multiple_of(PAGE);
+            if self.live.len() == MAX_LIVE_VMAS - FIXED_VMAS {
+                return -12; // ENOMEM
             }
-            self.take((len as usize).next_multiple_of(PAGE))
-        }
-
-        /// The one page that is mapped alone: what "another thread" mapped.
-        pub fn lone_page(&self) -> usize {
-            *self.live.iter().rfind(|&(_, &len)| len == PAGE).expect("a mapped page").0
+            let mut base = self.start + GUARD;
+            for (&other, &other_len) in &self.live {
+                if base + len + GUARD <= other {
+                    break;
+                }
+                base = other + other_len + GUARD;
+            }
+            if base + len > self.end {
+                return -12; // ENOMEM
+            }
+            // SAFETY: a free part of the block, which nobody uses. The kernel gives
+            // zeroed pages, also where there was something before.
+            unsafe { (base as *mut u8).write_bytes(0, len) };
+            self.live.insert(base, len);
+            self.highest = self.highest.max(base + len);
+            base as i64
         }
 
         pub fn unmap(&mut self, base: u64, len: u64) -> i64 {
@@ -150,9 +152,8 @@ mod memory {
         MEMORY.lock().unwrap().live.len()
     }
 
-    /// The first address that was never given out.
-    pub fn high_water() -> usize {
-        MEMORY.lock().unwrap().next
+    pub fn highest() -> usize {
+        MEMORY.lock().unwrap().highest
     }
 
     /// The FS bases of the threads that run now, in mapped memory.
@@ -257,12 +258,15 @@ mod current {
 }
 
 // Generated by run.py from the live kernel sources before every compilation:
-// the thread/futex/yield/clock numbers and the per-process thread cap.
+// the thread/futex/yield/clock numbers and the per-process mapping cap.
 include!("../target/thread-harness/caps.rs");
 
 thread_local! {
     static CURRENT_TID: Cell<u32> = const { Cell::new(0) };
 }
+
+/// What a thread takes from the kernel (row 52).
+const THREAD_FRAMES: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -302,6 +306,8 @@ struct FakeKernel {
     /// futex deadlines are computed on. A test moves it back to give the fake
     /// an uptime.
     start: Instant,
+    /// The frames that programs can have for their threads' kernel stacks.
+    frames: usize,
     /// When set, the next `thread_create` fails with this errno (the
     /// failure-path test's switch).
     fail_create: Option<i64>,
@@ -310,8 +316,8 @@ struct FakeKernel {
 impl FakeKernel {
     fn new() -> Self {
         let mut threads = BTreeMap::new();
-        // Main (tid 0) is a live context from the start: the table cap
-        // counts it ("main plus three", row 52) and `tls_set` records on it.
+        // Main (tid 0) is a live context from the start, and `tls_set` records
+        // on it. Its frames are not in the count.
         threads.insert(
             0u32,
             FakeThread {
@@ -331,6 +337,7 @@ impl FakeKernel {
             exit_takes: Duration::ZERO,
             calls: Vec::new(),
             start: Instant::now(),
+            frames: usize::MAX,
             fail_create: None,
         }
     }
@@ -424,7 +431,7 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
         }
         NR_THREAD_CREATE => {
             // Row 52's validation, in the kernel's order: tls, then
-            // stack_top, then the entry, then the table.
+            // stack_top, then the entry, then the memory.
             if a4 == 0 || a4 % 16 != 0 {
                 return -1;
             }
@@ -443,8 +450,8 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
             if let Some(errno) = fake.fail_create.take() {
                 return errno;
             }
-            if fake.live_count() >= MAX_THREADS_PER_PROC {
-                return -11; // EAGAIN: the per-process table is full
+            if fake.live_count() > fake.frames / THREAD_FRAMES {
+                return -11; // EAGAIN: no frames for its kernel stack
             }
             let tid = fake.next_tid;
             fake.next_tid = fake.next_tid.saturating_add(1);
@@ -642,7 +649,7 @@ fn fail_next_create(errno: i64) {
 extern "C" fn trivial_entry(_arg: usize) {}
 
 /// Direct `thread_create` through the seam with contract-valid arguments
-/// (used by the join-once and table tests).
+/// (used by the join-once and memory tests).
 fn create_trivial() -> i64 {
     // SAFETY: the documented register shapes; the fake validates them
     // exactly as the kernel does. `trivial_entry` is a live host function,
@@ -715,7 +722,7 @@ fn thread_new_spawns_the_entry_and_records_the_contract() {
 #[test]
 fn thread_new_failure_drops_the_closure_and_maps_errno() {
     reset();
-    fail_next_create(-11); // EAGAIN: the thread table is full
+    fail_next_create(-11); // EAGAIN: no memory for its kernel stack
     let ran = Arc::new(AtomicBool::new(false));
     let ran2 = ran.clone();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -800,8 +807,9 @@ fn thread_join_refuses_a_second_join_and_self_join() {
 }
 
 #[test]
-fn thread_create_contract_rejects_malformed_arguments_and_enforces_the_table_cap() {
+fn thread_create_contract_rejects_malformed_arguments_and_is_eagain_without_memory() {
     reset();
+    kernel().frames = 4 * THREAD_FRAMES - 1;
     // SAFETY: deliberately malformed register shapes; the fake refuses them
     // with EINVAL before touching any state.
     let zero_tls = unsafe {
@@ -833,15 +841,15 @@ fn thread_create_contract_rejects_malformed_arguments_and_enforces_the_table_cap
     let a = create_trivial();
     let b = create_trivial();
     let c = create_trivial();
-    assert!(a > 0 && b > 0 && c > 0, "three siblings fit beside main");
+    assert!(a > 0 && b > 0 && c > 0, "there is memory for three siblings");
     let d = create_trivial();
-    assert_eq!(d, -11, "the fourth sibling must be refused with EAGAIN");
+    assert_eq!(d, -11, "without memory for a fourth it is EAGAIN");
     for tid in [a, b, c] {
         let (result, _) = join_tid(tid as u64);
         assert_eq!(result, 0, "every created sibling must be joinable");
     }
     let e = create_trivial();
-    assert!(e > 0, "a reaped slot must be reusable capacity");
+    assert!(e > 0, "a reaped thread leaves its memory");
     let (result, _) = join_tid(e as u64);
     assert_eq!(result, 0);
 }
@@ -1072,8 +1080,10 @@ fn yield_now_dispatches_the_kernel_yield_and_parallelism_is_one() {
     );
 }
 
-/// More than the table holds, one after the other.
-const DETACHED_SPAWNS: usize = 3 * MAX_THREADS_PER_PROC;
+/// How many threads there is memory for, where a test runs out of it.
+const FEW: usize = 3;
+/// Several times that, one after the other.
+const DETACHED_SPAWNS: usize = 4 * FEW;
 /// How long a test waits for another thread before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -1095,15 +1105,12 @@ fn only_main_is_left() -> bool {
     kernel().live_count() == 1
 }
 
-/// How many mappings the backend keeps for other threads at most.
-const SPARES: usize = MAX_THREADS_PER_PROC - 1;
-
 /// Once every detached thread is gone, the next spawn releases all their stacks.
 /// The backend's list outlives a test, so each one that detaches ends with this.
 fn no_stack_is_left() {
     until("a detached thread kept its place", only_main_is_left);
-    spawn_pal(|| ()).expect("a place is free").join();
-    assert!(memory::mappings() <= SPARES, "the stack of a detached thread leaked");
+    spawn_pal(|| ()).expect("there is room").join();
+    assert_eq!(memory::mappings(), 0, "the stack of a detached thread leaked");
 }
 
 /// A thread that runs until its gate opens, and its FS base.
@@ -1131,15 +1138,12 @@ fn assert_guarded(tls: u64, usable: usize) {
     assert_eq!(memory::mapping(below - 4095), None, "the guard is less than a page");
 }
 
-/// More than the backend keeps for other threads, so each one is a new mapping.
-const LARGE_STACK: usize = 128 * 1024;
-
 #[test]
 fn nothing_is_mapped_below_a_stack() {
     reset();
     let open = Arc::new(AtomicBool::new(false));
     // All at once, so that each has another one's mapping close below it.
-    let sizes = [1, 64 * 1024, LARGE_STACK];
+    let sizes = [1, 64 * 1024, 128 * 1024];
     let threads = sizes.map(|size| (gated(size, &open), size));
     // What is mapped later does not get there either.
     let later = syscall3(NR_MMAP, 4096, 0, 0);
@@ -1152,47 +1156,90 @@ fn nothing_is_mapped_below_a_stack() {
         handle.join();
     }
     assert_eq!(syscall3(NR_MUNMAP, later as u64, 4096, 0), 0);
-    assert!(memory::mappings() <= SPARES, "a stack leaked");
+    assert_eq!(memory::mappings(), 0, "a stack leaked");
 }
 
-/// Another thread can map something between the guard and the stack, and what it
-/// gets would be where the guard has to be.
+/// Map single pages until `left` mappings are left, and give their addresses.
+fn map_all_but(left: usize) -> Vec<u64> {
+    let mut pages = Vec::new();
+    loop {
+        match syscall3(NR_MMAP, 4096, 0, 0) {
+            -12 => break,
+            page => pages.push(page as u64),
+        }
+    }
+    let kept = pages.len() - left;
+    unmap_pages(&pages.split_off(kept));
+    pages
+}
+
+fn unmap_pages(pages: &[u64]) {
+    for &page in pages {
+        assert_eq!(syscall3(NR_MUNMAP, page, 4096, 0), 0);
+    }
+}
+
+/// The addresses of a thread that ended are given out again, right between the
+/// stacks of others. Their guards stay.
 #[test]
-fn a_mapping_of_another_thread_is_not_taken_for_the_guard() {
+fn what_takes_the_place_of_an_ended_thread_leaves_the_guards() {
     reset();
-    let before = memory::mappings();
-    memory::MEMORY.lock().unwrap().other_maps_after = Some(1);
-    let open = Arc::new(AtomicBool::new(false));
-    let (handle, tls) = gated(LARGE_STACK, &open);
-    assert_eq!(memory::MEMORY.lock().unwrap().other_maps_after, None, "the other one mapped");
-    assert_guarded(tls, LARGE_STACK);
+    let (open, open_middle) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    let (below, below_tls) = gated(64 * 1024, &open);
+    let (middle, middle_tls) = gated(64 * 1024, &open_middle);
+    let (above, above_tls) = gated(64 * 1024, &open);
+    let place = memory::mapping(middle_tls).expect("mapped");
+    middle.join();
+    let pages = map_all_but(0);
+    assert!(pages.iter().any(|&page| place.contains(&(page as usize))), "its place is used");
+    for tls in [below_tls, above_tls] {
+        assert_guarded(tls, 64 * 1024);
+    }
+    unmap_pages(&pages);
     open.store(true, Ordering::SeqCst);
-    handle.join();
-    assert_eq!(memory::mappings(), before + 1, "only the other thread's page is left");
-    let others = memory::MEMORY.lock().unwrap().lone_page();
-    assert_eq!(syscall3(NR_MUNMAP, others as u64, 4096, 0), 0);
+    [below, above].into_iter().for_each(thread_pal::Thread::join);
+    assert_eq!(memory::mappings(), 0);
 }
 
-/// Addresses are given out once, so a program that starts threads for as long as
-/// it runs must not need new ones for each.
+/// Issue #66: many more than the four that a process could have, all running at
+/// once, and as many again once they have ended.
+#[test]
+fn a_process_has_many_threads_at_once() {
+    const MANY: usize = 30;
+    reset();
+    let mut highest = None;
+    for round in 1..=3 {
+        let open = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..MANY).map(|_| gated(64 * 1024, &open)).collect();
+        assert_eq!(memory::stacks_in_use().len(), MANY);
+        for (_, tls) in &threads {
+            assert_guarded(*tls, 64 * 1024);
+        }
+        open.store(true, Ordering::SeqCst);
+        for (handle, _) in threads {
+            handle.join();
+        }
+        assert_eq!(memory::mappings(), 0, "round {round}: a stack leaked");
+        let now = memory::highest();
+        assert_eq!(*highest.get_or_insert(now), now, "round {round}: new addresses");
+    }
+}
+
+/// A program can start threads for as long as it runs.
 #[test]
 fn stacks_of_ended_threads_are_used_again() {
     reset();
     let sizes = [96 * 1024 - 4096, 1, 64 * 1024];
-    let round = || {
-        for size in sizes {
-            let open = Arc::new(AtomicBool::new(true));
-            let (handle, tls) = gated(size, &open);
-            assert!(tls as usize - memory::mapping(tls).expect("mapped").start >= size);
-            handle.join();
-        }
-    };
-    round();
-    let after_one = memory::high_water();
-    for _ in 0..10 {
-        round();
+    // In 8 MiB of addresses, more than 200 MiB of stacks.
+    for round in 0..1500 {
+        let open = Arc::new(AtomicBool::new(true));
+        let size = sizes[round % sizes.len()];
+        let (handle, tls) = gated(size, &open);
+        assert!(tls as usize - memory::mapping(tls).expect("mapped").start >= size);
+        handle.join();
+        assert_eq!(memory::mappings(), 0, "the stack of a joined thread is still mapped");
+        kernel().calls.clear();
     }
-    assert_eq!(memory::high_water(), after_one, "later threads needed new addresses");
 }
 
 #[test]
@@ -1226,21 +1273,20 @@ fn detached_threads_give_back_their_place_and_their_stack() {
         }
         drop(handle);
         until("the detached thread did not run", || ran.load(Ordering::SeqCst) == spawned);
-        // The thread may run still, beside all the spares.
-        assert!(memory::mappings() <= SPARES + 1, "the stacks of detached threads add up");
+        // It and those before it may be about to end still.
+        assert!(memory::mappings() <= FEW + 1, "the stacks of detached threads add up");
     }
     no_stack_is_left();
 }
 
 /// What `thread::scope` does with handles that nobody joins: it goes on when the
-/// last closure is over, which is before that thread has ended.
-#[test]
-fn a_scope_without_joins_can_be_repeated() {
-    reset();
+/// last closure is over, which is before that thread has ended. There is room for
+/// the threads of one scope only.
+fn repeat_a_scope_without_joins() {
     kernel().exit_takes = Duration::from_millis(5);
     for round in 0..DETACHED_SPAWNS {
-        let running = Arc::new(AtomicUsize::new(MAX_THREADS_PER_PROC - 1));
-        for _ in 1..MAX_THREADS_PER_PROC {
+        let running = Arc::new(AtomicUsize::new(FEW));
+        for _ in 0..FEW {
             let running_there = Arc::clone(&running);
             let handle = spawn_pal(move || {
                 running_there.fetch_sub(1, Ordering::SeqCst);
@@ -1249,26 +1295,55 @@ fn a_scope_without_joins_can_be_repeated() {
         }
         until("the scope did not end", || running.load(Ordering::SeqCst) == 0);
     }
+}
+
+#[test]
+fn a_scope_without_joins_can_be_repeated() {
+    reset();
+    kernel().frames = FEW * THREAD_FRAMES;
+    repeat_a_scope_without_joins();
     no_stack_is_left();
 }
 
 #[test]
-fn a_running_detached_thread_keeps_its_stack_and_its_place() {
+fn a_spawn_waits_for_the_stack_of_a_detached_thread() {
     reset();
+    let pages = map_all_but(FEW);
+    repeat_a_scope_without_joins();
+    until("a detached thread did not end", only_main_is_left);
+    unmap_pages(&pages);
+    no_stack_is_left();
+}
+
+/// Detached threads that go on, as many as there is room for, and one more, which
+/// is refused with `errno`.
+fn detached_threads_until(errno: i32) {
     let open = Arc::new(AtomicBool::new(false));
-    for _ in 1..MAX_THREADS_PER_PROC {
+    for _ in 0..FEW {
         let open_there = Arc::clone(&open);
         let handle = spawn_pal(move || {
             while !open_there.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-        drop(handle.expect("the table has a place"));
+        drop(handle.expect("there is room"));
     }
-    let refused = spawn_pal(|| ()).map(drop).expect_err("the table is full");
-    assert_eq!(refused.raw_os_error(), Some(-11), "a full table is EAGAIN");
-    assert_eq!(memory::stacks_in_use().len(), SPARES, "a stack for each that runs");
+    let refused = spawn_pal(|| ()).map(drop).expect_err("there is no more room");
+    assert_eq!(refused.raw_os_error(), Some(errno));
+    assert_eq!(memory::stacks_in_use().len(), FEW, "a stack for each that runs");
     open.store(true, Ordering::SeqCst);
+    until("a detached thread did not end", only_main_is_left);
+}
+
+#[test]
+fn a_running_detached_thread_keeps_its_stack_and_its_place() {
+    reset();
+    kernel().frames = FEW * THREAD_FRAMES;
+    detached_threads_until(-11); // EAGAIN: no memory for a kernel stack
+    no_stack_is_left();
+    let pages = map_all_but(FEW);
+    detached_threads_until(-12); // ENOMEM: no mapping for the stack
+    unmap_pages(&pages);
     no_stack_is_left();
 }
 
@@ -1291,7 +1366,7 @@ fn thread_detach_contract() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         })
-        .expect("the table has a place")
+        .expect("there is room")
     };
     // Tids are given in order.
     let (waited_for, detached) = (joined + 1, joined + 2);

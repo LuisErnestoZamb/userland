@@ -84,7 +84,7 @@ directory or in the kernel constants that the harnesses read.
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=14 mutations=9 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
 | `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=17` |
-| `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=25 mutations=14 survivors=0` |
+| `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=27 mutations=15 survivors=0` |
 | `process` | `Command`: arguments, exit status, `wait`, `kill`, piped and null streams, `output`, and what it refuses | `PROCESS_HARNESS_OK tests=21 mutations=11 survivors=0` |
 | `pipe` | `io::pipe`, and the standard streams over a pipe: order, waiting and its limit, two pipes read at once, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=18 mutations=12 survivors=0` |
 
@@ -138,8 +138,10 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   prints nothing for that long is an error, and the child goes on;
 - `try_clone` of an end of a pipe;
 - `std::net`, which has no backend here;
-- many allocations over 96 KiB: each takes a mapping of its own, and the
-  kernel does not reuse the 1006 MiB of addresses.
+- many allocations over 96 KiB, or threads, at one time: each takes a mapping of
+  its own, and a process has 38. For threads there is no other number, only the
+  memory that is free. In ring 3 the eight threads at once of `std-smoke` and its
+  mapped blocks in the same place have not run yet.
 
 The open work is in issue #78.
 

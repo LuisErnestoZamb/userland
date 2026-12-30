@@ -1,0 +1,343 @@
+diff --git a/library/std/src/sys/alloc/reemplazo.rs b/library/std/src/sys/alloc/reemplazo.rs
+--- a/library/std/src/sys/alloc/reemplazo.rs
++++ b/library/std/src/sys/alloc/reemplazo.rs
+@@ -1,17 +1,18 @@
+ //! Arena and free-list allocator for Reemplazo.
+ //!
+-//! The kernel gives a process few mappings, whole pages only, and never hands
+-//! out an address twice, so one mapping per allocation runs out of all three.
+-//! There are two kinds of allocation, told apart by `layout.size()` alone:
++//! The kernel gives a process few mappings, and whole pages only, so one mapping
++//! per allocation runs out of both. There are two kinds of allocation, told apart
++//! by `layout.size()` alone:
+ //!
+ //! - Up to `ARENA_MAX` bytes: a block of the arena, a set of mappings of
+ //!   `CHUNK_LEN` bytes or more that are never unmapped. Free blocks form one
+ //!   list in address order. Each holds its own header, and touching blocks are
+-//!   merged, also across two chunks that touch. A live block has no header:
+-//!   its length is `block_len(layout)`.
++//!   merged. Those of two chunks never touch, because the kernel leaves a page
++//!   between mappings. A live block has no header: its length is
++//!   `block_len(layout)`.
+ //! - Above it: one anonymous mapping of `page_round(layout.size())` bytes.
+ //!   `dealloc` recomputes that length, so the kernel can match the mapping
+-//!   exactly. Its addresses are spent for good once it is released.
++//!   exactly.
+ //!
+ //! Alignments through 4096 are served. Larger ones are refused with null: a
+ //! mapping is only page-aligned, and `munmap` cannot trim it.
+diff --git a/library/std/src/sys/thread/reemplazo.rs b/library/std/src/sys/thread/reemplazo.rs
+--- a/library/std/src/sys/thread/reemplazo.rs
++++ b/library/std/src/sys/thread/reemplazo.rs
+@@ -27,11 +27,11 @@
+ //! every page of a large frame, so none can step over it. The TLS block is
+ //! above the stack, where an overflow does not go.
+ //!
+-//! There is no `mprotect`, and `munmap` takes a whole mapping only, so the guard
+-//! is a mapping released again right after the stack was mapped above it. The
+-//! kernel gives out rising addresses and none twice (rows 31 and 32), so nothing
+-//! can ever be mapped there. Those addresses are gone, so the stacks of ended
+-//! threads are kept for the next ones (`SPARES`).
++//! The kernel keeps the page below every mapping unmapped while the mapping lives
++//! (row 31), so the guard needs nothing here, and a thread takes one of the
++//! process's mappings. The stack of an ended thread goes back to the kernel,
++//! which gives out its memory and its addresses again. Nothing here counts
++//! threads: the kernel refuses one when it has no memory for it.
+ //!
+ //! The entry trampoline reconstructs the boxed `ThreadInit`, runs
+ //! `init.init()` and the returned `rust_start`, then the TLS-destructor
+@@ -43,8 +43,8 @@
+ //! the `rust_start` closure writes, not through the OS status.
+ //!
+ //! `join` releases the stack after the kernel has reaped the target.
+-//! A `Thread` dropped without `join` is **detached** (93): its place in the
+-//! kernel's table is free as soon as it ends. Its stack may still be in use
++//! A `Thread` dropped without `join` is **detached** (93): what the kernel has of
++//! it is free as soon as it ends. Its stack may still be in use
+ //! then, and nobody will wait for it, so the stack goes to a list, and every
+ //! later spawn and detach releases those whose thread is gone. The kernel
+ //! says which: a second `thread_detach` is `EINVAL` once the thread no longer
+@@ -88,9 +88,6 @@
+ 
+ const PAGE_SIZE: usize = 4096;
+ 
+-/// What is never mapped below a stack.
+-const GUARD_LEN: usize = PAGE_SIZE;
+-
+ /// The thread-local storage block at the high end of every thread's mapping.
+ /// Its address is the thread's FS base (row 52's `tls`): live for the whole
+ /// thread lifetime, page-aligned, and non-zero by construction.
+@@ -118,14 +115,14 @@
+ 
+ /// From `thread_detach`: there is no such thread any more.
+ const EINVAL: i64 = -1;
+-/// From `thread_create`: the table is full, or no memory for a kernel stack.
++/// From `thread_create`: no memory for a kernel stack.
+ const EAGAIN: i64 = -11;
+ 
+ /// A detached thread has handed over its result before it ends, so whoever
+-/// waited for that (`thread::scope`) can be here before its place is free. How
+-/// often, and how long each time, a spawn waits for that.
+-const PLACE_TRIES: u32 = 10;
+-const PLACE_WAIT: Duration = Duration::from_millis(1);
++/// waited for that (`thread::scope`) can be here before its stacks are free. How
++/// often, and how long each time, a spawn that is refused waits for that.
++const ROOM_TRIES: u32 = 10;
++const ROOM_WAIT: Duration = Duration::from_millis(1);
+ 
+ /// The current monotonic reading in nanoseconds, or a loud abort.
+ fn monotonic_ns() -> u64 {
+@@ -169,21 +166,11 @@
+     }
+ }
+ 
+-/// The default stack size: the `unsupported` value, kept — packet `41`
+-/// §5.2's page budget (4 threads × 16 pages) is derived from it.
++/// The default stack size: the `unsupported` value, kept.
+ pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
+ 
+-/// The largest mapping that is kept for another thread, as large as what the
+-/// allocator keeps for good. The default stack is well under it.
+-const SPARE_MAX: usize = 24 * PAGE_SIZE;
+-
+-/// The mappings of ended threads, for the next ones; null is a free place. Each
+-/// has its length in its first bytes. As many as a process has threads beside
+-/// the main one. Whoever swaps an address out is the only owner of that mapping.
+-static SPARES: [AtomicPtr<usize>; 3] = [const { AtomicPtr::new(ptr::null_mut()) }; 3];
+-
+ /// A thread's mapping: the usable stack and, above it, the TLS block. The page
+-/// below `base` is never mapped.
++/// below `base` is not mapped while this is.
+ #[derive(Clone, Copy)]
+ struct Stack {
+     base: *mut u8,
+@@ -195,47 +182,7 @@
+     /// memory or the addresses for it.
+     fn new(usable: usize) -> Option<Stack> {
+         let len = usable.checked_next_multiple_of(PAGE_SIZE)?.checked_add(TLS_BLOCK)?;
+-        if let Some(spare) = Stack::spare(len) {
+-            return Some(spare);
+-        }
+-        loop {
+-            let guard = map(GUARD_LEN)?;
+-            let base = map(len);
+-            // SAFETY: mapped above, and nobody else knows of it.
+-            unsafe { unmap(guard, GUARD_LEN) };
+-            let base = base?;
+-            if base.addr() == guard.addr() + GUARD_LEN {
+-                return Some(Stack { base, len });
+-            }
+-            // Another thread mapped something between the two, and that would be
+-            // below this stack. It got what it wanted, so this ends.
+-            // SAFETY: mapped above, and nobody else knows of it.
+-            unsafe { unmap(base, len) };
+-        }
+-    }
+-
+-    /// The mapping of an ended thread with at least `len` bytes. One that is too
+-    /// small goes: the larger one that is made now will take its place, so the
+-    /// spares soon fit whatever the program asks for.
+-    fn spare(len: usize) -> Option<Stack> {
+-        if len > SPARE_MAX {
+-            return None;
+-        }
+-        for place in &SPARES {
+-            let base = place.swap(ptr::null_mut(), Ordering::Acquire);
+-            if base.is_null() {
+-                continue;
+-            }
+-            // SAFETY: a spare, which is ours since the swap, starts with its
+-            // length (`release`).
+-            let spare = Stack { base: base.cast(), len: unsafe { base.read() } };
+-            if spare.len >= len {
+-                return Some(spare);
+-            }
+-            // SAFETY: ours, and no thread runs on a spare.
+-            unsafe { unmap(spare.base, spare.len) };
+-        }
+-        None
++        Some(Stack { base: map(len)?, len })
+     }
+ 
+     /// Where the usable stack ends and the TLS block starts.
+@@ -244,31 +191,15 @@
+         unsafe { self.base.add(self.len - TLS_BLOCK) }
+     }
+ 
+-    /// Keep it for another thread, or give it back to the kernel.
++    /// Give it back to the kernel.
+     ///
+     /// # Safety
+     ///
+     /// It came from `new`, no thread runs on it or will, and the caller gives it
+     /// up.
+     unsafe fn release(self) {
+-        let mut stack = self;
+-        if stack.len <= SPARE_MAX {
+-            // The newest one takes the first place, and the others move on.
+-            for place in &SPARES {
+-                let base = stack.base.cast::<usize>();
+-                // SAFETY: the start of a mapping that is ours, page-aligned.
+-                unsafe { base.write(stack.len) };
+-                let before = place.swap(base, Ordering::AcqRel);
+-                if before.is_null() {
+-                    return;
+-                }
+-                // SAFETY: as in `spare`.
+-                stack = Stack { base: before.cast(), len: unsafe { before.read() } };
+-            }
+-        }
+-        // SAFETY: a whole mapping, the caller's or a spare, which is ours since
+-        // the swap, and nobody runs on it.
+-        unsafe { unmap(stack.base, stack.len) };
++        // SAFETY: a whole mapping from `map(len)` that the caller gives up.
++        unsafe { unmap(self.base, self.len) };
+     }
+ }
+ 
+@@ -333,22 +264,17 @@
+     }
+ }
+ 
+-/// Release the stacks of the detached threads that are gone. `true` if some
+-/// are still there.
+-fn free_the_gone() -> bool {
+-    let mut left = false;
++/// Release the stacks of the detached threads that are gone.
++fn free_the_gone() {
+     let mut note = DETACHED.swap(ptr::null_mut(), Ordering::Acquire);
+     while !note.is_null() {
+-        // SAFETY: a note from the list, which is ours since the swap, in an
++        // SAFETY: a note from the list, which is ours since the swap, in a
+         // stack that only this function releases.
+         let Detached { next, tid, stack } = unsafe { note.read() };
+         // SAFETY: a tid, and no address.
+         match unsafe { reemplazo_syscall(NR_THREAD_DETACH, u64::from(tid), 0) } {
+-            0 => {
+-                left = true;
+-                // SAFETY: live, because its thread is, and out of the list.
+-                unsafe { keep(note) };
+-            }
++            // SAFETY: live, because its thread is, and out of the list.
++            0 => unsafe { keep(note) },
+             // SAFETY: the stack that `Thread::new` got for `tid`. That thread was
+             // there when it was detached and is not now, and no other gets its
+             // tid, so nothing runs on it. The note in it was read above.
+@@ -357,7 +283,25 @@
+         }
+         note = next;
+     }
+-    left
++}
++
++/// Do `create` again if it is refused with `refusal` and there are detached
++/// threads: each one that ends leaves room. Without them none comes by itself.
++fn when_there_is_room<T>(
++    mut create: impl FnMut() -> Result<T, i64>,
++    refusal: i64,
++) -> Result<T, i64> {
++    let mut result = create();
++    for _ in 0..ROOM_TRIES {
++        let none_detached = DETACHED.load(Ordering::Relaxed).is_null();
++        if result.as_ref().err() != Some(&refusal) || none_detached {
++            break;
++        }
++        free_the_gone();
++        sleep(ROOM_WAIT);
++        result = create();
++    }
++    result
+ }
+ 
+ impl Thread {
+@@ -369,17 +313,16 @@
+     /// behind `init` must outlive the new thread until it is joined.
+     pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
+         free_the_gone();
+-        let Some(stack) = Stack::new(stack.max(MIN_STACK)) else {
++        let usable = stack.max(MIN_STACK);
++        let mapped = || Stack::new(usable).ok_or(i64::from(ENOMEM));
++        let Ok(stack) = when_there_is_room(mapped, i64::from(ENOMEM)) else {
+             drop(init);
+             return Err(io::Error::from_raw_os_error(ENOMEM));
+         };
+         // The stack grows down from where the TLS block starts, so both are the
+-        // same address, page-aligned.
++        // same address, page-aligned. The per-thread key table (patch `0003`) is
++        // there, and empty: a new mapping is all zeros.
+         let top = stack.top();
+-        // The per-thread key table (patch `0003`) lives there. A spare still has
+-        // the values of the thread before.
+-        // SAFETY: the TLS block of a mapping that is ours.
+-        unsafe { ptr::write_bytes(top, 0, TLS_BLOCK) };
+         // Publish the parent's table before the child exists (issue #2); the
+         // child's own FS base is the `top` passed to `thread_create` below.
+         crate::sys::thread_local::key::thread_create_begin();
+@@ -388,7 +331,7 @@
+         // boxed init the trampoline reconstructs, `stack_top` and `tls` the
+         // place in the live mapping where the two meet — all validated by the
+         // kernel (row 52) before anything is created. `a4` rides in `r10`.
+-        let create = || unsafe {
++        let create = || match unsafe {
+             reemplazo_syscall4(
+                 NR_THREAD_CREATE,
+                 thread_start as *const () as usize as u64,
+@@ -396,36 +339,29 @@
+                 top.expose_provenance() as u64,
+                 top.expose_provenance() as u64,
+             )
++        } {
++            tid if tid > 0 => Ok(tid as u32),
++            errno => Err(errno),
+         };
+-        let mut result = create();
+-        for _ in 0..PLACE_TRIES {
+-            // Without a detached thread no place gets free by itself.
+-            if result != EAGAIN || !free_the_gone() {
+-                break;
+-            }
+-            sleep(PLACE_WAIT);
+-            result = create();
+-        }
+-        if result <= 0 {
+-            // The thread was not created, so the kernel consumed nothing:
+-            // reconstruct-and-drop the box (hermit's rule — the closure
+-            // never ran and must not leak) and release the stack.
+-            // SAFETY: `data` is exactly what `Box::into_raw` returned above.
+-            unsafe {
+-                drop(Box::from_raw(ptr::with_exposed_provenance_mut::<ThreadInit>(
+-                    data as usize,
+-                )))
+-            };
+-            // SAFETY: the stack from above, on which no thread was started; there
+-            // is no `Thread` yet that could release it.
+-            unsafe { stack.release() };
+-            // Fail-closed errno mapping: the kernel's own negative value,
+-            // decoded by D2's `sys/io/error` backend (EAGAIN for a full
+-            // thread table or a failed kernel-stack allocation, EINVAL for
+-            // a malformed argument, EFAULT for an unmapped stack range).
+-            return Err(io::Error::from_raw_os_error(result as i32));
+-        }
+-        Ok(Thread { tid: result as u32, stack })
++        let errno = match when_there_is_room(create, EAGAIN) {
++            Ok(tid) => return Ok(Thread { tid, stack }),
++            Err(errno) => errno,
++        };
++        // The thread was not created, so the kernel consumed nothing:
++        // reconstruct-and-drop the box (hermit's rule — the closure
++        // never ran and must not leak) and release the stack.
++        // SAFETY: `data` is exactly what `Box::into_raw` returned above.
++        unsafe {
++            drop(Box::from_raw(ptr::with_exposed_provenance_mut::<ThreadInit>(data as usize)))
++        };
++        // SAFETY: the stack from above, on which no thread was started; there
++        // is no `Thread` that could release it.
++        unsafe { stack.release() };
++        // Fail-closed errno mapping: the kernel's own negative value,
++        // decoded by D2's `sys/io/error` backend (EAGAIN without memory for
++        // its kernel stack, EINVAL for a malformed argument, EFAULT for an
++        // unmapped stack range).
++        Err(io::Error::from_raw_os_error(errno as i32))
+     }
+ 
+     /// Waits for the thread to exit, reaps it exactly once, and releases

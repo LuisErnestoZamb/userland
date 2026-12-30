@@ -4,7 +4,8 @@
 //!
 //! The fake below is a literal, bounded transcription of the live policy. It
 //! uses a page-aligned host arena only to make returned pointers dereferenceable;
-//! its offset is the same never-retreating high-water mark as the kernel's.
+//! a mapping goes to the same place in it as in the kernel's window: the lowest
+//! one that is large enough, with an unmapped page below.
 
 use std::alloc::Layout;
 use std::os::unix::process::ExitStatusExt;
@@ -43,7 +44,7 @@ const STD_RESERVED_VMAS: usize = LOADER_VMAS + SURFACE_VMAS;
 /// few let a test use them up.
 const MAX_LIVE_PAGES: usize = 128;
 
-/// The fake's cumulative window. It is smaller than the kernel's, which is
+/// The fake's window. It is smaller than the kernel's, which is
 /// nearly the whole user region, so that a test can use it up.
 const MAX_WINDOW_SPAN: usize = 1024 * PAGE_SIZE;
 
@@ -113,7 +114,9 @@ impl Mapping {
 struct Snapshot {
     live_pages: usize,
     live_vmas: usize,
-    next: usize,
+    /// The end of the highest mapping there ever was, from the window's start.
+    highest: usize,
+    /// The bytes of all the mappings there ever were.
     cumulative_bytes: usize,
     peak_live_pages: usize,
     peak_live_vmas: usize,
@@ -126,7 +129,7 @@ struct Snapshot {
 
 struct FakeKernel {
     regions: [Mapping; MAX_LIVE_VMAS],
-    next: usize,
+    highest: usize,
     live_pages: usize,
     live_vmas: usize,
     cumulative_bytes: usize,
@@ -145,7 +148,7 @@ impl FakeKernel {
     const fn new() -> Self {
         Self {
             regions: [Mapping::EMPTY; MAX_LIVE_VMAS],
-            next: 0,
+            highest: 0,
             live_pages: 0,
             live_vmas: 0,
             cumulative_bytes: 0,
@@ -189,7 +192,7 @@ impl FakeKernel {
         Snapshot {
             live_pages: self.live_pages,
             live_vmas: self.live_vmas,
-            next: self.next,
+            highest: self.highest,
             cumulative_bytes: self.cumulative_bytes,
             peak_live_pages: self.peak_live_pages,
             peak_live_vmas: self.peak_live_vmas,
@@ -221,8 +224,28 @@ impl FakeKernel {
         Ok((mapped_len, pages))
     }
 
-    /// mmpolicy/src/lib.rs:1199-1232 (`VmaSet::plan`) and :1243-1288
-    /// (`reserve`): free VMA, free memory, then the one-way window.
+    /// `VmaSet::lowest_gap`: the lowest place with a free page below it and below
+    /// the next mapping.
+    fn lowest_gap(&self, len: usize) -> Option<usize> {
+        let start = arena_ptr() as usize;
+        let mut live: Vec<(usize, usize)> = self
+            .regions
+            .iter()
+            .filter(|region| region.live && region.anonymous)
+            .map(|region| (region.base - start, region.mapped_len))
+            .collect();
+        live.sort_unstable();
+        let mut offset = PAGE_SIZE;
+        for (other, other_len) in live {
+            if offset + len + PAGE_SIZE <= other {
+                break;
+            }
+            offset = other + other_len + PAGE_SIZE;
+        }
+        (offset + len <= MAX_WINDOW_SPAN).then_some(offset)
+    }
+
+    /// `VmaSet::plan` and `reserve` of mmpolicy: free VMA, free memory, then a place in the window.
     fn mmap(&mut self, requested: usize) -> i64 {
         self.mmap_calls += 1;
         self.last_mmap_request = requested;
@@ -242,18 +265,15 @@ impl FakeKernel {
         if new_live_pages > MAX_LIVE_PAGES {
             return self.refuse(-12);
         }
-        let Some(end) = self.next.checked_add(mapped_len) else {
+        let Some(offset) = self.lowest_gap(mapped_len) else {
             return self.refuse(-12);
         };
-        if end > MAX_WINDOW_SPAN {
-            return self.refuse(-12);
-        }
 
-        // SAFETY: `next` and `end` were checked against the arena span; the
-        // aligned static arena makes this a valid, page-aligned host pointer.
-        let base = unsafe { arena_ptr().add(self.next) } as usize;
+        // SAFETY: the gap is inside the arena; the aligned static arena makes
+        // this a valid, page-aligned host pointer.
+        let base = unsafe { arena_ptr().add(offset) } as usize;
         // SAFETY: the new range lies inside ARENA and no live mapping aliases
-        // it (the high-water mark never retreats); mmap returns zeroed pages.
+        // it (`lowest_gap`); mmap returns zeroed pages.
         unsafe { ptr::write_bytes(base as *mut u8, 0, mapped_len) };
         self.regions[index] = Mapping {
             base,
@@ -263,8 +283,8 @@ impl FakeKernel {
             live: true,
             anonymous: true,
         };
-        self.next = end;
-        self.cumulative_bytes = end;
+        self.highest = self.highest.max(offset + mapped_len);
+        self.cumulative_bytes += mapped_len;
         self.live_pages = new_live_pages;
         self.live_vmas += 1;
         self.peak_live_pages = self.peak_live_pages.max(self.live_pages);
@@ -273,9 +293,8 @@ impl FakeKernel {
         base as i64
     }
 
-    /// mmpolicy/src/lib.rs:641-651 (`UnmapRequest::new`) and :1291-1327
-    /// (`find_release`/`release`): exact base + requested + mapped length,
-    /// then clear the slot without moving the high-water mark.
+    /// mmpolicy's `UnmapRequest::new`, `find_release` and `release`: exact base + requested + mapped length,
+    /// then clear the slot, which frees its addresses.
     fn munmap(&mut self, address: usize, requested: usize) -> i64 {
         self.munmap_calls += 1;
         self.last_munmap_request = requested;
@@ -640,8 +659,8 @@ fn more_live_pieces_than_mappings() {
     );
 }
 
-/// Issue #78, R1: addresses are not reused by the kernel, so one mapping per
-/// allocation stopped at 1024 one-page cycles even with everything released.
+/// Issue #78, R1: allocating and releasing again costs neither a system call nor
+/// a new address.
 #[test]
 fn churn_does_not_spend_the_window() {
     let _serial = serial();
@@ -662,10 +681,10 @@ fn churn_does_not_spend_the_window() {
         }
         let after = snapshot();
         assert_eq!(after.mmap_calls, warm.mmap_calls, "size {size}");
-        assert_eq!(after.next, warm.next, "size {size}");
+        assert_eq!(after.highest, warm.highest, "size {size}");
         println!(
             "CHURN size={size} cycles={cycles} window_pages={}",
-            after.next / PAGE_SIZE
+            after.highest / PAGE_SIZE
         );
     }
 }
@@ -691,17 +710,20 @@ fn freed_neighbours_merge_in_any_order() {
         dealloc(*pointer, small);
     }
     let before = snapshot();
-    // It only fits if the blocks of three chunks are one block again.
-    let whole = layout(chunks * pal::CHUNK_LEN, 16);
-    assert!(whole.size() <= pal::ARENA_MAX);
-    let pointer = alloc(whole);
-    assert!(!pointer.is_null());
+    // They only fit if the pieces of each chunk are one block again. Two chunks
+    // never are: the kernel leaves a page between mappings.
+    let whole = layout(pal::CHUNK_LEN, 16);
+    let blocks = [(); 4].map(|()| alloc(whole));
+    assert_eq!(blocks.len(), chunks + 1);
+    assert!(blocks.iter().all(|block| !block.is_null()));
     assert_eq!(snapshot().mmap_calls, before.mmap_calls);
-    dealloc(pointer, whole);
+    for block in blocks {
+        dealloc(block, whole);
+    }
 }
 
 #[test]
-fn large_mappings_are_distinct_and_addresses_never_reused() {
+fn large_mappings_are_distinct_and_their_addresses_are_used_again() {
     let _serial = serial();
     reset();
     let layout = mapping_layout(LARGE_PAGES);
@@ -709,13 +731,16 @@ fn large_mappings_are_distinct_and_addresses_never_reused() {
     let second = alloc(layout);
     assert!(!first.is_null() && !second.is_null());
     assert_ne!(first, second);
-    let old_next = snapshot().next;
+    // The kernel's guard is between them.
+    assert!(second as usize > first as usize + layout.size());
+    let highest = snapshot().highest;
+    fill(first, layout.size());
+    fill(second, layout.size());
     dealloc(first, layout);
     let third = alloc(layout);
-    assert!(!third.is_null());
-    assert_ne!(third, first);
-    assert_ne!(third, second);
-    assert!(snapshot().next > old_next);
+    assert_eq!(third, first);
+    assert_filled(second, layout.size());
+    assert_eq!(snapshot().highest, highest);
     dealloc(second, layout);
     dealloc(third, layout);
     assert_eq!(snapshot().live_pages, 0);
@@ -854,7 +879,7 @@ fn realloc_failure_preserves_old_block_and_charge() {
         let after = snapshot();
         assert_eq!(after.live_pages, before.live_pages);
         assert_eq!(after.live_vmas, before.live_vmas);
-        assert_eq!(after.next, before.next);
+        assert_eq!(after.highest, before.highest);
         assert_eq!(after.last_errno, -12);
         dealloc(pointer, old);
     }
@@ -952,26 +977,26 @@ fn pages_run_out_before_mappings() {
     println!("ARENA_FULL pieces={pieces} vmas={}", full.live_vmas);
 }
 
-/// What is left of the old limit: a large allocation spends its addresses.
+/// Issue #66: large allocations cross the window many times, one after the other.
+/// It limits only those that are live at one time.
 #[test]
-fn window_is_the_cumulative_bound_of_large_mappings() {
+fn window_bounds_live_large_mappings_only() {
     let _serial = serial();
     reset_std();
     let layout = mapping_layout(LARGE_PAGES);
-    let cycles = MAX_WINDOW_SPAN / layout.size();
+    let cycles = 10 * MAX_WINDOW_SPAN / layout.size();
     for cycle in 0..cycles {
         let pointer = alloc(layout);
         assert!(!pointer.is_null(), "cycle {cycle}");
         dealloc(pointer, layout);
         assert_eq!(snapshot().live_pages, LOADER_PAGES);
     }
-    assert!(alloc(layout).is_null());
     let after = snapshot();
-    assert_eq!(after.last_errno, -12);
-    assert_eq!(after.live_pages, LOADER_PAGES);
+    assert!(after.cumulative_bytes > 9 * MAX_WINDOW_SPAN);
+    assert_eq!(after.highest, PAGE_SIZE + layout.size(), "one place for all");
     println!(
-        "WINDOW large_pages={LARGE_PAGES} cycles={cycles} errno={} next_mapping=null",
-        after.last_errno
+        "WINDOW large_pages={LARGE_PAGES} cycles={cycles} pages={}",
+        after.highest / PAGE_SIZE
     );
     println!(
         "WINDOW_PRECONDITION brk_end={BRK_END:#x} stack_base={STACK_BASE:#x} user_end={USER_END:#x} window={MAX_WINDOW_SPAN} holds=true"

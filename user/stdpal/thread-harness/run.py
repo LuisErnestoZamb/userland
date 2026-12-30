@@ -7,14 +7,14 @@ Run from user/stdpal/:
 
 The generated rust-src tree and all binaries/logs stay under target/. The
 tracked patches are never edited by the mutation sweep; the fake kernel
-lives in `harness.rs`, so its four kernel-layer mutations edit that file
+lives in `harness.rs`, so its five kernel-layer mutations edit that file
 temporarily and restore it — same restore-and-verify discipline, one extra
 restored path.
 
 Gates: the patch series prepares, the harness compiles with
-`-D warnings`, 25 tests pass, and each of the fourteen required mutations turns
+`-D warnings`, 27 tests pass, and each of the fifteen required mutations turns
 the suite red for its named witness. The thread/futex/yield/clock numbers
-and the per-process thread cap are re-read from the live kernel sources on
+and the per-process mapping cap are re-read from the live kernel sources on
 every run and pinned against the backends' own constants, and the seam's
 `in("rdx") a3` / `in("r10") a4` lines (the real trampoline the harness
 cannot execute) are source-pinned the same way — a drift on either side
@@ -37,6 +37,7 @@ REPO = STDPAL.parent.parent
 KERNEL_REPO = Path(os.environ.get("REEMPLAZO_KERNEL_REPO") or (REPO.parent / "reemplazo"))
 KERNEL_THREAD = KERNEL_REPO / "kernel/src/userland/thread.rs"
 KERNEL_SYSCALL = KERNEL_REPO / "kernel/src/userland/syscall.rs"
+MMPOLICY = KERNEL_REPO / "mmpolicy/src/lib.rs"
 OUT = STDPAL / "target" / "thread-harness"
 LOGS = OUT / "logs"
 TREE = STDPAL / "target/stdpal/rust-src/library"
@@ -46,7 +47,7 @@ SEAM = TREE / "std/src/sys/reemplazo.rs"
 KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 HARNESS = STDPAL / "thread-harness/harness.rs"
 
-EXPECTED_TESTS = "test result: ok. 25 passed;"
+EXPECTED_TESTS = "test result: ok. 27 passed;"
 
 
 def run(
@@ -118,13 +119,20 @@ def generate_caps() -> dict[str, int]:
         "NR_TLS_SET",
         "NR_FUTEX_WAIT",
         "NR_FUTEX_WAKE",
-        "MAX_THREADS_PER_PROC",
     ):
         value, line = source_int(thread, name)
         caps[name] = value
-        # The cap is a `usize` in both the kernel and the fake's comparisons.
-        kind = "usize" if name == "MAX_THREADS_PER_PROC" else "u64"
-        lines.append(f"const {name}: {kind} = {value}; // kernel/src/userland/thread.rs:{line}")
+        lines.append(f"const {name}: u64 = {value}; // kernel/src/userland/thread.rs:{line}")
+    # Issue #66: memory limits the threads of a process, and no number does.
+    if "MAX_THREADS" in thread:
+        raise RuntimeError("the kernel has a maximum of threads again")
+    policy = MMPOLICY.read_text(encoding="utf-8")
+    value, line = source_int(policy, "MAX_LIVE_VMAS")
+    caps["MAX_LIVE_VMAS"] = value
+    lines.append(f"const MAX_LIVE_VMAS: usize = {value}; // mmpolicy/src/lib.rs:{line}")
+    # The guard below each stack is the kernel's, and the fake has it too.
+    if policy.count("pub const MAPPING_GUARD_BYTES: u64 = PAGE_SIZE;") != 1:
+        raise RuntimeError("mmpolicy does not keep one page below each mapping")
     for name in ("NR_YIELD", "NR_MMAP", "NR_MUNMAP", "NR_CLOCK_MONOTONIC", "NR_CLOCK_SLEEP", "MAX_SLEEP_NS"):
         value, line = source_int(syscall, name)
         caps[name] = value
@@ -148,8 +156,6 @@ def generate_caps() -> dict[str, int]:
     for name, value in expected.items():
         if caps[name] != value:
             raise RuntimeError(f"kernel {name} = {caps[name]}, expected {value} (D-15)")
-    if caps["MAX_THREADS_PER_PROC"] < 2:
-        raise RuntimeError("MAX_THREADS_PER_PROC must allow at least one sibling")
 
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "caps.rs").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -283,9 +289,9 @@ JOIN_WAIT_BLOCK = """            if fake.threads.get(&tid).is_some_and(|t| t.sta
 def mutations(
     thread_source: str, futex_source: str, harness_source: str, nr_clock_monotonic: int
 ) -> list[tuple[str, Path, str, str]]:
-    """The fourteen mutations, each with its named witness test.
+    """The fifteen mutations, each with its named witness test.
 
-    Ten mutate the generated backends (the `std` side), four mutate the
+    Ten mutate the generated backends (the `std` side), five mutate the
     fake kernel in `harness.rs` (the kernel-model side — in a host harness
     the model *is* the kernel, so packet 41's kernel-layer mutations land
     there).
@@ -332,24 +338,25 @@ def mutations(
     )
     running_stack_is_freed = replace_once(
         thread_source,
-        "                unsafe { keep(note) };\n",
-        "                unsafe { stack.release() };\n",
+        "            0 => unsafe { keep(note) },\n",
+        "            0 => unsafe { stack.release() },\n",
     )
     spawn_does_not_wait = replace_once(
-        thread_source, "const PLACE_TRIES: u32 = 10;", "const PLACE_TRIES: u32 = 0;"
+        thread_source, "const ROOM_TRIES: u32 = 10;", "const ROOM_TRIES: u32 = 0;"
     )
-    guard_stays_mapped = replace_once(
+    spawn_does_not_wait_for_a_stack = replace_once(
+        thread_source, "when_there_is_room(mapped, i64::from(ENOMEM))", "mapped()"
+    )
+    stack_without_tls_block = replace_once(
+        thread_source, "?.checked_add(TLS_BLOCK)?;", "?.max(MIN_STACK + TLS_BLOCK);"
+    )
+    joined_stack_leaks = replace_once(
         thread_source,
-        "            unsafe { unmap(guard, GUARD_LEN) };\n",
-        "",
+        "        unsafe { this.stack.release() };\n",
+        "        let _ = this.stack;\n",
     )
-    guard_is_not_checked = replace_once(
-        thread_source, "            if base.addr() == guard.addr() + GUARD_LEN {", "            if true {"
-    )
-    no_spares = replace_once(
-        thread_source,
-        "const SPARE_MAX: usize = 24 * PAGE_SIZE;",
-        "const SPARE_MAX: usize = 0;",
+    no_guard = replace_once(
+        harness_source, "    const GUARD: usize = PAGE;\n", "    const GUARD: usize = 0;\n"
     )
     detached_keeps_its_place = replace_once(
         harness_source, "                t.reaped = t.detached;\n", ""
@@ -375,12 +382,14 @@ def mutations(
          "a_running_detached_thread_keeps_its_stack_and_its_place"),
         ("spawn_does_not_wait_for_a_place", THREAD_PAL, spawn_does_not_wait,
          "a_scope_without_joins_can_be_repeated"),
-        ("guard_stays_mapped", THREAD_PAL, guard_stays_mapped,
+        ("spawn_does_not_wait_for_a_stack", THREAD_PAL, spawn_does_not_wait_for_a_stack,
+         "a_spawn_waits_for_the_stack_of_a_detached_thread"),
+        ("stack_has_no_place_for_its_tls_block", THREAD_PAL, stack_without_tls_block,
          "nothing_is_mapped_below_a_stack"),
-        ("guard_is_not_checked", THREAD_PAL, guard_is_not_checked,
-         "a_mapping_of_another_thread_is_not_taken_for_the_guard"),
-        ("stacks_are_not_used_again", THREAD_PAL, no_spares,
+        ("joined_stack_is_never_freed", THREAD_PAL, joined_stack_leaks,
          "stacks_of_ended_threads_are_used_again"),
+        ("kernel_leaves_no_guard", HARNESS, no_guard,
+         "nothing_is_mapped_below_a_stack"),
         ("detached_thread_keeps_its_place", HARNESS, detached_keeps_its_place,
          "thread_detach_contract"),
     ]
@@ -419,7 +428,7 @@ def main() -> int:
         print(main_result.stdout, end="", flush=True)
         if EXPECTED_TESTS not in main_result.stdout:
             raise RuntimeError(
-                f"main harness did not run exactly 25 passing tests; see {LOGS / 'tests.log'}"
+                f"main harness did not run exactly 27 passing tests; see {LOGS / 'tests.log'}"
             )
 
         for name, path, mutated, test_name in mutation_cases:
@@ -459,7 +468,7 @@ def main() -> int:
     if HARNESS.read_text(encoding="utf-8") != original_harness:
         raise RuntimeError("harness was not restored after the mutation sweep")
     print(
-        f"THREAD_HARNESS_OK tests=25 mutations={len(mutation_cases)} survivors=0"
+        f"THREAD_HARNESS_OK tests=27 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 
