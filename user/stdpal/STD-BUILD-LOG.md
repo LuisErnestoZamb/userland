@@ -24,23 +24,19 @@ cargo -Zjson-target-spec build --release \
 | S1 (stdio + TLS destructor path) | 0 → **0** | `sys/stdio/reemplazo` + the seam's `reemplazo_syscall3`, the `run_dtors` walk and `sys/exit`'s arm (patch `0008`); proved by `stdio-harness/` (13 tests, 8 mutations) | — |
 | D6 + UAL-8 (threads/futex/sync, `singlethread` removed) | 0 → **0** | `sys/thread/reemplazo` (52–54) + `sys/sync/futex/reemplazo` (56/57) + the five sync dispatch arms + the seam's `reemplazo_syscall4` (patch `0007`), **with the `singlethread` flag gone from the target JSON** — the removal is what makes the sync `no_threads` fallbacks and the `os` TLS arm compile; proved by `thread-harness/` (14 tests, 6 mutations) | — |
 | Issue #2 (per-thread key-TLS) | 0 → **0** | patch `0003`'s key backend now keeps one value table per thread at the kernel-published `IA32_FS_BASE` (main table published with `tls_set` 55), and `0007`'s `Thread::new` zeroes the block and calls `key::thread_create_begin`; `0008`'s `run_dtors` walks only the calling thread's table. Proved by `thread-harness/`'s `per_thread_keys_let_a_second_identity_set_current` (15 tests, 6 mutations) | — |
-| S1 (entropy, args, fs) | 0 → **0** | patches `0009` and `0010`; proved on the host by `d5b-harness/` (10 tests) and the link gate. The ring-3 run is pending | — |
+| S1 (entropy, args, fs) | 0 → **0** | patches `0009` and `0010`; proved by `d5b-harness/` and in ring 3 | `108beaa` |
+| S1 (arena allocator) | 0 → **0** | patch `0011`; proved by `alloc-harness/` and in ring 3 | `5925069` |
+| S1 (error kinds, directories, `create_new`) | 0 → **0** | patches `0012` and `0013`; proved by `d5b-harness/`, and the directories and `create_new` in ring 3 | `17f032a` + `a58ecb3` |
+| S2 (futex timeout, detach, stack guard) | 0 → **0** | patches `0014`, `0015` and `0016`; proved by `thread-harness/` and in ring 3 | `038016d` + `21d6cba` + `731b0af` |
 
-**Current count: 0** (a `std`-linked binary compiles and links, **with
-`target_has_threads` present** — the `singlethread` staging flag was removed
-in the D6 commit). The clock backends (**D5a**, patch `0006`), the stdio +
-TLS-destructor halves (patch `0008`) and the thread/futex/sync backends
-(patch `0007`) are in — `print!`/`eprintln!`, `thread_local!` destructors
-(including the spawned-thread walk), `Mutex`/`Condvar`/`RwLock`/`Once`/
-`Parker` and `std::thread`'s backend all have real implementations.
-Remaining gates before a `std`-linked binary is verified in ring 3: the `rt`
-startup contract and the ring-3 lane proof itself —
-see `docs/std-port-plan.md` and the stage table in
-`docs/agent-briefs/README.md`. The key-TLS identity question is settled by
-issue #2 (option (a), per-thread tables; see `PATCHING.md`): a spawned
-thread's `CURRENT`/`ID` are its own, so `ThreadInit::init`'s `set_current`
-accepts the second identity. Ring-3 execution of the two-thread proof
-remains the operator's `smoke-user` lane.
+The test counts in a row are those of its commit. Today's are in `README.md`,
+section 3: 25 tests and 14 mutations for `thread-harness/`, for example.
+
+**Current count: 0**, with `target_has_threads` present. A `std`-linked binary
+also runs in ring 3: `cargo xtask smoke-user` boots `examples/std-smoke.rs` in
+QEMU, up to `STD_LINKED_EXIT_OK`. Upstream's `rt` startup is still missing, so
+the examples enter at `main`. `README.md`, section 4, lists what else is not
+proven.
 
 **Hash methods:** every digest quoted in the historical log is re-derivable
 from the vendored `rust-src` under `user/stdpal/target/stdpal/` (regenerable by

@@ -75,10 +75,10 @@ directory or in the kernel constants that the harnesses read.
 |---|---|---|
 | `stdsrc` | the patched `rust-src` is reproducible | `STDSRC_REPRO_OK digest=…` |
 | `link` | the std example links; the gate refuses the empty image; no instruction after x86-64-v1 | `LINK_HARNESS_OK … husk=reject isa=ok` |
-| `alloc` | the allocator | `ALLOC_HARNESS_OK tests=25 mutations=15 survivors=0` |
+| `alloc` | the allocator | `ALLOC_HARNESS_OK tests=26 mutations=15 survivors=0` |
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=13 mutations=8 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
-| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=13` |
+| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=17` |
 | `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=25 mutations=14 survivors=0` |
 
 To run one alone, from this directory: `python3 <step>-harness/run.py`. It
@@ -105,20 +105,19 @@ overflows a stack on purpose.
 ## 4. Status
 
 `std` runs in ring 3 under QEMU: the `smoke-user` lane passed on the lanes VM
-with the markers above, except `STD_SYNC_OK` (reemplazo issue #78, S1). Not proven, or missing:
+with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 
 - any run on real hardware;
 - upstream's `rt` startup: the examples are `#![no_main]` and enter at `main`;
-- `create_dir`, `remove_dir` and `create_new` in ring 3: `std-smoke` checks them
-  before `STD_LINKED_FS_OK`, but the lane has not run since they were added;
-- `Mutex`, `Condvar`, `RwLock`, `Once`, `OnceLock`, `mpsc`, named threads, a
-  child's TLS destructor, threads that nobody joins (also those of
-  `thread::scope`), and the end of a process that overflows a thread's stack, in ring 3: `std-smoke` checks them before `STD_SYNC_OK`, but the lane has not run since they were added;
+- that the arena's cycles cross the whole address window in ring 3: `std-smoke`
+  does it before `STD_ALLOC_ARENA_OK`, but the lane has not run since the cycles
+  were raised for the window of 1006 MiB;
+- `Barrier` in ring 3;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
 - `std::process` and `std::net`, which have no backend here;
 - many allocations over 96 KiB: each takes a mapping of its own, and the
-  kernel does not reuse the 4 MiB of addresses.
+  kernel does not reuse the 1006 MiB of addresses.
 
 The open work is in issue #78.
 

@@ -15,7 +15,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0007-std-threads-reemplazo-s2.patch` | the S2 thread/futex/sync backends (**D6 + UAL-8**): the full `sys/thread/reemplazo` (`Thread`/`Thread::new`/`join`/entry trampoline/`available_parallelism`/`yield_now` over syscalls 52–54, `sleep` kept, and `Thread::new` zeroing each thread's TLS block and calling `key::thread_create_begin`), the new `sys/sync/futex/reemplazo.rs` over 56/57, the `target_os = "reemplazo"` arms selecting the shared futex `Mutex`/`Condvar`/`RwLock`/`Once`/`Parker`, and — because `thread_create` needs a fourth register (`tls` in `r10`) — the seam's `reemplazo_syscall4` (still one `int 0x80`, one harness extern). The `singlethread` removal itself is a tracked-file edit in the same commit, not a patch |
 | `patches/0008-std-stdio-tls-reemplazo-s1.patch` | the seam's **three-register** form `reemplazo_syscall3` (still one `int 0x80`, one harness extern — `write`/`read` carry the length in `rdx`), the `target_os = "reemplazo"` arm and `sys/stdio/reemplazo.rs` backend (S1's console `stdin`/`stdout`/`stderr` over syscalls 0/4), `run_dtors` — the TLS-destructor walk `0003` deferred to UAL-8, now walking the **calling thread's** table only (issue #2) — with its `pub(crate)` re-export, and `sys/exit`'s reemplazo arm (the walk's process-exit caller, kernel exit 1) |
 | `patches/0009-std-random-args-reemplazo-s1.patch` | `sys/random/reemplazo.rs` now draws from `random_bytes` (45), so `HashMap` seeds are real, and `sys/args/reemplazo.rs` reads the `proc_args` record (50) |
-| `patches/0010-std-fs-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/fs` and its backend over 10–15 and 46–49. What the kernel does not offer (links, times, locks, duplicate, sync, a working directory) is `Unsupported`; so were mkdir, rmdir and exclusive create until `0013`. `env` and `paths` stay on upstream's `unsupported` arm: the kernel carries no environment and no working directory. `python3 d5b-harness/run.py` is the host proof of both patches |
+| `patches/0010-std-fs-reemplazo-s1.patch` | the `target_os = "reemplazo"` arm of `sys/fs` and its backend over 10–15 and 46–49. What the kernel does not offer (links, times, locks, duplicate, sync, a working directory) is `Unsupported`, and so were `create_dir`, `remove_dir` and `create_new` until `0013`. `env` and `paths` stay on upstream's `unsupported` arm: the kernel carries no environment and no working directory. `python3 d5b-harness/run.py` is the host proof of both patches |
 | `patches/0011-std-alloc-arena-reemplazo-s1.patch` | `sys/alloc/reemplazo` with an arena and a free list instead of one mapping per allocation (issue #78, S1), locked with the futex calls 56/57 |
 | `patches/0012-std-io-error-exec-reemplazo-s1.patch` | `EIO`, `E2BIG` and `ENOEXEC` in `sys/io/error/reemplazo.rs`, with the kinds of upstream's `sys/io/error/unix.rs` (issue #78, S1): `InputOutputError`, `ArgumentListTooLong`, and `Uncategorized` for `ENOEXEC`, which upstream does not map. `python3 d5b-harness/run.py` is the host proof |
 | `patches/0013-std-fs-dirs-excl-reemplazo-s1.patch` | `create_dir` and `remove_dir` over 91 and 92, and `create_new` over `open`'s `O_EXCL` (issue #78, S1), with `EEXIST`, `ENOTDIR` and `ENOTEMPTY` as `AlreadyExists`, `NotADirectory` and `DirectoryNotEmpty`. `remove_dir_all`, `canonicalize`, file times and `sync_all` stay `Unsupported`. `python3 d5b-harness/run.py` is the host proof |
@@ -44,9 +44,23 @@ exactly the procedure this file forecast ("if `0007` edits the seam … `0008`
 fails to apply loudly at prepare time and is regenerated against it") — and its
 seam hunks moved into `0007`; `0008`'s upstream file set is now the **five**
 files `sys/exit.rs`, `sys/stdio/mod.rs`, `sys/stdio/reemplazo.rs` (new),
-`sys/thread_local/mod.rs` and `sys/thread_local/key/reemplazo.rs`. The series
-grows one patch per `std`-port slice; the preparer itself never changed to
-accommodate it.
+`sys/thread_local/mod.rs` and `sys/thread_local/key/reemplazo.rs`.
+
+The later patches also build on earlier ones, so a change to an early patch can
+make a later one fail to apply:
+
+| Patch | Edits what these created |
+|---|---|
+| `0009` | `sys/random/reemplazo.rs` (`0004`) |
+| `0011` | `sys/alloc/reemplazo.rs` (`0001`, `0005`, `0006`) |
+| `0012` | `sys/io/error/reemplazo.rs` (`0002`) |
+| `0013` | `sys/fs/reemplazo.rs` (`0010`) and `sys/io/error/reemplazo.rs` |
+| `0014` | `sys/sync/futex/reemplazo.rs` (`0007`) |
+| `0015` | `sys/thread/reemplazo.rs` (`0006`, `0007`) |
+| `0016` | `sys/thread/reemplazo.rs`, and a comment in `sys/alloc/reemplazo.rs` |
+
+The series grows one patch per `std`-port slice; the preparer itself never
+changed to accommodate it.
 
 **Issue #2 — the key-TLS identity choice is (a), per-thread tables.** With
 `0007` landed, `std::thread::spawn` aborted inside `ThreadInit::init` because
@@ -257,17 +271,18 @@ answer to the STOP was to delete the script instead of repointing it. Its
 question and its observed result are quoted above; nothing else called it.
 
 The allocator's compile-only state now exists only as the `0001` patch's S0
-baseline: applying `0005` replaces it with one mapping per nonzero allocation, and `0011`
-replaces that with two kinds. Up to 96 KiB an allocation is a block of the
-arena: mappings of 32 KiB or more that are never unmapped, with one free list
-in address order that merges neighbours, so releasing and allocating again
+baseline: applying `0005` replaces it with one mapping per nonzero allocation,
+and `0011` replaces that with two kinds. Up to 96 KiB an allocation is a block
+of the arena: mappings of 32 KiB or more that are never unmapped, with one free
+list in address order that merges neighbours, so releasing and allocating again
 spends neither mappings nor addresses. Above 96 KiB it is a mapping of its own,
 with `page_round(layout.size())` for both `mmap` and `munmap`; the kernel does
-not reuse its addresses, so these still add up against the 4 MiB window. Layout
-alignments through 4096 are served and larger ones return null. An invalid
-release aborts without unwinding. `realloc` resizes an arena block in place when
-the space after it allows, and otherwise allocates, copies and releases. This is
-a host-proved allocator plus a link proof, not a ring-3 runtime claim.
+not reuse its addresses, so these still add up against the window of 1006 MiB
+(`mmpolicy::MAX_WINDOW_SPAN`). Layout alignments through 4096 are served and
+larger ones return null. An invalid release aborts without unwinding. `realloc`
+resizes an arena block in place when the space after it allows, and otherwise
+allocates, copies and releases. `std-smoke` runs it in ring 3: its cycles add
+up to more than the window.
 
 The committed D4 regression harness is deliberately **not** part of
 `cargo xtask check`, because it needs the pinned nightly's generated `rust-src`.
