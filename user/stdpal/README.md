@@ -94,8 +94,8 @@ in this order:
 STD_LINKED_FORMAT_OK  STD_LINKED_ALLOC_OK  STD_LINKED_FS_OK
 STD_LINKED_THREAD_OK  STD_LINKED_TIME_OK   STD_ALLOC_ARENA_OK
 STD_STDERR_OK         STD_HASHMAP_OK       STD_STDIN_WAITING
-STD_STDIN_OK          STD_ARGS_OK          STD_LINKED_EXIT_OK
-USER_RETURN_OK
+STD_STDIN_OK          STD_ARGS_OK          STD_SYNC_OK
+STD_LINKED_EXIT_OK    USER_RETURN_OK
 ```
 
 A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails.
@@ -103,12 +103,15 @@ A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails.
 ## 4. Status
 
 `std` runs in ring 3 under QEMU: the `smoke-user` lane passed on the lanes VM
-with the markers above (reemplazo issue #78, S1). Not proven, or missing:
+with the markers above, except `STD_SYNC_OK` (reemplazo issue #78, S1). Not proven, or missing:
 
 - any run on real hardware;
 - upstream's `rt` startup: the examples are `#![no_main]` and enter at `main`;
 - `create_dir`, `remove_dir` and `create_new` in ring 3: `std-smoke` checks them
   before `STD_LINKED_FS_OK`, but the lane has not run since they were added;
+- `Mutex`, `Condvar`, `RwLock`, `Once`, `OnceLock`, `mpsc`, named threads and a
+  child's TLS destructor in ring 3: `std-smoke` checks them before
+  `STD_SYNC_OK`, but the lane has not run since they were added;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
 - `std::process` and `std::net`, which have no backend here;

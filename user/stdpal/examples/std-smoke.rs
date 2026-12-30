@@ -31,7 +31,11 @@
 //! 10. `STD_ARGS_OK` — this program starts itself again (`spawn_path`, 61) with
 //!     arguments; the second process compares what `std::env::args` gives it
 //!     and reports through its exit status;
-//! 11. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
+//! 11. `STD_SYNC_OK` — `Mutex`, `Condvar`, `RwLock`, `Once`, `OnceLock` and
+//!     `mpsc` between threads (futex, 56 and 57), the upper limit of
+//!     `recv_timeout` (patch `0014`), a thread with a name and a stack size of
+//!     its own, and the destructor of a child's `thread_local!`;
+//! 12. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
 //!    and the process leaves through std's real exit path (patch `0008`'s
 //!    TLS-destructor walk, then kernel exit syscall 1), which the kernel
 //!    answers with `USER_RETURN_OK`.
@@ -50,6 +54,10 @@ use std::hint::black_box;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::random::{Rng as _, SystemRng};
 use std::string::String;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Condvar, LockResult, Mutex, Once, OnceLock, RwLock, TryLockError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 use std::vec::Vec;
 
@@ -323,6 +331,278 @@ fn run_self_with_arguments() -> i64 {
     }
 }
 
+/// Half the default, so that three children fit well inside the process's pages.
+const CHILD_STACK: usize = 32 * 1024;
+
+fn child<T: Send + 'static>(case: &str, run: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    thread::Builder::new()
+        .stack_size(CHILD_STACK)
+        .spawn(run)
+        .unwrap_or_else(|e| fail(&format!("{case}: spawn: {e}")))
+}
+
+/// Join with a limit, so that a lost wake-up fails with the name of its case.
+fn finish<T>(case: &str, handle: JoinHandle<T>) -> T {
+    let start = Instant::now();
+    while !handle.is_finished() {
+        if start.elapsed() >= ANSWER_LIMIT {
+            fail(&format!("{case}: a child did not end"));
+        }
+        thread::sleep(POLL);
+    }
+    handle
+        .join()
+        .unwrap_or_else(|_| fail(&format!("{case}: join")))
+}
+
+fn locked<G>(result: LockResult<G>) -> G {
+    result.unwrap_or_else(|_| fail("sync poisoned lock"))
+}
+
+const CHILDREN: u32 = 3;
+const INCREMENTS: u32 = 500;
+
+fn mutex() {
+    static COUNTER: Mutex<u32> = Mutex::new(0);
+    // Held while the children start, so that each of them has to wait for it.
+    let held = locked(COUNTER.lock());
+    let children = [(); CHILDREN as usize].map(|()| {
+        child("mutex", || {
+            for round in 0..INCREMENTS {
+                let mut counter = locked(COUNTER.lock());
+                let before = *counter;
+                // Let the others run between the read and the write: without
+                // exclusion they would lose increments.
+                if round % 8 == 0 {
+                    thread::yield_now();
+                }
+                *counter = before + 1;
+            }
+        })
+    });
+    thread::sleep(POLL);
+    must(*held == 0, "mutex did not exclude the children");
+    drop(held);
+    for handle in children {
+        finish("mutex", handle);
+    }
+    must(
+        *locked(COUNTER.lock()) == CHILDREN * INCREMENTS,
+        "mutex total",
+    );
+}
+
+struct Gate {
+    waiting: bool,
+    open: bool,
+}
+
+fn condvar() {
+    static GATE: Mutex<Gate> = Mutex::new(Gate {
+        waiting: false,
+        open: false,
+    });
+    static OPENED: Condvar = Condvar::new();
+    let waiter = child("condvar", || {
+        let mut gate = locked(GATE.lock());
+        gate.waiting = true;
+        let mut wakes = 0;
+        while !gate.open {
+            gate = locked(OPENED.wait(gate));
+            wakes += 1;
+        }
+        wakes
+    });
+    // `waiting` can only be seen here once `wait` has released the mutex.
+    let start = Instant::now();
+    while !locked(GATE.lock()).waiting {
+        must(start.elapsed() < ANSWER_LIMIT, "condvar child never waited");
+        thread::sleep(POLL);
+    }
+    thread::sleep(POLL);
+    must(!waiter.is_finished(), "condvar did not wait");
+    locked(GATE.lock()).open = true;
+    OPENED.notify_one();
+    let wakes = finish("condvar", waiter);
+    must(wakes >= 1, "condvar predicate was true without a wait");
+}
+
+const WRITES: u32 = 200;
+
+fn rwlock() {
+    /// The second number is always twice the first, except inside a write.
+    static PAIR: RwLock<(u32, u32)> = RwLock::new((0, 0));
+    let held = locked(PAIR.read());
+    // It ends only if two readers can hold the lock at once.
+    let reader = child("rwlock second reader", || *locked(PAIR.read()));
+    must(
+        finish("rwlock second reader", reader) == (0, 0),
+        "rwlock first value",
+    );
+    must(
+        matches!(PAIR.try_write(), Err(TryLockError::WouldBlock)),
+        "rwlock writer beside a reader",
+    );
+
+    let writer = child("rwlock writer", || {
+        for _ in 0..WRITES {
+            let mut pair = locked(PAIR.write());
+            pair.0 += 1;
+            thread::yield_now();
+            pair.1 = pair.0 * 2;
+        }
+    });
+    let readers = [(); 2].map(|()| {
+        child("rwlock readers", || {
+            (0..WRITES).all(|_| {
+                let pair = locked(PAIR.read());
+                let first = pair.0;
+                thread::yield_now();
+                *pair == (first, first * 2)
+            })
+        })
+    });
+    thread::sleep(POLL);
+    must(*held == (0, 0), "rwlock did not exclude the writer");
+    drop(held);
+    finish("rwlock writer", writer);
+    for reader in readers {
+        must(finish("rwlock readers", reader), "rwlock torn value");
+    }
+    must(
+        *locked(PAIR.read()) == (WRITES, WRITES * 2),
+        "rwlock last value",
+    );
+}
+
+/// How long an initialization takes, so that the other thread arrives during it.
+const INIT_TIME: Duration = Duration::from_millis(50);
+
+fn once() {
+    static ONCE: Once = Once::new();
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let callers = [(); 2].map(|()| {
+        child("once", || {
+            ONCE.call_once(|| {
+                RUNS.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(INIT_TIME);
+                DONE.store(true, Ordering::Relaxed);
+            });
+            DONE.load(Ordering::Relaxed)
+        })
+    });
+    for caller in callers {
+        must(finish("once", caller), "once returned before the end");
+    }
+    must(RUNS.load(Ordering::Relaxed) == 1, "once runs");
+
+    static CELL: OnceLock<u32> = OnceLock::new();
+    static INITS: AtomicU32 = AtomicU32::new(0);
+    let callers = [10, 20].map(|own| {
+        child("once lock", move || {
+            *CELL.get_or_init(|| {
+                INITS.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(INIT_TIME);
+                own
+            })
+        })
+    });
+    let [first, second] = callers.map(|caller| finish("once lock", caller));
+    must(
+        first == second && CELL.get() == Some(&first),
+        "once lock value",
+    );
+    must(INITS.load(Ordering::Relaxed) == 1, "once lock runs");
+}
+
+const MESSAGES: u32 = 100;
+
+fn channel() {
+    let (sender, receiver) = mpsc::channel();
+    let producer = child("mpsc", move || {
+        (0..MESSAGES).all(|message| {
+            // The receiver finds the channel empty, and parks, more than once.
+            if message % 25 == 0 {
+                thread::sleep(POLL);
+            }
+            sender.send(message).is_ok()
+        })
+    });
+    // The iterator ends when the child drops the sender.
+    must(receiver.iter().eq(0..MESSAGES), "mpsc messages");
+    must(finish("mpsc", producer), "mpsc send");
+}
+
+const RECV_TIMEOUT: Duration = Duration::from_millis(100);
+/// Generous for a slow machine, and still far under the time since the start
+/// that an absolute deadline (before patch `0014`) added to the wait.
+const RECV_LIMIT: Duration = Duration::from_secs(2);
+
+fn channel_timeout() {
+    // The sender stays alive: without it the answer would be `Disconnected`.
+    let (_sender, receiver) = mpsc::channel::<u32>();
+    let start = Instant::now();
+    let answer = receiver.recv_timeout(RECV_TIMEOUT);
+    let waited = start.elapsed();
+    must(
+        answer == Err(RecvTimeoutError::Timeout),
+        "recv_timeout answer",
+    );
+    if waited < RECV_TIMEOUT || waited >= RECV_LIMIT {
+        fail(&format!("recv_timeout waited {waited:?}"));
+    }
+}
+
+const THREAD_NAME: &str = "std-worker";
+const BIG_STACK: usize = 80 * 1024;
+/// More than the whole default stack (64 KiB): if `stack_size` were ignored,
+/// this would overwrite the thread's own TLS block, where its name is found.
+const BIG_LOCAL: usize = 68 * 1024;
+
+fn named_thread() {
+    let worker = thread::Builder::new()
+        .name(THREAD_NAME.into())
+        .stack_size(BIG_STACK)
+        .spawn(|| {
+            let mut local = [0x5A_u8; BIG_LOCAL];
+            let intact = holds(black_box(&mut local), BIG_LOCAL, 0x5A);
+            intact && thread::current().name() == Some(THREAD_NAME)
+        })
+        .unwrap_or_else(|e| fail(&format!("named thread: spawn: {e}")));
+    must(
+        worker.thread().name() == Some(THREAD_NAME),
+        "named thread handle",
+    );
+    must(finish("named thread", worker), "named thread");
+}
+
+static DROPS: AtomicU32 = AtomicU32::new(0);
+
+struct CountsDrop;
+
+impl Drop for CountsDrop {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    static COUNTS_DROP: CountsDrop = const { CountsDrop };
+}
+
+fn tls_destructor() {
+    let worker = child("tls destructor", || {
+        COUNTS_DROP.with(|_| ());
+        DROPS.load(Ordering::Relaxed)
+    });
+    must(
+        finish("tls destructor", worker) == 0,
+        "tls destructor ran too early",
+    );
+    must(DROPS.load(Ordering::Relaxed) == 1, "tls destructor runs");
+}
+
 /// Fail loud: the lane greps for this exact prefix and turns it red.
 fn fail(case: &str) -> ! {
     println!("STD_SMOKE_FAIL: {case}");
@@ -452,7 +732,21 @@ pub extern "C" fn main() -> ! {
     }
     println!("STD_ARGS_OK count={}", ARGUMENTS.len());
 
-    // 11. exit status — every check above passed, so the status is 0.
+    // 11. synchronization between threads.
+    mutex();
+    condvar();
+    rwlock();
+    once();
+    channel();
+    channel_timeout();
+    named_thread();
+    tls_destructor();
+    println!(
+        "STD_SYNC_OK increments={} messages={MESSAGES}",
+        CHILDREN * INCREMENTS
+    );
+
+    // 12. exit status — every check above passed, so the status is 0.
     println!("STD_LINKED_EXIT_OK status=0");
     std::process::exit(0)
 }
