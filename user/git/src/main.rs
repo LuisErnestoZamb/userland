@@ -119,12 +119,6 @@ const REPLACEMENT_RESPONSE: &[u8] = concat!(
     "0000"
 )
 .as_bytes();
-/// Bottom of the child's stack, where `Spawn` writes the argv block
-/// (mirrors `spawn::ARGV_BASE`; 64 KiB stack since 1084504 — a kernel
-/// stack-size change must update this mirror).
-const ARGV_BASE: usize = 0x0000_0080_3fff_0100;
-const ARGV_STRINGS_OFF: usize = 0x60;
-const ARGV_PARENT_OFF: usize = 0x18;
 
 // Non-zero initial bytes keep every buffer in .data: an all-zero static
 // lands in .bss and rust-lld emits a second R|W PT_LOAD that the U1
@@ -287,43 +281,42 @@ fn handle_buf() -> &'static mut [u8; 8] {
 
 /// `argc == 0` in a process that was loaded but never spawned.
 fn argc() -> u64 {
-    // SAFETY: ARGV_BASE is inside the 16 KiB user-mapped stack page, 8-byte
+    // SAFETY: ARGV_BASE is in the last page of the mapped user stack, 8-byte
     // aligned; the loader zeroes every stack page before the first CPL3 entry.
-    unsafe { core::ptr::read_volatile(ARGV_BASE as *const u64) }
+    unsafe { core::ptr::read_volatile(sys::ARGV_BASE as *const u64) }
+}
+
+/// Is the argument whose address is at `offset` in the argv header `want`?
+fn argument_is(offset: usize, want: &[u8]) -> bool {
+    // SAFETY: as in `argc`; the header is four u64.
+    let at = unsafe { core::ptr::read_volatile((sys::ARGV_BASE + offset) as *const u64) } as usize;
+    // No such argument, or the process was never spawned.
+    if at == 0 {
+        return false;
+    }
+    let end = [0];
+    want.iter().chain(&end).enumerate().all(|(index, want)| {
+        // SAFETY: the kernel wrote this address, that of a string in the mapped
+        // stack with a NUL after it, and the comparison stops at the first byte
+        // that differs, so never beyond that NUL.
+        unsafe { core::ptr::read_volatile((at + index) as *const u8) == *want }
+    })
 }
 
 fn argv_is_echo() -> bool {
-    // SAFETY: same mapped stack page as `argc`; the kernel copied our own
-    // argv blob at ARGV_BASE + 0x60 and NUL-terminated it.
-    let mut at = ARGV_BASE + ARGV_STRINGS_OFF;
-    for want in b"echo" {
-        // SAFETY: bounded read inside the mapped argv block.
-        let got = unsafe { core::ptr::read_volatile(at as *const u8) };
-        if got != *want {
-            return false;
-        }
-        at += 1;
-    }
-    // SAFETY: see above; the terminator is the fifth byte of "echo\0".
-    unsafe { core::ptr::read_volatile(at as *const u8) == 0 }
+    argument_is(sys::ARGV_FIRST_OFF, b"echo")
 }
 
 fn argv_is_net() -> bool {
-    // SAFETY: argv[1] follows the NUL after "echo" inside the same mapped
-    // argv block; Spawn wrote the terminating NUL after all three bytes.
-    let at = ARGV_BASE + ARGV_STRINGS_OFF + 5;
-    unsafe {
-        core::ptr::read_volatile(at as *const u8) == b'N'
-            && core::ptr::read_volatile((at + 1) as *const u8) == b'E'
-            && core::ptr::read_volatile((at + 2) as *const u8) == b'T'
-            && core::ptr::read_volatile((at + 3) as *const u8) == 0
-    }
+    argument_is(sys::ARGV_SECOND_OFF, b"NET")
 }
 
 fn parent_pid() -> u32 {
-    // SAFETY: the kernel wrote the spawning pid at ARGV_BASE + 0x18 before
+    // SAFETY: the kernel wrote the spawning pid in the argv header before
     // publishing the child PCB; the page is mapped user-RW.
-    unsafe { core::ptr::read_volatile((ARGV_BASE + ARGV_PARENT_OFF) as *const u64) as u32 }
+    unsafe {
+        core::ptr::read_volatile((sys::ARGV_BASE + sys::ARGV_PARENT_OFF) as *const u64) as u32
+    }
 }
 
 fn die(what: &[u8]) -> ! {

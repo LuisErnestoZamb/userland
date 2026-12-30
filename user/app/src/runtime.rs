@@ -37,11 +37,6 @@ pub trait App {
     }
 }
 
-/// Bottom of the argv block that the kernel's spawn writes into the child's
-/// stack (`spawn::ARGV_BASE`, 64 KiB stack).
-const ARGV_BASE: usize = 0x0000_0080_3fff_0100;
-/// Where the spawning pid is in that block (`u64`).
-const ARGV_PARENT_OFF: usize = 0x18;
 /// How long the shell may take to send the first show.
 const START_MS: i64 = 10_000;
 /// A call of another program that blocks in the kernel stops the shell while
@@ -59,8 +54,8 @@ fn parent_pid() -> Option<u32> {
     #[allow(unsafe_code)]
     let (argc, parent) = unsafe {
         (
-            core::ptr::read_volatile(ARGV_BASE as *const u64),
-            core::ptr::read_volatile((ARGV_BASE + ARGV_PARENT_OFF) as *const u64),
+            core::ptr::read_volatile(sys::ARGV_BASE as *const u64),
+            core::ptr::read_volatile((sys::ARGV_BASE + sys::ARGV_PARENT_OFF) as *const u64),
         )
     };
     (argc != 0).then_some(parent as u32)

@@ -61,12 +61,6 @@ const READ_CAP: usize = 128;
 const MAX_POLLS: u32 = 200_000;
 const MAX_WAITS: u32 = 10_000;
 
-/// Mirrors `spawn::ARGV_BASE` (`USER_END − USER_STACK_SIZE + 0x100`, 64 KiB
-/// stack since 1084504): a kernel stack-size change must update this value.
-const ARGV_BASE: usize = 0x0000_0080_3fff_0100;
-/// `"pipe\0"` is five bytes, so argv[1] starts here.
-const ARGV_SECOND: usize = ARGV_BASE + 0x60 + 5;
-
 /// `pipe_create(out: *mut u8, out_len: u64) -> 0` (60). Returns `0` or a
 /// negative errno (`EINVAL` for a wrong-sized buffer, `ENOMEM` without
 /// memory).
@@ -108,10 +102,10 @@ fn write_fd(record: &[u8; PIPE_FDS_LEN]) -> u64 {
 /// This must be called **first** in `main`: a child that replayed the parent's
 /// proofs would re-emit every earlier marker out of order.
 pub fn child_if_spawned() {
-    // SAFETY: `ARGV_BASE` is inside this process's mapped, zeroed 16 KiB user
-    // stack; the kernel either left it zeroed (never spawned) or wrote the
+    // SAFETY: `ARGV_BASE` is in the last page of this process's mapped, zeroed
+    // user stack; the kernel either left it zeroed (never spawned) or wrote the
     // block before publishing the PCB.
-    let argc = unsafe { core::ptr::read_volatile(ARGV_BASE as *const u64) };
+    let argc = unsafe { core::ptr::read_volatile(sys::ARGV_BASE as *const u64) };
     if argc == 0 {
         return;
     }
@@ -121,8 +115,19 @@ pub fn child_if_spawned() {
     child_flow();
 }
 
+/// The address of the argument that the word at `offset` of the argv header names.
+/// Only in a process that was spawned.
+fn argument(offset: usize) -> usize {
+    // SAFETY: as in `child_if_spawned`; the header is four u64.
+    let at = unsafe { core::ptr::read_volatile((sys::ARGV_BASE + offset) as *const u64) };
+    if at == 0 {
+        die(b"spawned without an argument");
+    }
+    at as usize
+}
+
 fn argv_is_child() -> bool {
-    let mut at = ARGV_BASE + 0x60;
+    let mut at = argument(sys::ARGV_FIRST_OFF);
     for want in CHILD_TAG {
         // SAFETY: bounded read inside the mapped argv block; the kernel
         // NUL-terminated the string after exactly these bytes.
@@ -140,10 +145,10 @@ fn argv_is_child() -> bool {
 fn parse_child_fd() -> u64 {
     let mut value: u64 = 0;
     let mut digits = 0usize;
-    let mut at = ARGV_SECOND;
+    let mut at = argument(sys::ARGV_SECOND_OFF);
     loop {
-        // SAFETY: the argv block is a mapped 0x100-byte window from
-        // `ARGV_BASE`; a spawn that overran it never produced a PCB.
+        // SAFETY: the kernel wrote this string, with a NUL after it, in the
+        // mapped stack, and the loop ends at that NUL.
         let byte = unsafe { core::ptr::read_volatile(at as *const u8) };
         if byte == 0 {
             break;

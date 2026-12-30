@@ -218,6 +218,17 @@ pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
 /// The only flag value currently accepted by [`mem_map_aligned`].
 pub const MEM_MAP_DEFAULT: u64 = 0;
+/// Where the kernel puts what a program was started with: the very top of its
+/// stack, whose size is not the same in every process (kernel `spawn::ARGV_BASE`).
+/// Four `u64`: `argc`, the addresses of the first two arguments (0 without a second
+/// one), and the parent's pid. All are 0 in a process that nobody spawned.
+pub const ARGV_BASE: usize = 0x0000_0080_3fff_ffe0;
+/// Where the address of `argv[0]` is, from [`ARGV_BASE`].
+pub const ARGV_FIRST_OFF: usize = 0x8;
+/// Where the address of `argv[1]` is.
+pub const ARGV_SECOND_OFF: usize = 0x10;
+/// Where the parent's pid is.
+pub const ARGV_PARENT_OFF: usize = 0x18;
 /// Enough for the `proc_args` record of a program with a few short arguments.
 /// The kernel refuses a buffer that is too small; 64 KiB hold any record.
 pub const PROC_ARGS_RECORD_CAP: usize = 256;
@@ -1247,10 +1258,11 @@ pub fn ipc_handle(pid: u32) -> u64 {
 /// carries `/GIT.ELF`, kernel `spawn::GIT_IMAGE`); any other path is a
 /// lookup failure, never a silent fallback. `argv` is a flat, NUL-separated
 /// and NUL-terminated blob, with as many arguments as fit in a quarter of the
-/// child's stack (kernel `ARGV_STRINGS_CAP`); a larger one is [`E2BIG`]. The
-/// kernel writes `argc`, the first two argv pointers, the spawning pid and the
-/// strings at the bottom of that stack (`spawn::ARGV_BASE`); a process that was
-/// loaded but never spawned reads `argc == 0` there.
+/// child's stack and in the largest record of [`proc_args`] (kernel
+/// `mmpolicy::stack::argv_fits`); a larger one is [`E2BIG`]. The kernel writes
+/// `argc`, the first two argv pointers and the spawning pid at the top of that
+/// stack ([`ARGV_BASE`]), and the strings below them; a process that was loaded
+/// but never spawned reads `argc == 0` there.
 ///
 /// The child starts `Ready` but nothing runs until this process calls
 /// [`yield_now`] — there is no implicit context switch inside a syscall.
