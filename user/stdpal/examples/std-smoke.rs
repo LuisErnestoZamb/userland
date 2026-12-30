@@ -843,7 +843,10 @@ fn detached_threads() {
         must(ran == index, "detached child did not run");
         stacks.insert(page);
     }
-    must(stacks.len() < DETACHED / 2, "detached stacks were not released");
+    must(
+        stacks.len() < DETACHED / 2,
+        "detached stacks were not released",
+    );
 }
 
 const SCOPES: u32 = 20;
