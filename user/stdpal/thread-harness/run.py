@@ -12,7 +12,7 @@ temporarily and restore it — same restore-and-verify discipline, one extra
 restored path.
 
 Gates: the patch series prepares, the harness compiles with
-`-D warnings`, 21 tests pass, and each of the eleven required mutations turns
+`-D warnings`, 25 tests pass, and each of the fourteen required mutations turns
 the suite red for its named witness. The thread/futex/yield/clock numbers
 and the per-process thread cap are re-read from the live kernel sources on
 every run and pinned against the backends' own constants, and the seam's
@@ -46,7 +46,7 @@ SEAM = TREE / "std/src/sys/reemplazo.rs"
 KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 HARNESS = STDPAL / "thread-harness/harness.rs"
 
-EXPECTED_TESTS = "test result: ok. 21 passed;"
+EXPECTED_TESTS = "test result: ok. 25 passed;"
 
 
 def run(
@@ -125,7 +125,7 @@ def generate_caps() -> dict[str, int]:
         # The cap is a `usize` in both the kernel and the fake's comparisons.
         kind = "usize" if name == "MAX_THREADS_PER_PROC" else "u64"
         lines.append(f"const {name}: {kind} = {value}; // kernel/src/userland/thread.rs:{line}")
-    for name in ("NR_YIELD", "NR_CLOCK_MONOTONIC", "NR_CLOCK_SLEEP", "MAX_SLEEP_NS"):
+    for name in ("NR_YIELD", "NR_MMAP", "NR_MUNMAP", "NR_CLOCK_MONOTONIC", "NR_CLOCK_SLEEP", "MAX_SLEEP_NS"):
         value, line = source_int(syscall, name)
         caps[name] = value
         # MAX_SLEEP_NS is pinned against the backends by run.py only; the
@@ -142,6 +142,8 @@ def generate_caps() -> dict[str, int]:
         "NR_FUTEX_WAIT": 56,
         "NR_FUTEX_WAKE": 57,
         "NR_YIELD": 2,
+        "NR_MMAP": 31,
+        "NR_MUNMAP": 32,
     }
     for name, value in expected.items():
         if caps[name] != value:
@@ -175,6 +177,8 @@ def assert_pal_constants(caps: dict[str, int]) -> None:
                 f"const NR_THREAD_EXIT: u64 = {caps['NR_THREAD_EXIT']};",
                 f"const NR_THREAD_DETACH: u64 = {caps['NR_THREAD_DETACH']};",
                 f"const NR_YIELD: u64 = {caps['NR_YIELD']};",
+                f"const NR_MMAP: u64 = {caps['NR_MMAP']};",
+                f"const NR_MUNMAP: u64 = {caps['NR_MUNMAP']};",
                 f"const NR_CLOCK_MONOTONIC: u64 = {caps['NR_CLOCK_MONOTONIC']};",
                 f"const NR_CLOCK_SLEEP: u64 = {caps['NR_CLOCK_SLEEP']};",
                 "pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;",
@@ -279,9 +283,9 @@ JOIN_WAIT_BLOCK = """            if fake.threads.get(&tid).is_some_and(|t| t.sta
 def mutations(
     thread_source: str, futex_source: str, harness_source: str, nr_clock_monotonic: int
 ) -> list[tuple[str, Path, str, str]]:
-    """The eleven mutations, each with its named witness test.
+    """The fourteen mutations, each with its named witness test.
 
-    Seven mutate the generated backends (the `std` side), four mutate the
+    Ten mutate the generated backends (the `std` side), four mutate the
     fake kernel in `harness.rs` (the kernel-model side — in a host harness
     the model *is* the kernel, so packet 41's kernel-layer mutations land
     there).
@@ -323,16 +327,29 @@ def mutations(
     )
     detached_stack_leaks = replace_once(
         thread_source,
-        "            EINVAL => unsafe { System.dealloc(stack, stack_layout) },\n",
-        "            EINVAL => { let _ = (stack, stack_layout); }\n",
+        "            EINVAL => unsafe { stack.release() },\n",
+        "            EINVAL => { let _ = stack; }\n",
     )
     running_stack_is_freed = replace_once(
         thread_source,
         "                unsafe { keep(note) };\n",
-        "                unsafe { System.dealloc(stack, stack_layout) };\n",
+        "                unsafe { stack.release() };\n",
     )
     spawn_does_not_wait = replace_once(
         thread_source, "const PLACE_TRIES: u32 = 10;", "const PLACE_TRIES: u32 = 0;"
+    )
+    guard_stays_mapped = replace_once(
+        thread_source,
+        "            unsafe { unmap(guard, GUARD_LEN) };\n",
+        "",
+    )
+    guard_is_not_checked = replace_once(
+        thread_source, "            if base.addr() == guard.addr() + GUARD_LEN {", "            if true {"
+    )
+    no_spares = replace_once(
+        thread_source,
+        "const SPARE_MAX: usize = 24 * PAGE_SIZE;",
+        "const SPARE_MAX: usize = 0;",
     )
     detached_keeps_its_place = replace_once(
         harness_source, "                t.reaped = t.detached;\n", ""
@@ -358,6 +375,12 @@ def mutations(
          "a_running_detached_thread_keeps_its_stack_and_its_place"),
         ("spawn_does_not_wait_for_a_place", THREAD_PAL, spawn_does_not_wait,
          "a_scope_without_joins_can_be_repeated"),
+        ("guard_stays_mapped", THREAD_PAL, guard_stays_mapped,
+         "nothing_is_mapped_below_a_stack"),
+        ("guard_is_not_checked", THREAD_PAL, guard_is_not_checked,
+         "a_mapping_of_another_thread_is_not_taken_for_the_guard"),
+        ("stacks_are_not_used_again", THREAD_PAL, no_spares,
+         "stacks_of_ended_threads_are_used_again"),
         ("detached_thread_keeps_its_place", HARNESS, detached_keeps_its_place,
          "thread_detach_contract"),
     ]
@@ -396,7 +419,7 @@ def main() -> int:
         print(main_result.stdout, end="", flush=True)
         if EXPECTED_TESTS not in main_result.stdout:
             raise RuntimeError(
-                f"main harness did not run exactly 21 passing tests; see {LOGS / 'tests.log'}"
+                f"main harness did not run exactly 25 passing tests; see {LOGS / 'tests.log'}"
             )
 
         for name, path, mutated, test_name in mutation_cases:
@@ -436,7 +459,7 @@ def main() -> int:
     if HARNESS.read_text(encoding="utf-8") != original_harness:
         raise RuntimeError("harness was not restored after the mutation sweep")
     print(
-        f"THREAD_HARNESS_OK tests=21 mutations={len(mutation_cases)} survivors=0"
+        f"THREAD_HARNESS_OK tests=25 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 

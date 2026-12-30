@@ -24,6 +24,8 @@
 //!   somebody is joining, with `-1`. A detached thread's place is free as soon
 //!   as it ends, or at once if it has; until then a second call is `0`, and
 //!   afterwards `-1`.
+//! - **`mmap` (31) and `munmap` (32)** give out rising page addresses in one
+//!   block of host memory, none twice, and take back whole mappings only.
 //! - **`tls_set` (55)** refuses 0 and misaligned bases with `-1` and
 //!   records the base on the calling thread.
 //! - **`futex_wait` (56)** returns 0 immediately on a value mismatch (the
@@ -52,47 +54,112 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub use std::io;
 
-/// The backend's allocator: the host's, with a record of what is live, which is
-/// only the threads' stacks. Freeing one whose thread still runs is a failure.
-mod alloc {
-    use super::{BTreeSet, Mutex, State, kernel};
-    use std::alloc::Layout;
-    pub use std::alloc::GlobalAlloc;
+/// The process's mappings, which are only the threads' stacks and what a test
+/// adds. They outlive a test, because the backend's list of spares does. Taking
+/// the stack of a running thread is a failure.
+mod memory {
+    use super::{BTreeMap, LazyLock, Mutex, State, kernel};
+    use std::alloc::{Layout, alloc_zeroed};
+    use std::ops::Range;
 
-    static LIVE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    pub const PAGE: usize = 4096;
+    /// More than all the tests map.
+    const WINDOW: usize = 64 << 20;
 
-    pub struct System;
+    pub struct Memory {
+        next: usize,
+        end: usize,
+        live: BTreeMap<usize, usize>,
+        /// Another thread maps a page after this many more calls of `mmap`.
+        pub other_maps_after: Option<usize>,
+    }
 
-    // SAFETY: the host's allocator does the work.
-    unsafe impl GlobalAlloc for System {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            // SAFETY: the caller's contract.
-            let base = unsafe { std::alloc::System.alloc(layout) };
-            LIVE.lock().unwrap().insert(base as usize);
-            base
+    pub static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(|| {
+        let layout = Layout::from_size_align(WINDOW, PAGE).unwrap();
+        // SAFETY: the size is not zero.
+        let start = unsafe { alloc_zeroed(layout) } as usize;
+        assert_ne!(start, 0);
+        let live = BTreeMap::new();
+        Mutex::new(Memory { next: start, end: start + WINDOW, live, other_maps_after: None })
+    });
+
+    impl Memory {
+        fn take(&mut self, len: usize) -> i64 {
+            let base = self.next;
+            if len > self.end - base {
+                return -12; // ENOMEM
+            }
+            self.next += len;
+            self.live.insert(base, len);
+            base as i64
         }
 
-        unsafe fn dealloc(&self, base: *mut u8, layout: Layout) {
-            let in_use = kernel()
-                .threads
-                .values()
-                .any(|t| t.state == State::Running && t.tls == base as u64);
-            assert!(!in_use, "the stack of a running thread was freed");
-            assert!(LIVE.lock().unwrap().remove(&(base as usize)), "a stack was freed twice");
-            // SAFETY: the caller's contract.
-            unsafe { std::alloc::System.dealloc(base, layout) };
+        pub fn map(&mut self, len: u64) -> i64 {
+            if len == 0 || len > 1 << 30 {
+                return -1; // EINVAL
+            }
+            match self.other_maps_after {
+                Some(0) => {
+                    self.other_maps_after = None;
+                    self.take(PAGE);
+                }
+                Some(calls) => self.other_maps_after = Some(calls - 1),
+                None => {}
+            }
+            self.take((len as usize).next_multiple_of(PAGE))
+        }
+
+        /// The one page that is mapped alone: what "another thread" mapped.
+        pub fn lone_page(&self) -> usize {
+            *self.live.iter().rfind(|&(_, &len)| len == PAGE).expect("a mapped page").0
+        }
+
+        pub fn unmap(&mut self, base: u64, len: u64) -> i64 {
+            let (base, len) = (base as usize, (len as usize).next_multiple_of(PAGE));
+            if self.live.get(&base) != Some(&len) {
+                return -1; // EINVAL: not one whole mapping
+            }
+            self.live.remove(&base);
+            0
         }
     }
 
-    pub fn live_stacks() -> usize {
-        LIVE.lock().unwrap().len()
+    pub fn munmap(base: u64, len: u64, stacks_in_use: &[u64]) -> i64 {
+        let range = base..base + len;
+        let in_use = stacks_in_use.iter().any(|tls| range.contains(tls));
+        assert!(!in_use, "the stack of a running thread was released");
+        MEMORY.lock().unwrap().unmap(base, len)
+    }
+
+    /// The mapping that `address` is in.
+    pub fn mapping(address: u64) -> Option<Range<usize>> {
+        let address = address as usize;
+        let memory = MEMORY.lock().unwrap();
+        let (&base, &len) = memory.live.range(..=address).next_back()?;
+        (address < base + len).then_some(base..base + len)
+    }
+
+    pub fn mappings() -> usize {
+        MEMORY.lock().unwrap().live.len()
+    }
+
+    /// The first address that was never given out.
+    pub fn high_water() -> usize {
+        MEMORY.lock().unwrap().next
+    }
+
+    /// The FS bases of the threads that run now, in mapped memory.
+    pub fn stacks_in_use() -> Vec<u64> {
+        let fake = kernel();
+        let running = fake.threads.values().filter(|t| t.state == State::Running);
+        running.map(|t| t.tls).filter(|&tls| mapping(tls).is_some()).collect()
     }
 }
 
@@ -330,6 +397,11 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
     fake.calls.push(Call { nr, a1, a2, a3, a4 });
     match nr {
         NR_YIELD => 0,
+        NR_MMAP => memory::MEMORY.lock().unwrap().map(a1),
+        NR_MUNMAP => {
+            drop(fake);
+            memory::munmap(a1, a2, &memory::stacks_in_use())
+        }
         NR_CLOCK_MONOTONIC => fake.now_ns() as i64,
         // The clock harness owns `sleep`. Here it is what lets the other
         // threads go on, so it is long enough for a busy host to do that.
@@ -361,6 +433,12 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
             }
             if a1 == 0 {
                 return -1;
+            }
+            let shared = memory::mapping(a4).is_some()
+                && fake.threads.values().any(|t| t.state == State::Running && t.tls == a4);
+            if shared {
+                eprintln!("two threads on one stack");
+                std::process::abort();
             }
             if let Some(errno) = fake.fail_create.take() {
                 return errno;
@@ -621,12 +699,9 @@ fn thread_new_spawns_the_entry_and_records_the_contract() {
     assert_ne!(call.a4, 0, "tls must reach the kernel through the fourth register (r10)");
     assert_eq!(call.a4 % 16, 0, "tls must be 16-byte aligned");
     assert_eq!(call.a3 % 16, 0, "stack_top must be 16-byte aligned");
-    // The layout contract: one 4096-byte TLS block below the rounded stack.
-    assert_eq!(
-        call.a3 - call.a4,
-        (64 * 1024 + 4096) as u64,
-        "stack_top - tls is the whole allocation: TLS block + 64 KiB stack"
-    );
+    // The layout contract: the TLS block starts where the stack ends, so that
+    // an overflow, which goes down, does not reach it.
+    assert_eq!(call.a3, call.a4, "the TLS block is right above the stack");
     let fake = kernel();
     let spawned = fake
         .threads
@@ -1020,12 +1095,117 @@ fn only_main_is_left() -> bool {
     kernel().live_count() == 1
 }
 
-/// Once every detached thread is gone, the next spawn frees all their stacks.
+/// How many mappings the backend keeps for other threads at most.
+const SPARES: usize = MAX_THREADS_PER_PROC - 1;
+
+/// Once every detached thread is gone, the next spawn releases all their stacks.
 /// The backend's list outlives a test, so each one that detaches ends with this.
 fn no_stack_is_left() {
     until("a detached thread kept its place", only_main_is_left);
     spawn_pal(|| ()).expect("a place is free").join();
-    assert_eq!(alloc::live_stacks(), 0, "the stack of a detached thread leaked");
+    assert!(memory::mappings() <= SPARES, "the stack of a detached thread leaked");
+}
+
+/// A thread that runs until its gate opens, and its FS base.
+fn gated(stack: usize, open: &Arc<AtomicBool>) -> (thread_pal::Thread, u64) {
+    let open_there = Arc::clone(open);
+    let run = move || {
+        while !open_there.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let init = Box::new(thread::ThreadInit { rust_start: Box::new(run) });
+    // SAFETY: the closure owns everything that it uses.
+    let handle = unsafe { thread_pal::Thread::new(stack, init) }.expect("spawn");
+    (handle, last_call(NR_THREAD_CREATE).a4)
+}
+
+/// The page below the mapping that `tls` is in belongs to nobody, and the stack
+/// in it has at least `usable` bytes.
+fn assert_guarded(tls: u64, usable: usize) {
+    let stack = memory::mapping(tls).expect("the stack of a running thread is mapped");
+    assert!(tls as usize - stack.start >= usable, "the stack is too small");
+    assert!(stack.end - tls as usize >= 4096, "the TLS block does not fit");
+    let below = stack.start as u64 - 1;
+    assert_eq!(memory::mapping(below), None, "something is mapped right below a stack");
+    assert_eq!(memory::mapping(below - 4095), None, "the guard is less than a page");
+}
+
+/// More than the backend keeps for other threads, so each one is a new mapping.
+const LARGE_STACK: usize = 128 * 1024;
+
+#[test]
+fn nothing_is_mapped_below_a_stack() {
+    reset();
+    let open = Arc::new(AtomicBool::new(false));
+    // All at once, so that each has another one's mapping close below it.
+    let sizes = [1, 64 * 1024, LARGE_STACK];
+    let threads = sizes.map(|size| (gated(size, &open), size));
+    // What is mapped later does not get there either.
+    let later = syscall3(NR_MMAP, 4096, 0, 0);
+    assert!(later > 0);
+    for ((_, tls), size) in &threads {
+        assert_guarded(*tls, *size);
+    }
+    open.store(true, Ordering::SeqCst);
+    for ((handle, _), _) in threads {
+        handle.join();
+    }
+    assert_eq!(syscall3(NR_MUNMAP, later as u64, 4096, 0), 0);
+    assert!(memory::mappings() <= SPARES, "a stack leaked");
+}
+
+/// Another thread can map something between the guard and the stack, and what it
+/// gets would be where the guard has to be.
+#[test]
+fn a_mapping_of_another_thread_is_not_taken_for_the_guard() {
+    reset();
+    let before = memory::mappings();
+    memory::MEMORY.lock().unwrap().other_maps_after = Some(1);
+    let open = Arc::new(AtomicBool::new(false));
+    let (handle, tls) = gated(LARGE_STACK, &open);
+    assert_eq!(memory::MEMORY.lock().unwrap().other_maps_after, None, "the other one mapped");
+    assert_guarded(tls, LARGE_STACK);
+    open.store(true, Ordering::SeqCst);
+    handle.join();
+    assert_eq!(memory::mappings(), before + 1, "only the other thread's page is left");
+    let others = memory::MEMORY.lock().unwrap().lone_page();
+    assert_eq!(syscall3(NR_MUNMAP, others as u64, 4096, 0), 0);
+}
+
+/// Addresses are given out once, so a program that starts threads for as long as
+/// it runs must not need new ones for each.
+#[test]
+fn stacks_of_ended_threads_are_used_again() {
+    reset();
+    let sizes = [96 * 1024 - 4096, 1, 64 * 1024];
+    let round = || {
+        for size in sizes {
+            let open = Arc::new(AtomicBool::new(true));
+            let (handle, tls) = gated(size, &open);
+            assert!(tls as usize - memory::mapping(tls).expect("mapped").start >= size);
+            handle.join();
+        }
+    };
+    round();
+    let after_one = memory::high_water();
+    for _ in 0..10 {
+        round();
+    }
+    assert_eq!(memory::high_water(), after_one, "later threads needed new addresses");
+}
+
+#[test]
+fn a_stack_without_memory_is_enomem() {
+    reset();
+    let before = memory::mappings();
+    for size in [512 << 20, usize::MAX] {
+        let init = Box::new(thread::ThreadInit { rust_start: Box::new(|| ()) });
+        // SAFETY: the closure uses nothing.
+        let refused = unsafe { thread_pal::Thread::new(size, init) }.map(drop);
+        assert_eq!(refused.expect_err("too large").raw_os_error(), Some(-12));
+    }
+    assert_eq!(memory::mappings(), before, "a refused stack left its guard mapped");
 }
 
 #[test]
@@ -1046,10 +1226,8 @@ fn detached_threads_give_back_their_place_and_their_stack() {
         }
         drop(handle);
         until("the detached thread did not run", || ran.load(Ordering::SeqCst) == spawned);
-        assert!(
-            alloc::live_stacks() < MAX_THREADS_PER_PROC,
-            "the stacks of detached threads add up"
-        );
+        // The thread may run still, beside all the spares.
+        assert!(memory::mappings() <= SPARES + 1, "the stacks of detached threads add up");
     }
     no_stack_is_left();
 }
@@ -1089,7 +1267,7 @@ fn a_running_detached_thread_keeps_its_stack_and_its_place() {
     }
     let refused = spawn_pal(|| ()).map(drop).expect_err("the table is full");
     assert_eq!(refused.raw_os_error(), Some(-11), "a full table is EAGAIN");
-    assert_eq!(alloc::live_stacks(), MAX_THREADS_PER_PROC - 1, "one stack for each that runs");
+    assert_eq!(memory::stacks_in_use().len(), SPARES, "a stack for each that runs");
     open.store(true, Ordering::SeqCst);
     no_stack_is_left();
 }

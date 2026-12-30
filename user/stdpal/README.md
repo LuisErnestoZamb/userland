@@ -79,7 +79,7 @@ directory or in the kernel constants that the harnesses read.
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=13 mutations=8 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
 | `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=13` |
-| `thread` | threads, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=21 mutations=11 survivors=0` |
+| `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=25 mutations=14 survivors=0` |
 
 To run one alone, from this directory: `python3 <step>-harness/run.py`. It
 reads the kernel's constants from `../../../reemplazo`, or from
@@ -98,7 +98,9 @@ STD_STDIN_OK          STD_ARGS_OK          STD_SYNC_OK
 STD_LINKED_EXIT_OK    USER_RETURN_OK
 ```
 
-A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails.
+A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails. The
+`USER_FAULT` before `STD_SYNC_OK` is expected: it is a second process that
+overflows a stack on purpose.
 
 ## 4. Status
 
@@ -110,8 +112,8 @@ with the markers above, except `STD_SYNC_OK` (reemplazo issue #78, S1). Not prov
 - `create_dir`, `remove_dir` and `create_new` in ring 3: `std-smoke` checks them
   before `STD_LINKED_FS_OK`, but the lane has not run since they were added;
 - `Mutex`, `Condvar`, `RwLock`, `Once`, `OnceLock`, `mpsc`, named threads, a
-  child's TLS destructor, and threads that nobody joins (also those of
-  `thread::scope`) in ring 3: `std-smoke` checks them before `STD_SYNC_OK`, but the lane has not run since they were added;
+  child's TLS destructor, threads that nobody joins (also those of
+  `thread::scope`), and the end of a process that overflows a thread's stack, in ring 3: `std-smoke` checks them before `STD_SYNC_OK`, but the lane has not run since they were added;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
 - `std::process` and `std::net`, which have no backend here;

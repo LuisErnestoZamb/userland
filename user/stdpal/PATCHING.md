@@ -21,6 +21,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0013-std-fs-dirs-excl-reemplazo-s1.patch` | `create_dir` and `remove_dir` over 91 and 92, and `create_new` over `open`'s `O_EXCL` (issue #78, S1), with `EEXIST`, `ENOTDIR` and `ENOTEMPTY` as `AlreadyExists`, `NotADirectory` and `DirectoryNotEmpty`. `remove_dir_all`, `canonicalize`, file times and `sync_all` stay `Unsupported`. `python3 d5b-harness/run.py` is the host proof |
 | `patches/0014-std-futex-relative-timeout-reemplazo-s2.patch` | `futex_wait` passes the timeout itself, in nanoseconds, as syscall 56 expects (issue #78, S2). `0007` passed a `clock_monotonic` reading, and the kernel added its own clock again, so every wait with a timeout also lasted the uptime. A zero timeout goes as 1 ns, because 0 means no deadline. `python3 thread-harness/run.py` is the host proof |
 | `patches/0015-std-thread-detach-reemplazo-s2.patch` | a `Thread` dropped without `join` is detached with `thread_detach` (93), so its place is free when it ends (issue #78, S2). Its stack goes to a list, kept in the stacks' own TLS blocks, and each later spawn or detach frees those whose thread the kernel no longer knows. A spawn that finds the table full while a detached thread is there tries again up to ten times, 1 ms apart: a finished `thread::scope` can be ahead of the end of its threads. `python3 thread-harness/run.py` is the host proof |
+| `patches/0016-std-thread-stack-guard-reemplazo-s2.patch` | a page that is never mapped below each thread's stack, so an overflow is a page fault that ends the process (issue #78, S2). A stack is a mapping of its own over `mmap` and `munmap` (31, 32), with the TLS block above it instead of below. The guard is a mapping released right after the stack was mapped above it: the kernel never gives out an address twice. The stacks of ended threads are kept for the next ones, up to three of at most 96 KiB, so that starting threads does not use up the addresses. `python3 thread-harness/run.py` is the host proof |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
@@ -63,8 +64,8 @@ table) and only changes where the values live:
 
 - key identities (`LazyKey`, the 256 slot indices, the destructor per slot)
   stay process-global, so `thread_local!` still has one key per variable;
-- the **values** live in a 2 KiB table (`KEY_TABLE_BYTES = 256 × 8`) at the
-  low end of each thread's stack allocation — the address the kernel sets as
+- the **values** live in a 2 KiB table (`KEY_TABLE_BYTES = 256 × 8`) in each
+  thread's TLS block, above its stack since `0016` — the address the kernel sets as
   `IA32_FS_BASE`; `get`/`set` address it with `%fs:` (no `FSGSBASE`, which the
   Merom ISA floor forbids);
 - the main thread's table is a 16-byte-aligned `.bss` static, published once
@@ -285,13 +286,13 @@ python3 clock-harness/run.py
 ```
 
 The D6 thread harness (packet 41 §8.5) proves the thread/futex/TLS
-backends over a fake kernel that models syscalls 52–57 and 93 — real host threads
+backends over a fake kernel that models syscalls 31, 32, 52–57 and 93 — real host threads
 behind `thread_create`, join-once semantics, the futex fast path,
 deadlines, the no-progress rule, and the per-thread `set_current` spawn
-proof (issue #2: a second identity is accepted, main's survives), and threads that nobody joins — 21
-tests, with its eleven mutations (the
+proof (issue #2: a second identity is accepted, main's survives), threads that nobody joins, and the guard below each stack — 25
+tests, with its fourteen mutations (the
 trampoline's destructor walk, `futex_wake`, `futex_wait`'s expected value,
-`futex_wait`'s relative timeout, join-before-exit, `thread_create`'s tid, the reap-once check, and four of the detach path):
+`futex_wait`'s relative timeout, join-before-exit, `thread_create`'s tid, the reap-once check, four of the detach path, and three of the guard and the spare stacks):
 
 ```sh
 python3 thread-harness/run.py

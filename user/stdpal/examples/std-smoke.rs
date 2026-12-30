@@ -35,7 +35,10 @@
 //!     `mpsc` between threads (futex, 56 and 57), the upper limit of
 //!     `recv_timeout` (patch `0014`), a thread with a name and a stack size of
 //!     its own, the destructor of a child's `thread_local!`, and threads that
-//!     nobody joins, also those of `thread::scope` (patch `0015`);
+//!     nobody joins, also those of `thread::scope` (patch `0015`). Last, this
+//!     program starts itself again to overflow a thread's stack: the kernel must
+//!     end that process at the guard below the stack (patch `0016`), so the
+//!     serial port shows a `USER_FAULT` here;
 //! 12. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
 //!    and the process leaves through std's real exit path (patch `0008`'s
 //!    TLS-destructor walk, then kernel exit syscall 1), which the kernel
@@ -263,7 +266,9 @@ fn typed_line() -> String {
 }
 
 const NR_WAITPID: u64 = 23;
+const NR_FUTEX_WAKE: u64 = 57;
 const NR_SPAWN_PATH: u64 = 61;
+const EFAULT: i64 = -2;
 const EBUSY: i64 = -16;
 
 /// The kernel's name for the boot module `hello`, which is this program.
@@ -297,10 +302,10 @@ unsafe fn syscall(nr: u64, args: [u64; 4]) -> i64 {
     result
 }
 
-/// Start this program again with `ARGUMENTS` and return its exit status.
-fn run_self_with_arguments() -> i64 {
+/// Start this program again with `arguments` and return its exit status.
+fn run_self(arguments: &[&str]) -> i64 {
     let mut argv = Vec::new();
-    for argument in ARGUMENTS {
+    for argument in arguments {
         argv.extend_from_slice(argument.as_bytes());
         argv.push(0);
     }
@@ -318,7 +323,7 @@ fn run_self_with_arguments() -> i64 {
         )
     };
     if pid <= 0 {
-        fail(&format!("args spawn: {pid}"));
+        fail(&format!("{} spawn: {pid}", arguments[0]));
     }
     let start = Instant::now();
     loop {
@@ -327,7 +332,9 @@ fn run_self_with_arguments() -> i64 {
         if status != EBUSY {
             return status;
         }
-        must(start.elapsed() < ANSWER_LIMIT, "args process did not end");
+        if start.elapsed() >= ANSWER_LIMIT {
+            fail(&format!("{} process did not end", arguments[0]));
+        }
         std::thread::sleep(POLL);
     }
 }
@@ -558,7 +565,7 @@ fn channel_timeout() {
 const THREAD_NAME: &str = "std-worker";
 const BIG_STACK: usize = 80 * 1024;
 /// More than the whole default stack (64 KiB): if `stack_size` were ignored,
-/// this would overwrite the thread's own TLS block, where its name is found.
+/// this would meet the guard and end the process.
 const BIG_LOCAL: usize = 68 * 1024;
 
 fn named_thread() {
@@ -604,7 +611,8 @@ fn tls_destructor() {
     must(DROPS.load(Ordering::Relaxed) == 1, "tls destructor runs");
 }
 
-/// Their stacks alone are more than the address window, so a leak fails too.
+/// Each stack is a mapping, and these are far more than a process may have, so a
+/// leak fails too.
 const DETACHED: usize = 2 * WINDOW_PAGES * 4096 / CHILD_STACK;
 
 fn detached_threads() {
@@ -646,6 +654,59 @@ fn scopes_without_join() {
     }
 }
 
+/// What the second process is told to do.
+const OVERFLOW: [&str; 1] = ["stack-overflow"];
+/// Its exit status when the overflow did not end it.
+const SURVIVED: i32 = 8;
+/// What the kernel gives a process that it ends for a fault. `fail` gives the
+/// same, but it prints the line that fails the lane.
+const FAULTED: i64 = 1;
+const PAGE: usize = 4096;
+
+/// Is the page at `page` mapped? Asked of the kernel, without touching it.
+fn is_mapped(page: usize) -> bool {
+    // SAFETY: the kernel checks the address and only compares it with those that
+    // threads wait at. Nobody waits at one of these.
+    let result = unsafe { syscall(NR_FUTEX_WAKE, [page as u64, 1, 0, 0]) };
+    must(result == 0 || result == EFAULT, "overflow: futex_wake");
+    result == 0
+}
+
+/// Use the stack down to `limit`, a frame of about 1 KiB at a time.
+#[inline(never)]
+fn descend(limit: usize) -> usize {
+    let mut frame = black_box([1_u8; 1024]);
+    let here = (&raw const frame).addr();
+    let below = if here > limit { descend(limit) } else { 0 };
+    // Used after the call, so that no frame can be given up before it.
+    below + usize::from(black_box(&mut frame)[0])
+}
+
+/// The second process: overflow a stack that has the memory of another thread
+/// below its guard. Without the guard that would be written over in silence.
+fn overflow_a_stack() -> ! {
+    let _below = child("overflow neighbour", || thread::sleep(ANSWER_LIMIT));
+    let overflows = child("overflow", || {
+        let local = black_box(0_u8);
+        let page = (&raw const local).addr() & !(PAGE - 1);
+        let guard = (0..=CHILD_STACK / PAGE)
+            .map(|pages| page - pages * PAGE)
+            .find(|&page| !is_mapped(page))
+            .unwrap_or_else(|| fail("overflow: no guard below the stack"));
+        // The middle of the guard: the neighbour's memory starts below it.
+        descend(guard + PAGE / 2)
+    });
+    let _ = overflows.join();
+    std::process::exit(SURVIVED)
+}
+
+fn stack_overflow_ends_the_process() {
+    let status = run_self(&OVERFLOW);
+    if status != FAULTED {
+        fail(&format!("overflow process status: {status}"));
+    }
+}
+
 /// Fail loud: the lane greps for this exact prefix and turns it red.
 fn fail(case: &str) -> ! {
     println!("STD_SMOKE_FAIL: {case}");
@@ -660,8 +721,11 @@ fn must(condition: bool, case: &str) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> ! {
-    // The process that step 10 starts. The boot module has no arguments.
+    // The processes that steps 10 and 11 start. The boot module has no arguments.
     let arguments: Vec<String> = std::env::args().collect();
+    if arguments == OVERFLOW {
+        overflow_a_stack();
+    }
     if !arguments.is_empty() {
         if arguments != ARGUMENTS {
             fail(&format!("args differ: {arguments:?}"));
@@ -769,7 +833,7 @@ pub extern "C" fn main() -> ! {
     println!("STD_STDIN_OK line={line}");
 
     // 10. arguments with a value.
-    let status = run_self_with_arguments();
+    let status = run_self(&ARGUMENTS);
     if status != i64::from(ARGUMENTS_MATCH) {
         fail(&format!("args process status: {status}"));
     }
@@ -786,6 +850,7 @@ pub extern "C" fn main() -> ! {
     tls_destructor();
     detached_threads();
     scopes_without_join();
+    stack_overflow_ends_the_process();
     println!(
         "STD_SYNC_OK increments={} messages={MESSAGES}",
         CHILDREN * INCREMENTS
