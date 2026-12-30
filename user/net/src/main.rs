@@ -20,7 +20,8 @@
 //! GPUI proof and before the network exchange.
 //! S3's pipe proof follows: a second ring-3 process spawned from this same
 //! module writes to an inherited pipe end and the parent reads it to EOF
-//! (`USER_PIPE_OK`), before the event/waiting tail.
+//! (`USER_PIPE_OK`), and a third one gets pipes as its 0 and 1 and nothing else
+//! (`USER_STDIO_OK`), before the event/waiting tail.
 
 #![no_std]
 #![no_main]
@@ -34,6 +35,7 @@ mod events;
 mod gpui;
 mod legacy;
 mod pipe;
+mod stdio;
 mod surface;
 mod threads;
 mod window;
@@ -104,6 +106,7 @@ fn write_u64(mut value: u64) {
 pub extern "C" fn main() -> ! {
     // A spawned child (S3's pipe writer) replays nothing: it writes its
     // payload and exits, so no boot marker is emitted twice or out of order.
+    stdio::child_if_spawned();
     pipe::child_if_spawned();
     legacy::prove();
     surface::prove();
@@ -112,6 +115,7 @@ pub extern "C" fn main() -> ! {
     clipboard::prove();
     net_proof();
     pipe::prove();
+    stdio::prove();
     threads::prove();
     events::prove();
     sys::exit(0)

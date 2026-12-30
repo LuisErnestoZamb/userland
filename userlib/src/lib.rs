@@ -180,6 +180,9 @@ pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 pub const NR_SPAWN: u64 = 22;
 /// `SpawnPath(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64) -> pid`
 pub const NR_SPAWN_PATH: u64 = 61;
+/// `SpawnStdio(path: *const u8, path_len: u64, argv: *const u8, argv_len: u64,
+/// stdio: *const u8, stdio_len: u64) -> pid` (94): see [`spawn_with_stdio`].
+pub const NR_SPAWN_STDIO: u64 = 94;
 /// `Waitpid(pid: u32, opts: u64) -> exit_code`
 pub const NR_WAITPID: u64 = 23;
 /// `Kill(pid: u32) -> i64` (`pid == 0` means self)
@@ -219,6 +222,10 @@ pub const MEM_MAP_DEFAULT: u64 = 0;
 pub const PROC_ARGS_RECORD_CAP: usize = 256;
 /// Serialized size of `pipe_create`'s read-fd/write-fd pair.
 pub const PIPE_FDS_LEN: usize = 16;
+/// Every pipe descriptor has this bit.
+pub const PIPE_FD_TAG: u64 = 0x8000_0000;
+/// Size of the map that `spawn_stdio` (94) takes: one `u64` for 0, 1 and 2.
+pub const STDIO_MAP_LEN: usize = 24;
 
 /// `Stat` record size: `size: u64 LE`, `kind: u8` (0 file / 1 dir),
 /// `flags: u8`, six reserved bytes.
@@ -1281,6 +1288,65 @@ pub fn spawn_path(path: &[u8], argv: &[u8]) -> i64 {
     )
 }
 
+/// What a child has as one of its descriptors 0, 1 and 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stdio {
+    /// What this process has in the same place: the console, unless it was
+    /// started with [`spawn_with_stdio`] itself.
+    Inherit,
+    /// Reads end at once, and writes go nowhere.
+    Null,
+    /// An end of [`pipe_create`]: the read end for 0, the write end for 1 and 2,
+    /// which may be the same one.
+    Pipe(u64),
+}
+
+impl Stdio {
+    fn value(self) -> u64 {
+        match self {
+            Stdio::Inherit => 0,
+            Stdio::Null => 1,
+            Stdio::Pipe(fd) if fd & PIPE_FD_TAG != 0 => fd,
+            // The kernel refuses it, instead of reading a small number as one
+            // of the others.
+            Stdio::Pipe(_) => u64::MAX,
+        }
+    }
+}
+
+fn stdio_map(stdio: [Stdio; 3]) -> [u8; STDIO_MAP_LEN] {
+    let mut map = [0; STDIO_MAP_LEN];
+    for (value, std) in map.chunks_exact_mut(8).zip(stdio) {
+        value.copy_from_slice(&std.value().to_le_bytes());
+    }
+    map
+}
+
+/// [`spawn_path`] with what the child has as its input, output and error
+/// (syscall 94, `spawn_stdio`). The child gets no other pipe end of this process.
+///
+/// This process keeps its own ends: close the ones that the child got, or the
+/// pipe never ends. The child uses 0, 1 and 2 with [`fs_read`], [`fs_write`] and
+/// [`fs_close`], and also with [`read`] and [`write`], which then behave like a
+/// pipe: a short count, and [`EAGAIN`] while it is full or empty.
+///
+/// Returns the child pid, an errno of [`spawn_path`], or for the map: [`EINVAL`]
+/// (not an open pipe end of this process), [`EPERM`] (the wrong end of the pipe)
+/// or [`EBUSY`] (another process already has that end from this one).
+#[inline]
+pub fn spawn_with_stdio(path: &[u8], argv: &[u8], stdio: [Stdio; 3]) -> i64 {
+    let map = stdio_map(stdio);
+    arch::syscall6(
+        NR_SPAWN_STDIO,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        argv.as_ptr() as u64,
+        argv.len() as u64,
+        map.as_ptr() as u64,
+        map.len() as u64,
+    )
+}
+
 /// Most programs [`app_list`] names.
 pub const APP_LIST_MAX: usize = 64;
 /// Longest program name.
@@ -1502,6 +1568,13 @@ mod arch {
         unsafe { raw(nr, a1, a2, a3, a4, a5, 0) }
     }
 
+    /// Invoke a syscall with six arguments (spawn with a map of descriptors).
+    #[inline(always)]
+    pub fn syscall6(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+        // SAFETY: as in `syscall5`; the sixth argument is r9.
+        unsafe { raw(nr, a1, a2, a3, a4, a5, a6) }
+    }
+
     /// Raw gate. `rax` = number in / i64 result out; args in SysV registers.
     ///
     /// # Safety
@@ -1535,6 +1608,20 @@ mod arch {
 #[cfg(test)]
 mod tests {
     use super::{EVENT_RECORD_LEN, EventRecord, IPC_TAG, PID_SLOT_BITS, ipc_handle};
+    use super::{PIPE_FD_TAG, Stdio, stdio_map};
+
+    #[test]
+    fn the_stdio_map_has_the_three_values_in_order() {
+        let fd = PIPE_FD_TAG | 5;
+        let map = stdio_map([Stdio::Pipe(fd), Stdio::Inherit, Stdio::Null]);
+        assert_eq!(map[..8], fd.to_le_bytes());
+        assert_eq!(map[8..16], 0u64.to_le_bytes());
+        assert_eq!(map[16..], 1u64.to_le_bytes());
+        // A small number is refused by the kernel, and not another request.
+        for fd in [0, 1, 2] {
+            assert_eq!(Stdio::Pipe(fd).value(), u64::MAX);
+        }
+    }
 
     fn record(kind: u8, flags: u8, a: i32, b: i32, c: u32) -> [u8; EVENT_RECORD_LEN] {
         let mut bytes = [0u8; EVENT_RECORD_LEN];
