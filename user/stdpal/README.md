@@ -79,7 +79,7 @@ directory or in the kernel constants that the harnesses read.
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=13 mutations=8 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
 | `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=13` |
-| `thread` | threads, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=17 mutations=7 survivors=0` |
+| `thread` | threads, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=21 mutations=11 survivors=0` |
 
 To run one alone, from this directory: `python3 <step>-harness/run.py`. It
 reads the kernel's constants from `../../../reemplazo`, or from
@@ -109,9 +109,9 @@ with the markers above, except `STD_SYNC_OK` (reemplazo issue #78, S1). Not prov
 - upstream's `rt` startup: the examples are `#![no_main]` and enter at `main`;
 - `create_dir`, `remove_dir` and `create_new` in ring 3: `std-smoke` checks them
   before `STD_LINKED_FS_OK`, but the lane has not run since they were added;
-- `Mutex`, `Condvar`, `RwLock`, `Once`, `OnceLock`, `mpsc`, named threads and a
-  child's TLS destructor in ring 3: `std-smoke` checks them before
-  `STD_SYNC_OK`, but the lane has not run since they were added;
+- `Mutex`, `Condvar`, `RwLock`, `Once`, `OnceLock`, `mpsc`, named threads, a
+  child's TLS destructor, and threads that nobody joins (also those of
+  `thread::scope`) in ring 3: `std-smoke` checks them before `STD_SYNC_OK`, but the lane has not run since they were added;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
 - `std::process` and `std::net`, which have no backend here;

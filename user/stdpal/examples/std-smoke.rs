@@ -34,7 +34,8 @@
 //! 11. `STD_SYNC_OK` — `Mutex`, `Condvar`, `RwLock`, `Once`, `OnceLock` and
 //!     `mpsc` between threads (futex, 56 and 57), the upper limit of
 //!     `recv_timeout` (patch `0014`), a thread with a name and a stack size of
-//!     its own, and the destructor of a child's `thread_local!`;
+//!     its own, the destructor of a child's `thread_local!`, and threads that
+//!     nobody joins, also those of `thread::scope` (patch `0015`);
 //! 12. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
 //!    and the process leaves through std's real exit path (patch `0008`'s
 //!    TLS-destructor walk, then kernel exit syscall 1), which the kernel
@@ -603,6 +604,48 @@ fn tls_destructor() {
     must(DROPS.load(Ordering::Relaxed) == 1, "tls destructor runs");
 }
 
+/// Their stacks alone are more than the address window, so a leak fails too.
+const DETACHED: usize = 2 * WINDOW_PAGES * 4096 / CHILD_STACK;
+
+fn detached_threads() {
+    let (sender, receiver) = mpsc::channel();
+    for index in 0..DETACHED {
+        let sender = sender.clone();
+        let handle = child("detached", move || sender.send(index).is_ok());
+        // Some end before their handle is dropped, the others after it.
+        let start = Instant::now();
+        while index % 16 == 0 && !handle.is_finished() {
+            must(start.elapsed() < ANSWER_LIMIT, "detached child did not end");
+            thread::sleep(POLL);
+        }
+        drop(handle);
+        must(
+            receiver.recv_timeout(ANSWER_LIMIT) == Ok(index),
+            "detached child did not run",
+        );
+    }
+}
+
+const SCOPES: u32 = 20;
+
+fn scopes_without_join() {
+    for _ in 0..SCOPES {
+        let ended = AtomicU32::new(0);
+        thread::scope(|scope| {
+            for _ in 0..CHILDREN {
+                thread::Builder::new()
+                    .stack_size(CHILD_STACK)
+                    .spawn_scoped(scope, || ended.fetch_add(1, Ordering::Relaxed))
+                    .unwrap_or_else(|e| fail(&format!("scope: spawn: {e}")));
+            }
+        });
+        must(
+            ended.load(Ordering::Relaxed) == CHILDREN,
+            "scope ended before its threads",
+        );
+    }
+}
+
 /// Fail loud: the lane greps for this exact prefix and turns it red.
 fn fail(case: &str) -> ! {
     println!("STD_SMOKE_FAIL: {case}");
@@ -741,6 +784,8 @@ pub extern "C" fn main() -> ! {
     channel_timeout();
     named_thread();
     tls_destructor();
+    detached_threads();
+    scopes_without_join();
     println!(
         "STD_SYNC_OK increments={} messages={MESSAGES}",
         CHILDREN * INCREMENTS

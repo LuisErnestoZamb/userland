@@ -170,6 +170,8 @@ pub const NR_FS_REVOKE: u64 = 90;
 pub const NR_FS_MKDIR: u64 = 91;
 /// `fs_rmdir(path: *const u8, path_len: u64) -> 0` (92): see [`fs_rmdir`].
 pub const NR_FS_RMDIR: u64 = 92;
+/// `thread_detach(tid: u32) -> 0` (93): see [`thread_detach`].
+pub const NR_THREAD_DETACH: u64 = 93;
 /// Size of one driver info entry in bytes (must match kernel).
 pub const DRIVER_INFO_ENTRY_SIZE: usize = 80;
 // Hito 6 — process creation and IPC (mirrors kernel/src/userland/spawn.rs
@@ -1398,6 +1400,16 @@ pub fn thread_create(entry: u64, arg: u64, stack_top: u64, tls: u64) -> i64 {
 #[inline]
 pub fn thread_join(tid: u32, code_out: &mut i64) -> i64 {
     arch::syscall2(NR_THREAD_JOIN, u64::from(tid), code_out as *mut i64 as u64)
+}
+
+/// Nobody will join `tid`: its place is free as soon as it ends, or at once if
+/// it already has. `EINVAL` for a tid that is unknown, already joined, or that
+/// another thread is joining. Again on a detached thread it is `0` while the
+/// thread runs and `EINVAL` once it is gone, which is when its user stack, never
+/// freed by the kernel, may be released.
+#[inline]
+pub fn thread_detach(tid: u32) -> i64 {
+    arch::syscall1(NR_THREAD_DETACH, u64::from(tid))
 }
 
 /// End the calling thread. The last live thread takes the process-exit path.

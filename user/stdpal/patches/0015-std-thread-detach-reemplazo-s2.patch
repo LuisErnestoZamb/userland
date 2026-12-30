@@ -1,0 +1,242 @@
+diff --git a/library/std/src/sys/thread/reemplazo.rs b/library/std/src/sys/thread/reemplazo.rs
+--- a/library/std/src/sys/thread/reemplazo.rs
++++ b/library/std/src/sys/thread/reemplazo.rs
+@@ -30,10 +30,13 @@
+ //! code is always 0: the spawn's real result travels through the `Packet`
+ //! the `rust_start` closure writes, not through the OS status.
+ //!
+-//! A detached `Thread` (dropped without `join`) **leaks** its stack
+-//! allocation by design: the thread may still be running on it. `join`
+-//! frees it exactly once, after the kernel has reaped the target and the
+-//! stack can never run again.
++//! `join` frees the stack allocation after the kernel has reaped the target.
++//! A `Thread` dropped without `join` is **detached** (93): its place in the
++//! kernel's table is free as soon as it ends. Its stack may still be in use
++//! then, and nobody will wait for it, so the allocation goes to a list, and
++//! every later spawn and detach frees those whose thread is gone. The kernel
++//! says which: a second `thread_detach` is `EINVAL` once the thread no longer
++//! exists, and a tid is never used twice.
+ //!
+ //! The key-based TLS values (patch `0003`, extended by issue #2) are
+ //! **per-thread**: each thread's table lives at the low end of the
+@@ -46,8 +49,10 @@
+ //! kernel from the same allocation.
+ 
+ use core::alloc::Layout;
++use core::mem::ManuallyDrop;
+ use core::num::NonZero;
+ use core::ptr;
++use core::sync::atomic::{AtomicPtr, Ordering};
+ use core::time::Duration;
+ 
+ use crate::alloc::{GlobalAlloc, System};
+@@ -60,6 +65,7 @@
+ const NR_THREAD_CREATE: u64 = 52;
+ const NR_THREAD_JOIN: u64 = 53;
+ const NR_THREAD_EXIT: u64 = 54;
++const NR_THREAD_DETACH: u64 = 93;
+ 
+ const NR_CLOCK_MONOTONIC: u64 = 42;
+ const NR_CLOCK_SLEEP: u64 = 44;
+@@ -79,6 +85,12 @@
+ // run into the thread's stack.
+ const _: () = assert!(crate::sys::thread_local::key::KEY_TABLE_BYTES <= TLS_BLOCK);
+ 
++/// Where the note of a detached thread is in its TLS block: after the key
++/// table, which is all that the thread itself uses there.
++const NOTE_OFFSET: usize = crate::sys::thread_local::key::KEY_TABLE_BYTES;
++const _: () = assert!(NOTE_OFFSET + size_of::<Detached>() <= TLS_BLOCK);
++const _: () = assert!(NOTE_OFFSET % align_of::<Detached>() == 0 && align_of::<Detached>() <= 16);
++
+ /// The kernel's floor for `stack_top` (row 52): at least one page below it
+ /// must be a live mapping, so a smaller stack request rounds up to exactly
+ /// one usable page above the TLS block.
+@@ -88,6 +100,17 @@
+ /// the requested size is not representable.
+ const ENOMEM: i32 = -12;
+ 
++/// From `thread_detach`: there is no such thread any more.
++const EINVAL: i64 = -1;
++/// From `thread_create`: the table is full, or no memory for a kernel stack.
++const EAGAIN: i64 = -11;
++
++/// A detached thread has handed over its result before it ends, so whoever
++/// waited for that (`thread::scope`) can be here before its place is free. How
++/// often, and how long each time, a spawn waits for that.
++const PLACE_TRIES: u32 = 10;
++const PLACE_WAIT: Duration = Duration::from_millis(1);
++
+ /// The current monotonic reading in nanoseconds, or a loud abort.
+ fn monotonic_ns() -> u64 {
+     // SAFETY: `clock_monotonic` takes no pointer argument; 0/0 are the
+@@ -144,8 +167,7 @@
+ 
+ // SAFETY: the tid is a plain kernel identifier and the allocation is owned
+ // by the handle; moving the handle between threads is safe because the
+-// allocator is process-global and nothing else can free the stack (there
+-// is no `Drop`).
++// allocator is process-global and nothing else can free the stack.
+ unsafe impl Send for Thread {}
+ // SAFETY: sharing `&Thread` cannot mutate the allocation or the tid.
+ unsafe impl Sync for Thread {}
+@@ -155,6 +177,62 @@
+     value.checked_add(15).map(|rounded| rounded & !15)
+ }
+ 
++/// The note of a detached thread, in its own allocation ([`NOTE_OFFSET`]).
++struct Detached {
++    next: *mut Detached,
++    tid: u32,
++    stack: *mut u8,
++    stack_layout: Layout,
++}
++
++/// Those whose allocation is not free yet. Whoever looks through the list takes
++/// all of it, so each note has one owner at any time.
++static DETACHED: AtomicPtr<Detached> = AtomicPtr::new(ptr::null_mut());
++
++/// Put a note in the list.
++///
++/// # Safety
++///
++/// `note` is a live note that is not in the list, and the caller gives it up.
++unsafe fn keep(note: *mut Detached) {
++    let mut head = DETACHED.load(Ordering::Relaxed);
++    loop {
++        // SAFETY: the caller's note, which nobody else sees before the exchange.
++        unsafe { (*note).next = head };
++        match DETACHED.compare_exchange_weak(head, note, Ordering::Release, Ordering::Relaxed) {
++            Ok(_) => return,
++            Err(now) => head = now,
++        }
++    }
++}
++
++/// Free the allocations of the detached threads that are gone. `true` if some
++/// are still there.
++fn free_the_gone() -> bool {
++    let mut left = false;
++    let mut note = DETACHED.swap(ptr::null_mut(), Ordering::Acquire);
++    while !note.is_null() {
++        // SAFETY: a note from the list, which is ours since the swap, in an
++        // allocation that only this function frees.
++        let Detached { next, tid, stack, stack_layout } = unsafe { note.read() };
++        // SAFETY: a tid, and no address.
++        match unsafe { reemplazo_syscall(NR_THREAD_DETACH, u64::from(tid), 0) } {
++            0 => {
++                left = true;
++                // SAFETY: live, because its thread is, and out of the list.
++                unsafe { keep(note) };
++            }
++            // SAFETY: the allocation that `new` made for `tid`. That thread was
++            // there when it was detached and is not now, and no other gets its
++            // tid, so nothing runs on it. The note in it was read above.
++            EINVAL => unsafe { System.dealloc(stack, stack_layout) },
++            _ => crate::process::abort(),
++        }
++        note = next;
++    }
++    left
++}
++
+ impl Thread {
+     /// Creates a thread running `init` on a fresh stack of `stack` bytes.
+     ///
+@@ -163,6 +241,7 @@
+     /// Upstream's `thread::Builder::spawn_unchecked` contract: the data
+     /// behind `init` must outlive the new thread until it is joined.
+     pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
++        free_the_gone();
+         // One allocation: [TLS block | usable stack], rounded to 16 so both
+         // `stack_top` and `tls` satisfy row 52's alignment floor.
+         let Some(usable) = align16(stack.max(MIN_STACK)) else {
+@@ -202,7 +281,7 @@
+         // boxed init the trampoline reconstructs, `stack_top`/`tls` the
+         // live allocation's top and base — all validated by the kernel
+         // (row 52) before anything is created. `a4` rides in `r10`.
+-        let result = unsafe {
++        let create = || unsafe {
+             reemplazo_syscall4(
+                 NR_THREAD_CREATE,
+                 thread_start as *const () as usize as u64,
+@@ -211,6 +290,15 @@
+                 base as u64,
+             )
+         };
++        let mut result = create();
++        for _ in 0..PLACE_TRIES {
++            // Without a detached thread no place gets free by itself.
++            if result != EAGAIN || !free_the_gone() {
++                break;
++            }
++            sleep(PLACE_WAIT);
++            result = create();
++        }
+         if result <= 0 {
+             // The thread was not created, so the kernel consumed nothing:
+             // reconstruct-and-drop the box (hermit's rule — the closure
+@@ -221,8 +309,8 @@
+                     data as usize,
+                 )))
+             };
+-            // SAFETY: exactly the allocation made above; nothing else can
+-            // free it (there is no `Drop` on `Thread`).
++            // SAFETY: exactly the allocation made above; there is no `Thread`
++            // yet that could free it.
+             unsafe { System.dealloc(base, layout) };
+             // Fail-closed errno mapping: the kernel's own negative value,
+             // decoded by D2's `sys/io/error` backend (EAGAIN for a full
+@@ -238,22 +326,48 @@
+     /// joined exactly once, so an errno means the runtime's bookkeeping is
+     /// broken (packet `41` §8.4's fail-loud rule).
+     pub fn join(self) {
++        // Joined, so not to be detached.
++        let this = ManuallyDrop::new(self);
+         let mut code: i64 = 0;
+         // SAFETY: `code_out` is this frame's own live i64; the kernel
+         // validates all eight bytes before writing (row 53). The exit code
+         // itself is intentionally unused — the spawn's result rode the
+         // `Packet`.
+         let result = unsafe {
+-            reemplazo_syscall3(NR_THREAD_JOIN, u64::from(self.tid), (&mut code as *mut i64) as u64, 0)
++            reemplazo_syscall3(NR_THREAD_JOIN, u64::from(this.tid), (&mut code as *mut i64) as u64, 0)
+         };
+         if result != 0 {
+             crate::process::abort();
+         }
+         // The target is reaped: it can never run on this stack again.
+-        // SAFETY: exactly the allocation `new` made, freed here once; no
+-        // other path frees it (no `Drop`), so a detached handle leaks the
+-        // stack instead of freeing a stack its thread may still own.
+-        unsafe { System.dealloc(self.stack, self.stack_layout) };
++        // SAFETY: exactly the allocation `new` made, freed here once: `drop`,
++        // the other path, never runs for `this`.
++        unsafe { System.dealloc(this.stack, this.stack_layout) };
++    }
++}
++
++impl Drop for Thread {
++    /// Nobody will join it. An errno aborts as in `join`: the tid is ours and
++    /// was never joined.
++    fn drop(&mut self) {
++        // SAFETY: a tid, and no address.
++        if unsafe { reemplazo_syscall(NR_THREAD_DETACH, u64::from(self.tid), 0) } != 0 {
++            crate::process::abort();
++        }
++        // SAFETY: inside the TLS block of an allocation that this handle owns
++        // and gives up here, aligned for a note, and past what the thread, if it
++        // still runs, uses (`NOTE_OFFSET`).
++        unsafe {
++            let note = self.stack.add(NOTE_OFFSET).cast::<Detached>();
++            note.write(Detached {
++                next: ptr::null_mut(),
++                tid: self.tid,
++                stack: self.stack,
++                stack_layout: self.stack_layout,
++            });
++            keep(note);
++        }
++        free_the_gone();
+     }
+ }
+ 

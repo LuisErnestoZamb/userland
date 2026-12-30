@@ -7,12 +7,12 @@ Run from user/stdpal/:
 
 The generated rust-src tree and all binaries/logs stay under target/. The
 tracked patches are never edited by the mutation sweep; the fake kernel
-lives in `harness.rs`, so its three kernel-layer mutations edit that file
+lives in `harness.rs`, so its four kernel-layer mutations edit that file
 temporarily and restore it — same restore-and-verify discipline, one extra
 restored path.
 
 Gates: the patch series prepares, the harness compiles with
-`-D warnings`, 17 tests pass, and each of the seven required mutations turns
+`-D warnings`, 21 tests pass, and each of the eleven required mutations turns
 the suite red for its named witness. The thread/futex/yield/clock numbers
 and the per-process thread cap are re-read from the live kernel sources on
 every run and pinned against the backends' own constants, and the seam's
@@ -46,7 +46,7 @@ SEAM = TREE / "std/src/sys/reemplazo.rs"
 KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 HARNESS = STDPAL / "thread-harness/harness.rs"
 
-EXPECTED_TESTS = "test result: ok. 17 passed;"
+EXPECTED_TESTS = "test result: ok. 21 passed;"
 
 
 def run(
@@ -114,6 +114,7 @@ def generate_caps() -> dict[str, int]:
         "NR_THREAD_CREATE",
         "NR_THREAD_JOIN",
         "NR_THREAD_EXIT",
+        "NR_THREAD_DETACH",
         "NR_TLS_SET",
         "NR_FUTEX_WAIT",
         "NR_FUTEX_WAKE",
@@ -136,6 +137,7 @@ def generate_caps() -> dict[str, int]:
         "NR_THREAD_CREATE": 52,
         "NR_THREAD_JOIN": 53,
         "NR_THREAD_EXIT": 54,
+        "NR_THREAD_DETACH": 93,
         "NR_TLS_SET": 55,
         "NR_FUTEX_WAIT": 56,
         "NR_FUTEX_WAKE": 57,
@@ -171,6 +173,7 @@ def assert_pal_constants(caps: dict[str, int]) -> None:
                 f"const NR_THREAD_CREATE: u64 = {caps['NR_THREAD_CREATE']};",
                 f"const NR_THREAD_JOIN: u64 = {caps['NR_THREAD_JOIN']};",
                 f"const NR_THREAD_EXIT: u64 = {caps['NR_THREAD_EXIT']};",
+                f"const NR_THREAD_DETACH: u64 = {caps['NR_THREAD_DETACH']};",
                 f"const NR_YIELD: u64 = {caps['NR_YIELD']};",
                 f"const NR_CLOCK_MONOTONIC: u64 = {caps['NR_CLOCK_MONOTONIC']};",
                 f"const NR_CLOCK_SLEEP: u64 = {caps['NR_CLOCK_SLEEP']};",
@@ -259,6 +262,7 @@ def replace_once(source: str, old: str, new: str) -> str:
 JOIN_WAIT_BLOCK = """            if fake.threads.get(&tid).is_some_and(|t| t.state == State::Running) {
                 // Park until the target exits (row 53: the target itself is
                 // the runnable sibling, so no no-progress refusal applies).
+                fake.joining.push(tid);
                 loop {
                     fake = CV.wait(fake).unwrap_or_else(std::sync::PoisonError::into_inner);
                     match fake.threads.get(&tid) {
@@ -267,6 +271,7 @@ JOIN_WAIT_BLOCK = """            if fake.threads.get(&tid).is_some_and(|t| t.sta
                         None => return -1,
                     }
                 }
+                fake.joining.retain(|joined| *joined != tid);
             }
 """
 
@@ -274,9 +279,9 @@ JOIN_WAIT_BLOCK = """            if fake.threads.get(&tid).is_some_and(|t| t.sta
 def mutations(
     thread_source: str, futex_source: str, harness_source: str, nr_clock_monotonic: int
 ) -> list[tuple[str, Path, str, str]]:
-    """The seven mutations, each with its named witness test.
+    """The eleven mutations, each with its named witness test.
 
-    Four mutate the generated backends (the `std` side), three mutate the
+    Seven mutate the generated backends (the `std` side), four mutate the
     fake kernel in `harness.rs` (the kernel-model side — in a host harness
     the model *is* the kernel, so packet 41's kernel-layer mutations land
     there).
@@ -316,6 +321,22 @@ def mutations(
         "                Some(t) if t.reaped => return -1, // EINVAL: already reaped\n",
         "",
     )
+    detached_stack_leaks = replace_once(
+        thread_source,
+        "            EINVAL => unsafe { System.dealloc(stack, stack_layout) },\n",
+        "            EINVAL => { let _ = (stack, stack_layout); }\n",
+    )
+    running_stack_is_freed = replace_once(
+        thread_source,
+        "                unsafe { keep(note) };\n",
+        "                unsafe { System.dealloc(stack, stack_layout) };\n",
+    )
+    spawn_does_not_wait = replace_once(
+        thread_source, "const PLACE_TRIES: u32 = 10;", "const PLACE_TRIES: u32 = 0;"
+    )
+    detached_keeps_its_place = replace_once(
+        harness_source, "                t.reaped = t.detached;\n", ""
+    )
     return [
         ("trampoline_skips_tls_dtors", THREAD_PAL, skip_dtors,
          "thread_exit_runs_registered_tls_dtors_and_thread_cleanup"),
@@ -331,6 +352,14 @@ def mutations(
          "thread_new_spawns_the_entry_and_records_the_contract"),
         ("join_skips_the_reap_once_check", HARNESS, join_skips_reap_once,
          "thread_join_refuses_a_second_join_and_self_join"),
+        ("detached_stack_is_never_freed", THREAD_PAL, detached_stack_leaks,
+         "detached_threads_give_back_their_place_and_their_stack"),
+        ("running_detached_stack_is_freed", THREAD_PAL, running_stack_is_freed,
+         "a_running_detached_thread_keeps_its_stack_and_its_place"),
+        ("spawn_does_not_wait_for_a_place", THREAD_PAL, spawn_does_not_wait,
+         "a_scope_without_joins_can_be_repeated"),
+        ("detached_thread_keeps_its_place", HARNESS, detached_keeps_its_place,
+         "thread_detach_contract"),
     ]
 
 
@@ -367,7 +396,7 @@ def main() -> int:
         print(main_result.stdout, end="", flush=True)
         if EXPECTED_TESTS not in main_result.stdout:
             raise RuntimeError(
-                f"main harness did not run exactly 17 passing tests; see {LOGS / 'tests.log'}"
+                f"main harness did not run exactly 21 passing tests; see {LOGS / 'tests.log'}"
             )
 
         for name, path, mutated, test_name in mutation_cases:
@@ -407,7 +436,7 @@ def main() -> int:
     if HARNESS.read_text(encoding="utf-8") != original_harness:
         raise RuntimeError("harness was not restored after the mutation sweep")
     print(
-        f"THREAD_HARNESS_OK tests=17 mutations={len(mutation_cases)} survivors=0"
+        f"THREAD_HARNESS_OK tests=21 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 

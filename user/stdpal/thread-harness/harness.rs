@@ -20,6 +20,10 @@
 //!   returns, so the backend's post-syscall abort must stay unreachable).
 //! - **`thread_exit` (54)** records the code, wakes joiners, and parks the
 //!   host thread forever.
+//! - **`thread_detach` (93)** refuses an unknown or joined tid, and one that
+//!   somebody is joining, with `-1`. A detached thread's place is free as soon
+//!   as it ends, or at once if it has; until then a second call is `0`, and
+//!   afterwards `-1`.
 //! - **`tls_set` (55)** refuses 0 and misaligned bases with `-1` and
 //!   records the base on the calling thread.
 //! - **`futex_wait` (56)** returns 0 immediately on a value mismatch (the
@@ -48,13 +52,49 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub use std::alloc;
 pub use std::io;
+
+/// The backend's allocator: the host's, with a record of what is live, which is
+/// only the threads' stacks. Freeing one whose thread still runs is a failure.
+mod alloc {
+    use super::{BTreeSet, Mutex, State, kernel};
+    use std::alloc::Layout;
+    pub use std::alloc::GlobalAlloc;
+
+    static LIVE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+    pub struct System;
+
+    // SAFETY: the host's allocator does the work.
+    unsafe impl GlobalAlloc for System {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract.
+            let base = unsafe { std::alloc::System.alloc(layout) };
+            LIVE.lock().unwrap().insert(base as usize);
+            base
+        }
+
+        unsafe fn dealloc(&self, base: *mut u8, layout: Layout) {
+            let in_use = kernel()
+                .threads
+                .values()
+                .any(|t| t.state == State::Running && t.tls == base as u64);
+            assert!(!in_use, "the stack of a running thread was freed");
+            assert!(LIVE.lock().unwrap().remove(&(base as usize)), "a stack was freed twice");
+            // SAFETY: the caller's contract.
+            unsafe { std::alloc::System.dealloc(base, layout) };
+        }
+    }
+
+    pub fn live_stacks() -> usize {
+        LIVE.lock().unwrap().len()
+    }
+}
 
 // The key backend calls `rtabort!` on an invariant violation; this is the
 // host equivalent (std's own rtabort prints and aborts the same way).
@@ -167,6 +207,7 @@ struct FakeThread {
     state: State,
     exit_code: i64,
     reaped: bool,
+    detached: bool,
     tls: u64,
     stack_top: u64,
 }
@@ -185,6 +226,10 @@ struct FakeKernel {
     next_tid: u32,
     /// `(address, wake flag)` pairs parked in `futex_wait`.
     waiters: Vec<(u64, Arc<AtomicBool>)>,
+    /// The tids that a `thread_join` waits for.
+    joining: Vec<u32>,
+    /// How long a thread takes from its last instruction to its end.
+    exit_takes: Duration,
     calls: Vec<Call>,
     /// The start of the timeline that `clock_monotonic` (42) reports and the
     /// futex deadlines are computed on. A test moves it back to give the fake
@@ -206,6 +251,7 @@ impl FakeKernel {
                 state: State::Running,
                 exit_code: 0,
                 reaped: false,
+                detached: false,
                 tls: 0,
                 stack_top: 0,
             },
@@ -214,6 +260,8 @@ impl FakeKernel {
             threads,
             next_tid: 1,
             waiters: Vec::new(),
+            joining: Vec::new(),
+            exit_takes: Duration::ZERO,
             calls: Vec::new(),
             start: Instant::now(),
             fail_create: None,
@@ -266,6 +314,7 @@ fn record_exit(tid: u32, code: i64) {
             if t.state == State::Running {
                 t.state = State::Exited;
                 t.exit_code = code;
+                t.reaped = t.detached;
             }
         }
     }
@@ -282,9 +331,13 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
     match nr {
         NR_YIELD => 0,
         NR_CLOCK_MONOTONIC => fake.now_ns() as i64,
-        // The clock harness owns `sleep`; the thread harness only needs a
-        // live dispatch so an accidental sleep cannot panic the suite.
-        NR_CLOCK_SLEEP => 0,
+        // The clock harness owns `sleep`. Here it is what lets the other
+        // threads go on, so it is long enough for a busy host to do that.
+        NR_CLOCK_SLEEP => {
+            drop(fake);
+            std::thread::sleep(Duration::from_millis(20));
+            0
+        }
         NR_TLS_SET => {
             // Row 55: non-zero, 16-byte aligned, else EINVAL. A rejected
             // value records nothing (fail closed).
@@ -323,6 +376,7 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
                     state: State::Running,
                     exit_code: 0,
                     reaped: false,
+                    detached: false,
                     tls: a4,
                     stack_top: a3,
                 },
@@ -359,11 +413,13 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
             match fake.threads.get(&tid) {
                 None => return -1, // EINVAL: unknown tid
                 Some(t) if t.reaped => return -1, // EINVAL: already reaped
+                Some(t) if t.detached => return -1, // EINVAL: nobody joins it
                 Some(_) => {}
             }
             if fake.threads.get(&tid).is_some_and(|t| t.state == State::Running) {
                 // Park until the target exits (row 53: the target itself is
                 // the runnable sibling, so no no-progress refusal applies).
+                fake.joining.push(tid);
                 loop {
                     fake = CV.wait(fake).unwrap_or_else(std::sync::PoisonError::into_inner);
                     match fake.threads.get(&tid) {
@@ -372,6 +428,7 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
                         None => return -1,
                     }
                 }
+                fake.joining.retain(|joined| *joined != tid);
             }
             let Some(target) = fake.threads.get(&tid) else {
                 return -1;
@@ -385,13 +442,29 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
             unsafe { (a2 as *mut i64).write(code) };
             0
         }
+        NR_THREAD_DETACH => {
+            let tid = a1 as u32;
+            if fake.joining.contains(&tid) {
+                return -1; // EINVAL: somebody is joining it
+            }
+            match fake.threads.get_mut(&tid) {
+                Some(t) if !t.reaped => {
+                    t.detached = true;
+                    t.reaped = t.state == State::Exited;
+                    0
+                }
+                _ => -1, // EINVAL: unknown, joined or gone
+            }
+        }
         NR_THREAD_EXIT => {
             let me = CURRENT_TID.with(|t| t.get());
             // Row 54 never returns to the calling thread: release the lock
             // first (std's mutex is not reentrant), record the exit, then
             // park the host thread forever — one leaked parked thread per
             // spawned test thread, bounded by the suite.
+            let exit_takes = fake.exit_takes;
             drop(fake);
+            std::thread::sleep(exit_takes);
             record_exit(me, a1 as i64);
             loop {
                 std::thread::park();
@@ -922,4 +995,139 @@ fn yield_now_dispatches_the_kernel_yield_and_parallelism_is_one() {
         64 * 1024,
         "the default stack is the unsupported 64 KiB the page budget derives from"
     );
+}
+
+/// More than the table holds, one after the other.
+const DETACHED_SPAWNS: usize = 3 * MAX_THREADS_PER_PROC;
+/// How long a test waits for another thread before it fails.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < PATIENCE, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn spawn_pal(run: impl FnOnce() + Send + 'static) -> io::Result<thread_pal::Thread> {
+    let init = Box::new(thread::ThreadInit { rust_start: Box::new(run) });
+    // SAFETY: the closure owns everything that it uses.
+    unsafe { thread_pal::Thread::new(64 * 1024, init) }
+}
+
+fn only_main_is_left() -> bool {
+    kernel().live_count() == 1
+}
+
+/// Once every detached thread is gone, the next spawn frees all their stacks.
+/// The backend's list outlives a test, so each one that detaches ends with this.
+fn no_stack_is_left() {
+    until("a detached thread kept its place", only_main_is_left);
+    spawn_pal(|| ()).expect("a place is free").join();
+    assert_eq!(alloc::live_stacks(), 0, "the stack of a detached thread leaked");
+}
+
+#[test]
+fn detached_threads_give_back_their_place_and_their_stack() {
+    reset();
+    let ran = Arc::new(AtomicUsize::new(0));
+    for spawned in 1..=DETACHED_SPAWNS {
+        let ran_there = Arc::clone(&ran);
+        let handle = spawn_pal(move || {
+            ran_there.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap_or_else(|e| panic!("spawn {spawned} without a join: {e}"));
+        // Half of them end before their handle is dropped.
+        if spawned % 2 == 0 {
+            until("the thread did not end", || {
+                kernel().threads[&(spawned as u32)].state == State::Exited
+            });
+        }
+        drop(handle);
+        until("the detached thread did not run", || ran.load(Ordering::SeqCst) == spawned);
+        assert!(
+            alloc::live_stacks() < MAX_THREADS_PER_PROC,
+            "the stacks of detached threads add up"
+        );
+    }
+    no_stack_is_left();
+}
+
+/// What `thread::scope` does with handles that nobody joins: it goes on when the
+/// last closure is over, which is before that thread has ended.
+#[test]
+fn a_scope_without_joins_can_be_repeated() {
+    reset();
+    kernel().exit_takes = Duration::from_millis(5);
+    for round in 0..DETACHED_SPAWNS {
+        let running = Arc::new(AtomicUsize::new(MAX_THREADS_PER_PROC - 1));
+        for _ in 1..MAX_THREADS_PER_PROC {
+            let running_there = Arc::clone(&running);
+            let handle = spawn_pal(move || {
+                running_there.fetch_sub(1, Ordering::SeqCst);
+            });
+            drop(handle.unwrap_or_else(|e| panic!("round {round}: {e}")));
+        }
+        until("the scope did not end", || running.load(Ordering::SeqCst) == 0);
+    }
+    no_stack_is_left();
+}
+
+#[test]
+fn a_running_detached_thread_keeps_its_stack_and_its_place() {
+    reset();
+    let open = Arc::new(AtomicBool::new(false));
+    for _ in 1..MAX_THREADS_PER_PROC {
+        let open_there = Arc::clone(&open);
+        let handle = spawn_pal(move || {
+            while !open_there.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        drop(handle.expect("the table has a place"));
+    }
+    let refused = spawn_pal(|| ()).map(drop).expect_err("the table is full");
+    assert_eq!(refused.raw_os_error(), Some(-11), "a full table is EAGAIN");
+    assert_eq!(alloc::live_stacks(), MAX_THREADS_PER_PROC - 1, "one stack for each that runs");
+    open.store(true, Ordering::SeqCst);
+    no_stack_is_left();
+}
+
+#[test]
+fn thread_detach_contract() {
+    reset();
+    let detach = |tid: i64| syscall3(NR_THREAD_DETACH, tid as u64, 0, 0);
+    assert_eq!(detach(99), -1, "an unknown tid is EINVAL");
+
+    let joined = create_trivial();
+    assert_eq!(join_tid(joined as u64).0, 0);
+    assert_eq!(detach(joined), -1, "a joined tid is EINVAL");
+
+    kernel().exit_takes = Duration::from_millis(100);
+    let open = Arc::new(AtomicBool::new(false));
+    let gated = || {
+        let open_there = Arc::clone(&open);
+        spawn_pal(move || {
+            while !open_there.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .expect("the table has a place")
+    };
+    // Tids are given in order.
+    let (waited_for, detached) = (joined + 1, joined + 2);
+    let handle = gated();
+    let joiner = std::thread::spawn(move || handle.join());
+    until("nobody joins", || kernel().joining.contains(&(waited_for as u32)));
+    assert_eq!(detach(waited_for), -1, "a tid that somebody joins is EINVAL");
+
+    drop(gated());
+    assert_eq!(detach(detached), 0, "again while it runs is 0");
+    assert_eq!(join_tid(detached as u64).0, -1, "nobody joins a detached thread");
+    open.store(true, Ordering::SeqCst);
+    joiner.join().expect("the join ends");
+    until("the detached thread did not end", only_main_is_left);
+    assert_eq!(detach(detached), -1, "once it is gone it is EINVAL");
+    no_stack_is_left();
 }
