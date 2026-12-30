@@ -18,6 +18,10 @@ const LONG: Duration = Duration::from_secs(60);
 /// The case `arguments`, with those that `std-smoke` gives it (`RT_ARGUMENTS`).
 const ARGUMENTS: [&str; 4] = ["/GIT.ELF", "arguments", "", "forty two"];
 
+/// How many lines the case `print` gives, the same as `PRINTED_LINES` in
+/// `std-smoke`: more than a pipe holds.
+const PRINTED_LINES: usize = 1000;
+
 /// Start a thread that is asleep for longer than the process lives.
 fn sleeper() {
     thread::spawn(|| thread::sleep(LONG));
@@ -55,6 +59,14 @@ fn main() -> Result<ExitCode, String> {
         Some("flush") => {
             print!("STD_RT_OK flushed after main");
             Ok(ExitCode::from(12))
+        }
+        // Its stdout is a pipe here, and nobody reads it at first. `println!`
+        // panics if it cannot write.
+        Some("print") => {
+            for line in 0..PRINTED_LINES {
+                println!("printed line {line}");
+            }
+            Ok(ExitCode::SUCCESS)
         }
         case => {
             println!("STD_SMOKE_FAIL: rt case {case:?}");

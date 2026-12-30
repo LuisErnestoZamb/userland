@@ -53,7 +53,11 @@
 //!     than the kernel keeps, in order, a read that waits for a late writer, the
 //!     end after the last writer, `BrokenPipe` without a reader, and more pipes
 //!     one after the other than the kernel has;
-//! 15. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
+//! 15. `STD_PIPE_FULL_OK` — `std-rt` with a pipe as its stdout (system call 94)
+//!     prints more than the pipe holds while nobody reads: `println!` waits
+//!     (patch `0020`), then every line arrives in order, and the child ends with
+//!     the status 0;
+//! 16. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
 //!     and the process leaves through std's real exit path (patch `0008`'s
 //!     TLS-destructor walk, then kernel exit syscall 1), which the kernel
 //!     answers with `USER_RETURN_OK`.
@@ -297,10 +301,15 @@ fn typed_line() -> String {
     line
 }
 
+const NR_CLOSE: u64 = 11;
+const NR_READ: u64 = 12;
 const NR_WAITPID: u64 = 23;
 const NR_FUTEX_WAKE: u64 = 57;
+const NR_PIPE_CREATE: u64 = 60;
 const NR_SPAWN_PATH: u64 = 61;
+const NR_SPAWN_STDIO: u64 = 94;
 const EFAULT: i64 = -2;
+const EAGAIN: i64 = -11;
 const EBUSY: i64 = -16;
 
 /// The kernel's name for the boot module `init`, which is this program.
@@ -312,13 +321,18 @@ const ARGUMENTS: [&str; 3] = ["std-smoke", "--value", "forty two"];
 const ARGUMENTS_MATCH: i32 = 7;
 
 /// A raw call, for what `std` does not offer: a process whose first argument is
-/// not its own name, and the kernel's answer about an address.
+/// not its own name, one with a pipe as a stream, and the kernel's answer about
+/// an address.
 ///
 /// # Safety
 ///
 /// `nr` is a system call that takes these arguments; an address among them is
 /// followed by the length of a buffer that is live for the whole call.
-unsafe fn syscall(nr: u64, args: [u64; 4]) -> i64 {
+unsafe fn syscall<const N: usize>(nr: u64, args: [u64; N]) -> i64 {
+    const { assert!(N <= 6) };
+    let mut all = [0; 6];
+    all[..N].copy_from_slice(&args);
+    let args = all;
     let result;
     // SAFETY: the gate takes the number in rax and the arguments in these
     // registers, changes only rax, and runs on the kernel's stack. The caller
@@ -331,6 +345,8 @@ unsafe fn syscall(nr: u64, args: [u64; 4]) -> i64 {
             in("rsi") args[1],
             in("rdx") args[2],
             in("r10") args[3],
+            in("r8") args[4],
+            in("r9") args[5],
             options(nostack),
         );
     }
@@ -342,13 +358,19 @@ fn run_self(arguments: &[&str]) -> i64 {
     run(SELF_IMAGE, arguments)
 }
 
-/// Start the program `image` with `arguments` and return its exit status.
-fn run(image: &str, arguments: &[&str]) -> i64 {
+/// The arguments as the kernel takes them, each with a zero after it.
+fn argument_block(arguments: &[&str]) -> Vec<u8> {
     let mut argv = Vec::new();
     for argument in arguments {
         argv.extend_from_slice(argument.as_bytes());
         argv.push(0);
     }
+    argv
+}
+
+/// Start the program `image` with `arguments` and return its exit status.
+fn run(image: &str, arguments: &[&str]) -> i64 {
+    let argv = argument_block(arguments);
     // SAFETY: `spawn_path` reads the path and the argument block, two live
     // buffers passed with their exact lengths.
     let pid = unsafe {
@@ -365,15 +387,25 @@ fn run(image: &str, arguments: &[&str]) -> i64 {
     if pid <= 0 {
         fail(&format!("{} spawn: {pid}", arguments[0]));
     }
+    exit_status(arguments[0], pid)
+}
+
+/// The exit status of the child `pid`, or `EBUSY` while it runs.
+fn try_exit_status(pid: i64) -> i64 {
+    // SAFETY: `waitpid` takes a pid and options, and no address.
+    unsafe { syscall(NR_WAITPID, [pid as u64, 0]) }
+}
+
+/// Wait for the child `pid`, with a limit.
+fn exit_status(case: &str, pid: i64) -> i64 {
     let start = Instant::now();
     loop {
-        // SAFETY: `waitpid` takes a pid and options, and no address.
-        let status = unsafe { syscall(NR_WAITPID, [pid as u64, 0, 0, 0]) };
+        let status = try_exit_status(pid);
         if status != EBUSY {
             return status;
         }
         if start.elapsed() >= ANSWER_LIMIT {
-            fail(&format!("{} process did not end", arguments[0]));
+            fail(&format!("{case} process did not end"));
         }
         std::thread::sleep(POLL);
     }
@@ -933,6 +965,113 @@ fn pipes() {
 }
 
 /// Fail loud: the lane greps for this exact prefix and turns it red.
+/// What a pipe of the kernel holds (`PIPE_CAP` in `kernel/src/userland/pipe.rs`).
+const PIPE_CAP: usize = 4096;
+/// The lines of `std-rt`'s case `print`, the same number as there.
+const PRINTED_LINES: usize = 1000;
+/// Enough for the child to start and to fill the pipe. It would print all of it
+/// in this time if somebody read.
+const NOBODY_READS: Duration = Duration::from_secs(1);
+
+/// Start `std-rt` with the writing end of a pipe as its stdout, and read only
+/// after the pipe is full. Returns how many bytes it printed.
+fn printing_into_a_full_pipe() -> usize {
+    let mut ends = [0_u64; 2];
+    // SAFETY: `pipe_create` writes two `u64` into this live buffer of 16 bytes.
+    let made = unsafe {
+        syscall(
+            NR_PIPE_CREATE,
+            [ends.as_mut_ptr() as u64, size_of_val(&ends) as u64],
+        )
+    };
+    if made != 0 {
+        fail(&format!("full pipe: create: {made}"));
+    }
+    let [reader, writer] = ends;
+    let close = |end: u64, case: &str| {
+        // SAFETY: `close` takes a descriptor, and no address.
+        must(unsafe { syscall(NR_CLOSE, [end]) } == 0, case);
+    };
+
+    let argv = argument_block(&[RT_IMAGE, "print"]);
+    // 0 and 2 are those of this process, so that a panic reaches the lane.
+    let streams = [0, writer, 0];
+    // SAFETY: `spawn_stdio` reads the path, the argument block and the map of
+    // three `u64`: live buffers passed with their exact lengths.
+    let pid = unsafe {
+        syscall(
+            NR_SPAWN_STDIO,
+            [
+                RT_IMAGE.as_ptr() as u64,
+                RT_IMAGE.len() as u64,
+                argv.as_ptr() as u64,
+                argv.len() as u64,
+                streams.as_ptr() as u64,
+                size_of_val(&streams) as u64,
+            ],
+        )
+    };
+    if pid <= 0 {
+        fail(&format!("full pipe: spawn: {pid}"));
+    }
+    // The child has its own. With this one open the pipe would never end.
+    close(writer, "full pipe: close the writing end");
+
+    thread::sleep(NOBODY_READS);
+    let status = try_exit_status(pid);
+    if status != EBUSY {
+        fail(&format!("full pipe: the child did not wait: {status}"));
+    }
+
+    let mut printed = Vec::new();
+    let mut chunk = [0_u8; PIPE_CAP + 1];
+    let start = Instant::now();
+    loop {
+        // SAFETY: `read` writes into this live buffer, passed with its length.
+        let count = unsafe {
+            syscall(
+                NR_READ,
+                [reader, chunk.as_mut_ptr() as u64, chunk.len() as u64],
+            )
+        };
+        match count {
+            0 => break,
+            EAGAIN => thread::sleep(POLL),
+            1.. => {
+                // The first read takes all that the pipe holds.
+                if printed.is_empty() && count != PIPE_CAP as i64 {
+                    fail(&format!("full pipe: it held {count} bytes"));
+                }
+                printed.extend_from_slice(&chunk[..count as usize]);
+            }
+            _ => fail(&format!("full pipe: read: {count}")),
+        }
+        must(start.elapsed() < ANSWER_LIMIT, "full pipe: it has no end");
+    }
+    close(reader, "full pipe: close the reading end");
+
+    let expected: String = (0..PRINTED_LINES)
+        .map(|line| format!("printed line {line}\n"))
+        .collect();
+    must(
+        expected.len() > 2 * PIPE_CAP,
+        "full pipe: too little to fill it",
+    );
+    if printed != expected.as_bytes() {
+        let same = printed.iter().zip(expected.as_bytes());
+        let same = same.take_while(|(got, want)| got == want).count();
+        let (got, want) = (printed.len(), expected.len());
+        fail(&format!(
+            "full pipe: {got} bytes of {want}, the first {same} right"
+        ));
+    }
+    let status = exit_status("full pipe", pid);
+    if status != 0 {
+        fail(&format!("full pipe: exit status {status}"));
+    }
+    printed.len()
+}
+
 fn fail(case: &str) -> ! {
     println!("STD_SMOKE_FAIL: {case}");
     std::process::exit(1)
@@ -1092,7 +1231,11 @@ pub extern "C" fn main() -> ! {
     pipes();
     println!("STD_PIPE_OK bytes={PIPE_BYTES}");
 
-    // 15. exit status — every check above passed, so the status is 0.
+    // 15. a child that prints into a pipe that nobody reads yet.
+    let bytes = printing_into_a_full_pipe();
+    println!("STD_PIPE_FULL_OK bytes={bytes}");
+
+    // 16. exit status — every check above passed, so the status is 0.
     println!("STD_LINKED_EXIT_OK status=0");
     std::process::exit(0)
 }

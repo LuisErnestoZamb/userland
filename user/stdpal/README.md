@@ -103,7 +103,7 @@ STD_LINKED_THREAD_OK  STD_LINKED_TIME_OK   STD_ALLOC_ARENA_OK
 STD_STDERR_OK         STD_HASHMAP_OK       STD_STDIN_WAITING
 STD_STDIN_OK          STD_ARGS_OK          STD_SYNC_OK
 STD_RT_OK             STD_PROCESS_OK       STD_PIPE_OK
-STD_LINKED_EXIT_OK    USER_RETURN_OK
+STD_PIPE_FULL_OK      STD_LINKED_EXIT_OK   USER_RETURN_OK
 ```
 
 A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails. The
@@ -117,8 +117,9 @@ overflows a stack on purpose. So are the ones before `STD_RT_OK` and
 with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 
 - any run on real hardware;
-- upstream's `rt` startup, `std::process` and `io::pipe` in ring 3: the examples
-  link, but the lane has not run since they were added;
+- upstream's `rt` startup, `std::process`, `io::pipe` and `println!` into a full
+  pipe in ring 3: the examples link, but the lane has not run since they were
+  added;
 - that the arena's cycles cross the whole address window in ring 3: `std-smoke`
   does it before `STD_ALLOC_ARENA_OK`, but the lane has not run since the cycles
   were raised for the window of 1006 MiB;
@@ -130,7 +131,8 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   because no system call gives it;
 - a read or a write that waits for a pipe for more than 60 s: it is `TimedOut`,
   also when the other end is only slow;
-- a pipe as a stream of a child, and `try_clone` of an end. A child also holds
+- a pipe as a stream of a `Command`, and `try_clone` of an end. `std-smoke`
+  starts a child with a pipe by the system call 94 itself. A child also holds
   both ends of its parent's pipes until it ends, because the kernel gives them
   to it, so meanwhile a reader in the parent does not see the end;
 - `std::net`, which has no backend here;
