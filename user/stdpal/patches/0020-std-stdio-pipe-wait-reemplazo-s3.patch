@@ -1,0 +1,218 @@
+diff --git a/library/std/src/sys/pipe/mod.rs b/library/std/src/sys/pipe/mod.rs
+--- a/library/std/src/sys/pipe/mod.rs
++++ b/library/std/src/sys/pipe/mod.rs
+@@ -15,7 +15,9 @@ cfg_select! {
+     }
+     target_os = "reemplazo" => {
+         mod reemplazo;
++        mod reemplazo_wait;
+         pub use reemplazo::{Pipe, pipe};
++        pub(crate) use reemplazo_wait::until_ready;
+     }
+     _ => {
+         mod unsupported;
+diff --git a/library/std/src/sys/pipe/reemplazo.rs b/library/std/src/sys/pipe/reemplazo.rs
+--- a/library/std/src/sys/pipe/reemplazo.rs
++++ b/library/std/src/sys/pipe/reemplazo.rs
+@@ -2,9 +2,8 @@
+ //! (11, 12 and 13) on its two descriptors.
+ //!
+ //! The kernel's calls never wait: they answer `EAGAIN` while the pipe is empty,
+-//! or full. So `read` and `write` ask again until there is something to do. They
+-//! let the other threads run first, and sleep between tries after [`YIELDS`] of
+-//! them, so that a long wait does not keep the processor busy.
++//! or full. So `read` and `write` ask again until there is something to do, up to
++//! the limit of [`until_ready`].
+ //!
+ //! A child gets both ends of each pipe that its parent has when it starts,
+ //! because the kernel gives them, but `std` in the child has no way to reach
+@@ -12,26 +11,20 @@
+ //! the pipe for its reader.
+ 
+ use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall3};
++use super::until_ready;
+ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
+-use crate::thread;
+-use crate::time::Duration;
+ 
+ const NR_CLOSE: u64 = 11;
+ const NR_READ: u64 = 12;
+ const NR_WRITE: u64 = 13;
+ const NR_PIPE_CREATE: u64 = 60;
+ 
+-/// From `read`: empty, with a writer. From `write`: full, with a reader.
+-const EAGAIN: i64 = -11;
+ /// From `write`: there is no reader any more. The ABI has no `EPIPE`.
+ const EPERM: i64 = -13;
+ 
+ /// The kernel refuses a longer buffer.
+ const MAX_IO_LEN: usize = 64 * 1024;
+ 
+-const YIELDS: u32 = 32;
+-const PAUSE: Duration = Duration::from_millis(1);
+-
+ /// One end of a pipe, which only this value names.
+ #[derive(Debug)]
+ pub struct Pipe {
+@@ -54,23 +47,6 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+     Ok((reader, writer))
+ }
+ 
+-/// Ask until the answer is not `EAGAIN`.
+-fn until_ready(ask: impl Fn() -> i64) -> i64 {
+-    let mut tries = 0;
+-    loop {
+-        let answer = ask();
+-        if answer != EAGAIN {
+-            return answer;
+-        }
+-        if tries < YIELDS {
+-            tries += 1;
+-            thread::yield_now();
+-        } else {
+-            thread::sleep(PAUSE);
+-        }
+-    }
+-}
+-
+ impl Pipe {
+     /// A descriptor cannot be duplicated.
+     pub fn try_clone(&self) -> io::Result<Self> {
+@@ -85,7 +61,7 @@ impl Pipe {
+         let at = buf.as_mut_ptr() as u64;
+         // SAFETY: `buf` is exclusively borrowed and at least `length` long.
+         let read =
+-            until_ready(|| unsafe { reemplazo_syscall3(NR_READ, self.fd, at, length as u64) });
++            until_ready(|| unsafe { reemplazo_syscall3(NR_READ, self.fd, at, length as u64) })?;
+         match usize::try_from(read) {
+             Ok(read) => Ok(read.min(length)),
+             Err(_) => Err(io::Error::from_raw_os_error(read as i32)),
+@@ -133,7 +109,7 @@ impl Pipe {
+         let at = buf.as_ptr() as u64;
+         // SAFETY: `buf` is at least `length` long and only read.
+         let written =
+-            until_ready(|| unsafe { reemplazo_syscall3(NR_WRITE, self.fd, at, length as u64) });
++            until_ready(|| unsafe { reemplazo_syscall3(NR_WRITE, self.fd, at, length as u64) })?;
+         match usize::try_from(written) {
+             Ok(written) => Ok(written.min(length)),
+             Err(_) if written == EPERM => Err(io::const_error!(
+diff --git a/library/std/src/sys/pipe/reemplazo_wait.rs b/library/std/src/sys/pipe/reemplazo_wait.rs
+new file mode 100644
+--- /dev/null
++++ b/library/std/src/sys/pipe/reemplazo_wait.rs
+@@ -0,0 +1,45 @@
++//! Waiting for a pipe of Reemplazo, for `io::pipe` and for the standard streams,
++//! which are pipes in a child that was started so.
++//!
++//! The kernel's calls never wait: they answer `EAGAIN` while the pipe is empty,
++//! or full. A wait here has a limit, so that a peer that does nothing is an error
++//! in the end and not a program that hangs in silence.
++
++use crate::io;
++use crate::thread;
++use crate::time::{Duration, Instant};
++
++/// From a read: empty, with a writer. From a write: full, with a reader.
++const EAGAIN: i64 = -11;
++
++/// The other threads and processes run between the first tries. After these it
++/// sleeps, so that a long wait does not keep the processor busy.
++const YIELDS: u32 = 32;
++const PAUSE: Duration = Duration::from_millis(1);
++
++/// The longest wait for one byte, or for room for one.
++const LIMIT: Duration = Duration::from_secs(60);
++
++/// Ask until the answer is not `EAGAIN`, and give it. After [`LIMIT`] of only
++/// `EAGAIN` it is `TimedOut`; nothing was read or written then, and the caller
++/// may try again.
++pub fn until_ready(ask: impl Fn() -> i64) -> io::Result<i64> {
++    for _ in 0..YIELDS {
++        let answer = ask();
++        if answer != EAGAIN {
++            return Ok(answer);
++        }
++        thread::yield_now();
++    }
++    let start = Instant::now();
++    loop {
++        let answer = ask();
++        if answer != EAGAIN {
++            return Ok(answer);
++        }
++        if start.elapsed() >= LIMIT {
++            return Err(io::ErrorKind::TimedOut.into());
++        }
++        thread::sleep(PAUSE);
++    }
++}
+diff --git a/library/std/src/sys/stdio/reemplazo.rs b/library/std/src/sys/stdio/reemplazo.rs
+--- a/library/std/src/sys/stdio/reemplazo.rs
++++ b/library/std/src/sys/stdio/reemplazo.rs
+@@ -10,6 +10,10 @@
+ //! never reach the kernel: [`write_chunked`] splits them so one `write_all`
+ //! of a long line still lands in full.
+ //!
++//! In a child that was started with pipes as its streams, the same two calls go
++//! to those pipes. They may then be short, and answer `EAGAIN` while the pipe is
++//! full, or empty: `until_ready` asks again, up to its limit.
++//!
+ //! Every errno is mapped through `io::Error::from_raw_os_error` (D2's
+ //! `sys/io/error` backend decodes it) and never swallowed: [`is_ebadf`] is
+ //! `false` because the blueprint errno table has no `EBADF` — the kernel
+@@ -18,6 +22,7 @@
+ 
+ use super::super::reemplazo::reemplazo_syscall3;
+ use crate::io;
++use crate::sys::pipe::until_ready;
+ 
+ const NR_WRITE: u64 = 0;
+ const NR_READ: u64 = 4;
+@@ -33,9 +38,11 @@ const MAX_IO_LEN: usize = 64 * 1024;
+ pub const STDIN_BUF_SIZE: usize = crate::sys::io::DEFAULT_BUF_SIZE;
+ 
+ /// Writes `buf` to `fd` in at-most-[`MAX_IO_LEN`] chunks and returns how many
+-/// bytes landed. A negative errno stops the walk and is mapped to
+-/// [`io::Error`]; a zero-length success stops with what landed, which
+-/// `write_all` turns into `WriteZero` instead of a silent short write.
++/// bytes landed. It waits only for the first of them: once some landed, an errno
++/// ends the walk with their count, and the next call meets it again. As the first
++/// answer it is mapped to [`io::Error`]; a zero-length success stops with what
++/// landed, which `write_all` turns into `WriteZero` instead of a silent short
++/// write.
+ fn write_chunked(fd: u64, buf: &[u8]) -> io::Result<usize> {
+     let mut written = 0;
+     while written < buf.len() {
+@@ -44,9 +51,13 @@ fn write_chunked(fd: u64, buf: &[u8]) -> io::Result<usize> {
+         // SAFETY: `chunk` is a live borrow of the caller's buffer for the
+         // duration of the call; the kernel re-validates the range against
+         // the process's VMA map before reading a single byte.
+-        let result = unsafe {
++        let ask = || unsafe {
+             reemplazo_syscall3(NR_WRITE, fd, chunk.as_ptr() as u64, chunk.len() as u64)
+         };
++        let result = if written == 0 { until_ready(ask)? } else { ask() };
++        if result < 0 && written > 0 {
++            break;
++        }
+         if result < 0 {
+             return Err(io::Error::from_raw_os_error(result as i32));
+         }
+@@ -77,11 +88,12 @@ impl io::Read for Stdin {
+         if buf.is_empty() {
+             return Ok(0);
+         }
+-        // SAFETY: `buf` is a live mutable borrow; the kernel validates it
+-        // against the VMA map and only ever writes inside it.
+-        let result = unsafe {
+-            reemplazo_syscall3(NR_READ, STDIN_FD, buf.as_mut_ptr() as u64, buf.len() as u64)
+-        };
++        let at = buf.as_mut_ptr() as u64;
++        // SAFETY: `buf` is a live mutable borrow, at `at`; the kernel validates
++        // it against the VMA map and only ever writes inside it.
++        let result = until_ready(|| unsafe {
++            reemplazo_syscall3(NR_READ, STDIN_FD, at, buf.len() as u64)
++        })?;
+         if result < 0 {
+             Err(io::Error::from_raw_os_error(result as i32))
+         } else {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and prove the exact generated pipe backend (patch 0019).
+"""Compile and prove the exact generated pipe backend (patches 0019 and 0020).
 
 Run from user/stdpal/ with:
 
@@ -7,8 +7,8 @@ Run from user/stdpal/ with:
 
 The syscall numbers, the errnos and the sizes are re-read from the kernel
 sources on every run and pinned against the backend's own constants, so a drift
-fails closed. Each mutation of the generated backend must turn its named test
-red; the backend is restored after them.
+fails closed. Each mutation of the generated files must turn its named test red;
+they are restored after them.
 """
 
 from __future__ import annotations
@@ -26,27 +26,40 @@ KERNEL_REPO = Path(
 OUT = STDPAL / "target" / "pipe-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 BACKEND = SYS / "pipe/reemplazo.rs"
+WAIT = SYS / "pipe/reemplazo_wait.rs"
+STDIO = SYS / "stdio/reemplazo.rs"
 TOOLCHAIN = "nightly-2026-11-20"
-TESTS = 11
+TESTS = 15
 
-# Name, text of the backend, its replacement, and the test that must fail.
+# Name, file, its text, the replacement, and the test that must fail.
 MUTATIONS = [
-    ("empty_is_the_end",
-     "        if tries < YIELDS {",
-     "        if tries == YIELDS {\n            return 0;\n        } else if tries < YIELDS {",
+    ("empty_is_the_end", WAIT,
+     "    let start = Instant::now();", "    return Ok(0);\n    #[allow(unreachable_code)]\n    let start = Instant::now();",
      "a_read_waits_for_the_writer_asleep"),
-    ("wait_never_sleeps",
-     "        if tries < YIELDS {", "        if tries < u32::MAX {",
+    ("wait_never_sleeps", WAIT,
+     "        thread::sleep(PAUSE);", "        thread::yield_now();",
      "a_read_waits_for_the_writer_asleep"),
-    ("broken_pipe_is_a_refusal",
+    ("wait_has_no_limit", WAIT,
+     "        if start.elapsed() >= LIMIT {", "        if start.elapsed() == Duration::MAX {",
+     "a_wait_without_an_answer_ends_in_an_error"),
+    ("broken_pipe_is_a_refusal", BACKEND,
      "            Err(_) if written == EPERM =>", "            Err(_) if written == 1 =>",
      "a_write_without_a_reader_is_a_broken_pipe"),
-    ("ends_are_not_closed",
+    ("ends_are_not_closed", BACKEND,
      "        unsafe { reemplazo_syscall(NR_CLOSE, self.fd, 0) };\n", "",
      "a_ninth_pipe_is_refused_until_one_is_closed"),
-    ("long_buffers_are_not_cut",
+    ("long_buffers_are_not_cut", BACKEND,
      "const MAX_IO_LEN: usize = 64 * 1024;", "const MAX_IO_LEN: usize = 65 * 1024;",
      "a_buffer_over_the_kernels_limit_is_cut"),
+    ("printing_does_not_wait", STDIO,
+     "if written == 0 { until_ready(ask)? } else { ask() }", "ask()",
+     "printing_to_a_full_pipe_waits_for_the_reader"),
+    ("a_short_print_is_an_error", STDIO,
+     "        if result < 0 && written > 0 {", "        if result < 0 && written == usize::MAX {",
+     "a_short_print_gives_its_count_without_waiting"),
+    ("the_input_does_not_wait", STDIO,
+     "        let result = until_ready(|| unsafe {", "        let result = Ok::<_, io::Error>(unsafe {",
+     "the_input_waits_for_the_writer"),
 ]
 
 
@@ -61,17 +74,19 @@ def constant(source: str, name: str) -> int:
     return int(match.group(1).replace("_", ""))
 
 
-def pin_constants(backend: str) -> None:
+def pin_constants(backend: str, wait: str) -> None:
     userland = KERNEL_REPO / "kernel/src/userland"
     pipe = (userland / "pipe.rs").read_text(encoding="utf-8")
     files = (userland / "fs.rs").read_text(encoding="utf-8")
     calls = (userland / "syscall.rs").read_text(encoding="utf-8")
     for source, name in (
-        (pipe, "NR_PIPE_CREATE"), (pipe, "EAGAIN"), (calls, "EPERM"),
+        (pipe, "NR_PIPE_CREATE"), (calls, "EPERM"),
         (files, "NR_CLOSE"), (files, "NR_READ"), (files, "NR_WRITE"),
     ):
         if constant(source, name) != constant(backend, name):
             raise RuntimeError(f"{name} differs from the kernel's")
+    if constant(pipe, "EAGAIN") != constant(wait, "EAGAIN"):
+        raise RuntimeError("EAGAIN differs from the kernel's")
     # The fake kernel has the size of the real one.
     fake = (STDPAL / "pipe-harness/harness.rs").read_text(encoding="utf-8")
     for name in ("PIPE_CAP", "MAX_PIPES"):
@@ -108,24 +123,27 @@ def compile_harness(name: str) -> str:
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     run(["./prepare-sysroot.sh"])
-    original = BACKEND.read_text(encoding="utf-8")
-    pin_constants(original)
+    originals = {path: path.read_text(encoding="utf-8") for path in (BACKEND, WAIT, STDIO)}
+    pin_constants(originals[BACKEND], originals[WAIT])
     tests = run([compile_harness("pipe-harness")])
     print(tests, end="")
     if f"test result: ok. {TESTS} passed;" not in tests:
         raise RuntimeError(f"the harness did not run exactly {TESTS} passing tests")
     try:
-        for name, old, new, test in MUTATIONS:
+        for name, path, old, new, test in MUTATIONS:
+            original = originals[path]
             if original.count(old) != 1:
                 raise RuntimeError(f"mutation {name}: {original.count(old)} anchors")
-            BACKEND.write_text(original.replace(old, new), encoding="utf-8")
+            path.write_text(original.replace(old, new), encoding="utf-8")
             mutant = compile_harness(f"mutant-{name}")
             red = run([mutant, "--exact", test], fails=True)
             if f"test {test} ... FAILED" not in red:
                 raise RuntimeError(f"mutation {name} did not fail {test}")
+            path.write_text(original, encoding="utf-8")
             print(f"MUTATION name={name} intended_test={test} SURVIVORS=0")
     finally:
-        BACKEND.write_text(original, encoding="utf-8")
+        for path, original in originals.items():
+            path.write_text(original, encoding="utf-8")
     print(f"PIPE_HARNESS_OK tests={TESTS} mutations={len(MUTATIONS)} survivors=0")
     return 0
 

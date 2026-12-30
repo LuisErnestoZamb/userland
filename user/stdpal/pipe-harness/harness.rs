@@ -1,6 +1,9 @@
-//! Host proof for the exact generated pipe backend (patch `0019`) over a fake
-//! kernel that models `kernel/src/userland/pipe.rs`: calls that never wait, over
-//! eight rings of 4096 bytes. The two ends are used by real threads.
+//! Host proof for the exact generated pipe backend (patches `0019` and `0020`)
+//! over a fake kernel that models `kernel/src/userland/pipe.rs`: calls that never
+//! wait, over eight rings of 4096 bytes. The two ends are used by real threads.
+//!
+//! The standard streams are here too, as a child has them that was started with
+//! pipes: the console's `write` (0) and `read` (4) then reach those pipes.
 
 #![feature(core_io_borrowed_buf)]
 #![allow(dead_code)]
@@ -12,11 +15,26 @@ use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub use std::time;
+/// The clock, which a test can make faster than the real one.
+pub mod time {
+    pub use std::time::Duration;
+
+    pub struct Instant(std::time::Instant, Duration);
+
+    impl Instant {
+        pub fn now() -> Self {
+            Self(std::time::Instant::now(), crate::kernel(|k| k.skipped))
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            self.0.elapsed() + crate::kernel(|k| k.skipped) - self.1
+        }
+    }
+}
 
 /// std's `io`, plus the crate-internal `const_error!` the backends use.
 pub mod io {
-    pub use std::io::{BorrowedCursor, Error, ErrorKind, IoSlice, IoSliceMut, Result};
+    pub use std::io::{BorrowedCursor, Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Write};
 
     macro_rules! const_error {
         ($kind:expr, $message:expr $(,)?) => {
@@ -34,13 +52,18 @@ pub mod thread {
     }
 
     pub fn sleep(pause: std::time::Duration) {
-        crate::kernel(|k| k.sleeps += 1);
+        crate::kernel(|k| {
+            k.sleeps += 1;
+            k.skipped += k.skip;
+        });
         std::thread::sleep(pause);
     }
 }
 
 mod sys;
+use io::{Read, Write};
 use sys::pipe::reemplazo::{Pipe, pipe};
+use sys::stdio::reemplazo::{Stderr, Stdin, Stdout};
 
 const EINVAL: i64 = -1;
 const EAGAIN: i64 = -11;
@@ -66,6 +89,11 @@ struct Kernel {
     bad_closes: usize,
     yields: u32,
     sleeps: u32,
+    /// The pipe ends that are 0, 1 and 2.
+    streams: [Option<u64>; 3],
+    /// What each sleep adds to the clock, and the sum.
+    skip: Duration,
+    skipped: Duration,
 }
 
 static KERNEL: Mutex<Option<Kernel>> = Mutex::new(None);
@@ -96,6 +124,12 @@ fn open_ends() -> usize {
 extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, _a4: u64) -> i64 {
     kernel(|k| {
         k.calls += 1;
+        let (nr, a1) = match (nr, a1) {
+            (4, 0) => (12, k.streams[0].expect("no console here")),
+            (0, 1 | 2) => (13, k.streams[a1 as usize].expect("no console here")),
+            (0 | 4, _) => return EINVAL,
+            other => other,
+        };
         if nr == 60 {
             if a2 != 16 {
                 return EINVAL;
@@ -340,4 +374,93 @@ fn an_unexpected_errno_is_kept() {
         Some(EINVAL as i32)
     );
     drop((reader, writer));
+}
+
+/// Make the ends of a new pipe the streams of this process: 0, and 1 and 2.
+fn as_streams() -> (Pipe, Pipe) {
+    let ends = pipe().unwrap();
+    // The pipe is the first one, so these are its descriptors.
+    kernel(|k| k.streams = [0, 1, 1].map(|end| Some(PIPE_FD_TAG | end)));
+    ends
+}
+
+#[test]
+fn printing_to_a_full_pipe_waits_for_the_reader() {
+    let _guard = fresh();
+    let (reader, writer) = as_streams();
+    write_all(&writer, &[7; PIPE_CAP]).unwrap();
+    // More than the pipe holds, and more than one call to the kernel takes.
+    let text = "año nuevo\n".repeat(8000);
+    let copy = text.clone();
+    let printing = in_time(move || {
+        Stdout::new().write_all(copy.as_bytes())?;
+        Stderr::new().write_all(b"end")
+    });
+    std::thread::sleep(LATER);
+    assert!(printing.try_recv().is_err(), "a full pipe took more");
+    let (yields, sleeps) = kernel(|k| (k.yields, k.sleeps));
+    assert!(yields > 0 && sleeps > 0, "{yields} yields, {sleeps} sleeps");
+
+    let mut got = Vec::new();
+    let mut chunk = [0; 1000];
+    while got.len() < PIPE_CAP + text.len() + 3 {
+        let count = reader.read(&mut chunk).unwrap();
+        got.extend_from_slice(&chunk[..count]);
+    }
+    printing.recv_timeout(LIMIT).unwrap().unwrap();
+    assert!(got[..PIPE_CAP] == [7; PIPE_CAP]);
+    assert!(got[PIPE_CAP..] == [text.as_bytes(), b"end"].concat());
+}
+
+#[test]
+fn a_short_print_gives_its_count_without_waiting() {
+    let _guard = fresh();
+    let (reader, _writer) = as_streams();
+    let printed = Stdout::new().write(&[7; PIPE_CAP + 1]).unwrap();
+    assert_eq!(printed, PIPE_CAP);
+    assert_eq!(kernel(|k| (k.yields, k.sleeps)), (0, 0));
+    // The errno that ended it is the next call's.
+    drop(reader);
+    let error = Stdout::new().write(b"x").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(EPERM as i32));
+}
+
+#[test]
+fn the_input_waits_for_the_writer() {
+    let _guard = fresh();
+    let (_reader, writer) = as_streams();
+    let reading = in_time(|| {
+        let mut got = String::new();
+        Stdin::new().read_to_string(&mut got).map(|_| got)
+    });
+    std::thread::sleep(LATER);
+    assert!(reading.try_recv().is_err(), "an empty pipe is not its end");
+    write_all(&writer, b"late").unwrap();
+    drop(writer);
+    assert_eq!(reading.recv_timeout(LIMIT).unwrap().unwrap(), "late");
+}
+
+#[test]
+fn a_wait_without_an_answer_ends_in_an_error() {
+    let _guard = fresh();
+    let (reader, writer) = as_streams();
+    kernel(|k| k.skip = Duration::from_secs(1));
+    let waiting = in_time(move || {
+        let mut kinds = vec![
+            reader.read(&mut [0]).unwrap_err().kind(),
+            Stdin::new().read(&mut [0]).unwrap_err().kind(),
+        ];
+        // Each wait has all of its time, and no more: 60 sleeps of a second.
+        assert_eq!(kernel(|k| k.sleeps), 2 * 60);
+        write_all(&writer, &[7; PIPE_CAP]).unwrap();
+        kinds.push(writer.write(b"x").unwrap_err().kind());
+        kinds.push(Stdout::new().write(b"x").unwrap_err().kind());
+        (kinds, reader, writer)
+    });
+    let (kinds, reader, writer) = waiting.recv_timeout(LIMIT).unwrap();
+    assert_eq!(kinds, [ErrorKind::TimedOut; 4]);
+    // Nothing was lost or added, and the pipe still works.
+    assert_eq!(reader.read(&mut [0; PIPE_CAP]).unwrap(), PIPE_CAP);
+    assert_eq!(writer.write(b"y").unwrap(), 1);
+    assert_eq!(reader.read(&mut [0; 8]).unwrap(), 1);
 }

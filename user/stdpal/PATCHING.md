@@ -25,6 +25,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0017-std-start-reemplazo-s3.patch` | the `target_os = "reemplazo"` arm of `sys/pal`, with the entry point `reemplazo_start` of a program with an ordinary `fn main` (issue #78, S3): it calls the compiler's `main`, which goes through `lang_start`, and gives the status to `sys::exit`. The rest is `sys/pal/unsupported/common.rs`, as before. The name is not `_start` on purpose: the linker would find that in `std` for every image, and the link gate's empty image would no longer be one. `python3 link-harness/run.py` checks the entry; `std-smoke` runs it |
 | `patches/0018-std-process-reemplazo-s3.patch` | the `target_os = "reemplazo"` arm of `sys/process` and its backend over `spawn_path`, `waitpid` and `kill` (61, 23, 24), and an exit status of 0 to 255 in `sys/exit.rs` (issue #78, S3). The kernel gives the status and the errno in one register, drops the arguments after the fourth, and leaves the status 0 after a `kill`: the backend tells these apart. Streams are inherited; anything else, an environment and a directory are `Unsupported`. `python3 process-harness/run.py` is the host proof |
 | `patches/0019-std-pipe-reemplazo-s3.patch` | the `target_os = "reemplazo"` arm of `sys/pipe` and its backend over `pipe_create`, `close`, `read` and `write` (60, 11 to 13), whose calls never wait (issue #78, S3): on `EAGAIN` it lets the others run and asks again, and after 32 times it sleeps 1 ms between tries. `EPERM` from a write is `BrokenPipe`, and `try_clone` is `Unsupported`. `python3 pipe-harness/run.py` is the host proof |
+| `patches/0020-std-stdio-pipe-wait-reemplazo-s3.patch` | `println!` and `stdin` wait too when they are a pipe (issue #78, S3): `write` (0) and `read` (4) then answer `EAGAIN`, which `0008` gave as an error. The wait of `0019` moves to `sys/pipe/reemplazo_wait.rs`, and both use it. It has a limit: after 60 s of only `EAGAIN` it is `TimedOut`, also for `io::pipe`. A print that fails after some bytes gives their count, as `Write` asks. `python3 pipe-harness/run.py` is the host proof |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
@@ -62,6 +63,7 @@ make a later one fail to apply:
 | `0015` | `sys/thread/reemplazo.rs` (`0006`, `0007`) |
 | `0016` | `sys/thread/reemplazo.rs`, and a comment in `sys/alloc/reemplazo.rs` |
 | `0018` | the arm of `sys/exit.rs` (`0008`) |
+| `0020` | `sys/pipe/{mod,reemplazo}.rs` (`0019`) and `sys/stdio/reemplazo.rs` (`0008`) |
 
 The series grows one patch per `std`-port slice; the preparer itself never
 changed to accommodate it.

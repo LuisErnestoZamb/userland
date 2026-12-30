@@ -25,6 +25,8 @@ use std::io::{Read, Write};
 // home in the std build); a crate-root re-export gives that path the same
 // meaning here.
 pub use std::io;
+// The same for what the wait for a pipe uses.
+pub use std::{thread, time};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 

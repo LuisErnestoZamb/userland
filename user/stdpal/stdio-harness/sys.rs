@@ -9,6 +9,8 @@
 #[path = "../target/stdpal/rust-src/library/std/src/sys/reemplazo.rs"]
 pub mod reemplazo;
 
+pub mod pipe;
+
 pub mod stdio;
 
 pub mod thread_local;
