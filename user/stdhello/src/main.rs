@@ -36,8 +36,8 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 const PAGE_SIZE: usize = 4096;
 const TOKEN: &[u8] = b"gpui-std-future ";
 
-/// The kernel's per-mapping cap comes directly from the policy crate, so this
-/// hostile probe cannot drift when `MAX_PAGES_PER_MAPPING` changes. The kernel
+/// The longest request that makes sense, all the addresses of a process, comes
+/// directly from the policy crate, so this hostile probe cannot drift. The kernel
 /// checks the **requested** length against `MAX_MAPPING_BYTES` *before* rounding
 /// it up to a page multiple, so one byte over the cap is `EINVAL` — never
 /// `ENOMEM`.

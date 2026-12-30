@@ -30,6 +30,7 @@
 //! | `(` | `shift-9` | tries what is outside its own files: see [`TestApp::outside`] | `testapp: outside read=<n> doc=<n> create=<n> unlink=<n> rename=<n> spawn=<n> roots=<n>` |
 //! | `)` | `shift-0` | asks the person for the downloads | `testapp: folder errno=<n>` |
 //! | `*` | `shift-8` | asks the person for the documents, which Up and Down need | `testapp: folder /DOC errno=0` |
+//! | `+` | `shift-equal` | maps 1 MiB, writes all of it and reads it again, and then maps more until the system refuses; it gives nothing back | `testapp: memory 1024 KiB whole, <n> KiB in all errno=-12` |
 //!
 //! The desktop ends a program that does not answer in 2 s, so the end line of
 //! PgDn or PgUp comes only if nobody leaves the tab before.
@@ -77,6 +78,10 @@ const CPU_MS: i64 = 30_000;
 const SLEEP_NS: i64 = 10_000_000_000;
 /// Until a program that was just started waits for the disk.
 const STARTED_NS: i64 = 200_000_000;
+
+/// What the `+` key asks for first, and the smallest piece that there is.
+const MEMORY: usize = 1 << 20;
+const PAGE: usize = 4096;
 
 type Line = Text<96>;
 type Path = Text<24>;
@@ -528,6 +533,57 @@ impl TestApp {
 }
 
 impl TestApp {
+    /// More memory than any program had before reemplazo's issue #90, and then
+    /// all that there is for this one. Its end gives everything back.
+    fn take_memory(&mut self) {
+        let first = match sys::mmap(MEMORY) {
+            Ok(first) => first,
+            Err(errno) => return self.say(format_args!("testapp: no memory errno={errno}")),
+        };
+        // SAFETY: the kernel has just mapped these `MEMORY` zeroed bytes, aligned
+        // to a page, for this process alone; nothing else has their address and
+        // nothing unmaps them.
+        let words = unsafe {
+            core::slice::from_raw_parts_mut(first.as_ptr().cast::<u64>(), MEMORY / size_of::<u64>())
+        };
+        let clean = words.iter().all(|word| *word == 0);
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = !(index as u64);
+        }
+        // Volatile, so that what is compared comes from the memory.
+        let kept = words.iter().enumerate().all(|(index, word)| {
+            // SAFETY: `word` is a reference to one of those.
+            let read = unsafe { core::ptr::from_ref(word).read_volatile() };
+            read == !(index as u64)
+        });
+        let state = if clean && kept { "whole" } else { "differs" };
+
+        // Twice as much while there is, then half: the last page too, and few
+        // mappings.
+        let (mut size, mut total, mut errno) = (MEMORY, MEMORY, 0);
+        let mut grows = true;
+        while size >= PAGE {
+            match sys::mmap(size) {
+                Ok(_) => {
+                    total += size;
+                    if grows {
+                        size *= 2;
+                        continue;
+                    }
+                }
+                Err(refused) => {
+                    errno = refused;
+                    grows = false;
+                }
+            }
+            size /= 2;
+        }
+        let (first, total) = (MEMORY / 1024, total / 1024);
+        self.say(format_args!(
+            "testapp: memory {first} KiB {state}, {total} KiB in all errno={errno}"
+        ));
+    }
+
     fn threads(&mut self) {
         if let Some(workers) = self.workers.take() {
             let [slept, connected] = workers.map(Worker::join);
@@ -726,6 +782,7 @@ impl App for TestApp {
             0x28 => self.outside(),
             0x29 => self.wanted = Some(Folder::Downloads),
             0x2A => self.wanted = Some(Folder::Documents),
+            0x2B => self.take_memory(),
             key @ (sys::KEY_ESC | 0x20..=0x7E) => return self.edit(key),
             _ => return false,
         }

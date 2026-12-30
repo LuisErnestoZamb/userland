@@ -32,9 +32,16 @@ MM_POLICY = KERNEL_REPO / "mmpolicy/src/lib.rs"
 KERNEL_MEMORY = KERNEL_REPO / "kernel/src/memory.rs"
 KERNEL_SYSCALL = KERNEL_REPO / "kernel/src/userland/syscall.rs"
 KERNEL_THREAD = KERNEL_REPO / "kernel/src/userland/thread.rs"
-TESTS = 25
+TESTS = 26
 TABLE_FRAME_CAP = "MAX_TABLE_FRAMES_PER_PROCESS"
 TABLE_FRAME_REQUIRED = "MAX_TABLE_FRAMES_REQUIRED"
+COMPILED_CAPS = {
+    TABLE_FRAME_CAP,
+    TABLE_FRAME_REQUIRED,
+    "MIN_PROCESS_PAGES",
+    "MAX_MAPPING_BYTES",
+    "MAX_WINDOW_SPAN",
+}
 
 
 def run(command: list[str], log: Path, expected: int | None = 0) -> subprocess.CompletedProcess[str]:
@@ -73,19 +80,8 @@ def source_constant(source: str, name: str) -> tuple[int, int]:
     return int(match.group(1)), source.count("\n", 0, match.start()) + 1
 
 
-def scaled_page_constant(source: str, name: str) -> tuple[int, int]:
-    match = re.search(
-        rf"^pub\s+const\s+{re.escape(name)}\s*:\s*u64\s*=\s*(\d+)\s*\*\s*PAGE_SIZE\s*;",
-        source,
-        flags=re.MULTILINE,
-    )
-    if match is None:
-        raise RuntimeError(f"cannot re-read page-scaled constant {name}")
-    return int(match.group(1)), source.count("\n", 0, match.start()) + 1
-
-
-def table_frame_caps() -> tuple[int, int]:
-    """Read the compiled policy value and its independently calculated need.
+def compiled_caps() -> dict[str, int]:
+    """Read the compiled policy values that are expressions in the source.
 
     D4 review F3-N2: this no longer goes through `cargo`. Cargo resolves the
     *whole* workspace graph even for `-p mmpolicy` (kernel git dependencies,
@@ -129,12 +125,12 @@ def table_frame_caps() -> tuple[int, int]:
     values: dict[str, int] = {}
     for line in result.stdout.splitlines():
         name, separator, value = line.partition("=")
-        if not separator or name not in {TABLE_FRAME_CAP, TABLE_FRAME_REQUIRED}:
+        if not separator or name not in COMPILED_CAPS:
             raise RuntimeError(f"unexpected mmpolicy caps output: {line!r}")
         if name in values or not value.isdecimal():
             raise RuntimeError(f"invalid mmpolicy caps output: {line!r}")
         values[name] = int(value)
-    if set(values) != {TABLE_FRAME_CAP, TABLE_FRAME_REQUIRED}:
+    if set(values) != COMPILED_CAPS:
         raise RuntimeError(f"incomplete mmpolicy caps output: {result.stdout!r}")
     cap = values[TABLE_FRAME_CAP]
     required = values[TABLE_FRAME_REQUIRED]
@@ -142,16 +138,14 @@ def table_frame_caps() -> tuple[int, int]:
         raise RuntimeError(
             f"table-frame cap {cap} does not match the policy's required inventory {required}"
         )
-    return cap, required
+    return values
 
 
 def user_window(memory: str) -> tuple[int, int, int]:
     """`USER_BASE`/`USER_END`/`USER_STACK_SIZE` from `kernel/src/memory.rs`.
 
-    D4 review F3-N8: the fake's window equals the kernel's
-    `min(brk_end + MAX_WINDOW_SPAN, stack_base, user_end)` limit only while
-    `brk_end + MAX_WINDOW_SPAN` stays below the stack base and the window
-    end, so the harness needs the real constants. Fail closed on drift:
+    D4 review F3-N8: the fake's window is the smaller one only while it ends
+    below the kernel's, so the harness needs the real constants. Fail closed on drift:
     `USER_END` and `USER_STACK_SIZE` are derived expressions, so their exact
     text is pinned here rather than re-evaluated generically.
     """
@@ -172,31 +166,30 @@ def generate_caps(host: str) -> dict[str, int]:
     memory = KERNEL_MEMORY.read_text(encoding="utf-8")
     syscall = KERNEL_SYSCALL.read_text(encoding="utf-8")
     page_size, page_line = source_constant(policy, "PAGE_SIZE")
-    pages_per_mapping, mapping_line = source_constant(policy, "MAX_PAGES_PER_MAPPING")
-    live_pages, live_line = source_constant(policy, "MAX_LIVE_PAGES")
     live_vmas, vma_line = source_constant(policy, "MAX_LIVE_VMAS")
-    window_pages, window_line = scaled_page_constant(policy, "MAX_WINDOW_SPAN")
-    user_pages, user_pages_line = source_constant(memory, "MAX_USER_PAGES")
-    user_tables, user_tables_line = source_constant(memory, "MAX_USER_TABLES")
     user_base, user_end, user_stack = user_window(memory)
     nr_mmap, nr_mmap_line = source_constant(syscall, "NR_MMAP")
     nr_munmap, nr_munmap_line = source_constant(syscall, "NR_MUNMAP")
     thread = KERNEL_THREAD.read_text(encoding="utf-8")
     nr_futex_wait, nr_futex_wait_line = source_constant(thread, "NR_FUTEX_WAIT")
     nr_futex_wake, nr_futex_wake_line = source_constant(thread, "NR_FUTEX_WAKE")
-    table_frames, table_frames_required = table_frame_caps()
+    compiled = compiled_caps()
+    table_frames = compiled[TABLE_FRAME_CAP]
+    table_frames_required = compiled[TABLE_FRAME_REQUIRED]
+    # The kernel computes each boot's limit from the memory of the machine
+    # (reemplazo issue #90). The allocator is proven with the smallest one.
+    live_pages = compiled["MIN_PROCESS_PAGES"]
+    mapping_bytes = compiled["MAX_MAPPING_BYTES"]
+    window_bytes = compiled["MAX_WINDOW_SPAN"]
 
     caps = {
         "PAGE_SIZE": page_size,
-        "MAX_PAGES_PER_MAPPING": pages_per_mapping,
-        "MAX_MAPPING_BYTES": pages_per_mapping * page_size,
+        "MAX_MAPPING_BYTES": mapping_bytes,
         "MAX_LIVE_PAGES": live_pages,
         "MAX_LIVE_VMAS": live_vmas,
-        "MAX_WINDOW_SPAN": window_pages * page_size,
+        "KERNEL_WINDOW_SPAN": window_bytes,
         "MAX_TABLE_FRAMES_PER_PROCESS": table_frames,
         "MAX_TABLE_FRAMES_REQUIRED": table_frames_required,
-        "MAX_USER_PAGES": user_pages,
-        "MAX_USER_TABLES": user_tables,
         "USER_BASE": user_base,
         "USER_END": user_end,
         "USER_STACK_SIZE": user_stack,
@@ -208,15 +201,12 @@ def generate_caps(host: str) -> dict[str, int]:
     lines = [
         "// Generated from the live tree by alloc-harness/run.py; do not edit.",
         f"const PAGE_SIZE: usize = {page_size}; // mmpolicy/src/lib.rs:{page_line}",
-        f"const MAX_PAGES_PER_MAPPING: usize = {pages_per_mapping}; // mmpolicy/src/lib.rs:{mapping_line}",
-        f"const MAX_MAPPING_BYTES: usize = {pages_per_mapping * page_size}; // mmpolicy/src/lib.rs:93 (derived)",
-        f"const MAX_LIVE_PAGES: usize = {live_pages}; // mmpolicy/src/lib.rs:{live_line}",
+        f"const MAX_MAPPING_BYTES: usize = {mapping_bytes}; // compiled from mmpolicy",
+        f"const MAX_LIVE_PAGES: usize = {live_pages}; // mmpolicy::budget::MIN_PROCESS_PAGES",
         f"const MAX_LIVE_VMAS: usize = {live_vmas}; // mmpolicy/src/lib.rs:{vma_line}",
-        f"const MAX_WINDOW_SPAN: usize = {window_pages * page_size}; // mmpolicy/src/lib.rs:{window_line}",
+        f"const KERNEL_WINDOW_SPAN: u64 = {window_bytes}; // mmpolicy::MAX_WINDOW_SPAN",
         f"const MAX_TABLE_FRAMES_PER_PROCESS: usize = {table_frames}; // compiled from mmpolicy",
         f"const MAX_TABLE_FRAMES_REQUIRED: usize = {table_frames_required}; // mmpolicy::max_table_frames_for_adjacent_spans",
-        f"const MAX_USER_PAGES: usize = {user_pages}; // kernel/src/memory.rs:{user_pages_line}",
-        f"const MAX_USER_TABLES: usize = {user_tables}; // kernel/src/memory.rs:{user_tables_line}",
         f"const USER_BASE: u64 = {user_base:#x}; // kernel/src/memory.rs (USER_BASE)",
         f"const USER_END: u64 = {user_end:#x}; // kernel/src/memory.rs (USER_BASE + (1 << 30))",
         f"const USER_STACK_SIZE: u64 = {user_stack}; // kernel/src/memory.rs (64 * 1024)",
