@@ -96,7 +96,8 @@ const EBUSY: i64 = -16;
 
 const PIPE_FD_TAG: u64 = 0x8000_0000;
 const PIPE_CAP: usize = 4096;
-/// The bytes of arguments that the kernel takes, a quarter of a program's stack.
+/// The bytes of arguments that the kernel takes for a child with the smallest
+/// stack: a quarter of it.
 const ARGV_STRINGS_CAP: usize = 16 * 1024;
 
 /// What a child does before it ends, in order.

@@ -29,6 +29,7 @@ OUT = STDPAL / "target" / "alloc-harness"
 LOGS = OUT / "logs"
 PAL = STDPAL / "target/stdpal/rust-src/library/std/src/sys/alloc/reemplazo.rs"
 MM_POLICY = KERNEL_REPO / "mmpolicy/src/lib.rs"
+STACK_POLICY = KERNEL_REPO / "mmpolicy/src/stack.rs"
 KERNEL_MEMORY = KERNEL_REPO / "kernel/src/memory.rs"
 KERNEL_SYSCALL = KERNEL_REPO / "kernel/src/userland/syscall.rs"
 STD_SMOKE = STDPAL / "examples/std-smoke.rs"
@@ -141,12 +142,13 @@ def compiled_caps() -> dict[str, int]:
     return values
 
 
-def user_window(memory: str) -> tuple[int, int, int]:
-    """`USER_BASE`/`USER_END`/`USER_STACK_SIZE` from `kernel/src/memory.rs`.
+def user_window(memory: str, stack: str) -> tuple[int, int, int]:
+    """`USER_BASE`/`USER_END` from `kernel/src/memory.rs`, and the largest stack
+    that a process can have, from `mmpolicy/src/stack.rs` (issue #95).
 
     D4 review F3-N8: the fake's window is the smaller one only while it ends
     below the kernel's, so the harness needs the real constants. Fail closed on drift:
-    `USER_END` and `USER_STACK_SIZE` are derived expressions, so their exact
+    `USER_END` and the stack's `MAX` are derived expressions, so their exact
     text is pinned here rather than re-evaluated generically.
     """
     match = re.search(r"pub const USER_BASE: u64 = (0x[0-9a-fA-F_]+);", memory)
@@ -156,9 +158,11 @@ def user_window(memory: str) -> tuple[int, int, int]:
     base_line = memory.count("\n", 0, match.start()) + 1
     if "USER_END: u64 = USER_BASE + (1 << 30);" not in memory:
         raise RuntimeError("USER_END derivation drifted from USER_BASE + (1 << 30)")
-    if "USER_STACK_SIZE: u64 = 64 * 1024;" not in memory:
-        raise RuntimeError("USER_STACK_SIZE derivation drifted from 64 * 1024")
-    return base, base + (1 << 30), 64 * 1024
+    if stack.count("pub const MAX: u64 = 8 * 1024 * 1024;") != 1:
+        raise RuntimeError("the largest stack drifted from 8 * 1024 * 1024")
+    if "mmpolicy::stack::size(available_for_programs())" not in memory:
+        raise RuntimeError("the kernel does not take the stack's size from mmpolicy")
+    return base, base + (1 << 30), 8 * 1024 * 1024
 
 
 def generate_caps(host: str) -> dict[str, int]:
@@ -169,7 +173,9 @@ def generate_caps(host: str) -> dict[str, int]:
     # Issue #94: memory limits the mappings of a process, and no number does.
     if "MAX_LIVE_VMAS" in policy:
         raise RuntimeError("mmpolicy has a maximum of mappings again")
-    user_base, user_end, user_stack = user_window(memory)
+    user_base, user_end, user_stack = user_window(
+        memory, STACK_POLICY.read_text(encoding="utf-8")
+    )
     nr_mmap, nr_mmap_line = source_constant(syscall, "NR_MMAP")
     nr_munmap, nr_munmap_line = source_constant(syscall, "NR_MUNMAP")
     thread = KERNEL_THREAD.read_text(encoding="utf-8")
@@ -197,7 +203,7 @@ def generate_caps(host: str) -> dict[str, int]:
         "MAX_TABLE_FRAMES_REQUIRED": table_frames_required,
         "USER_BASE": user_base,
         "USER_END": user_end,
-        "USER_STACK_SIZE": user_stack,
+        "MAX_USER_STACK": user_stack,
         "NR_MMAP": nr_mmap,
         "NR_MUNMAP": nr_munmap,
         "NR_FUTEX_WAIT": nr_futex_wait,
@@ -212,7 +218,7 @@ def generate_caps(host: str) -> dict[str, int]:
         f"const MAX_TABLE_FRAMES_REQUIRED: usize = {table_frames_required}; // mmpolicy::max_table_frames_for_adjacent_spans",
         f"const USER_BASE: u64 = {user_base:#x}; // kernel/src/memory.rs (USER_BASE)",
         f"const USER_END: u64 = {user_end:#x}; // kernel/src/memory.rs (USER_BASE + (1 << 30))",
-        f"const USER_STACK_SIZE: u64 = {user_stack}; // kernel/src/memory.rs (64 * 1024)",
+        f"const MAX_USER_STACK: u64 = {user_stack}; // mmpolicy/src/stack.rs (MAX)",
         f"const NR_MMAP: u64 = {nr_mmap}; // kernel/src/userland/syscall.rs:{nr_mmap_line}",
         f"const NR_MUNMAP: u64 = {nr_munmap}; // kernel/src/userland/syscall.rs:{nr_munmap_line}",
         f"const NR_FUTEX_WAIT: u64 = {nr_futex_wait}; // kernel/src/userland/thread.rs:{nr_futex_wait_line}",

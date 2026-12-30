@@ -871,6 +871,10 @@ fn scopes_without_join() {
 
 /// What the second process is told to do.
 const OVERFLOW: [&str; 1] = ["stack-overflow"];
+const MAIN_OVERFLOW: [&str; 1] = ["main-stack-overflow"];
+/// `MIN` and `MAX` in `mmpolicy/src/stack.rs`.
+const MIN_MAIN_STACK: usize = 64 * 1024;
+const MAX_MAIN_STACK: usize = 8 * 1024 * 1024;
 /// Its exit status when the overflow did not end it.
 const SURVIVED: i32 = 8;
 /// What the kernel gives a process that it ends for a fault. `fail` gives the
@@ -915,10 +919,39 @@ fn overflow_a_stack() -> ! {
     std::process::exit(SURVIVED)
 }
 
+/// The same for the stack that the kernel gave the process (issue #95): it has at
+/// least 64 KiB, all of it can be used, and the page below it is not mapped.
+fn overflow_the_main_stack() -> ! {
+    let local = black_box(0_u8);
+    let page = (&raw const local).addr() & !(PAGE - 1);
+    let pages = |up: bool| {
+        (1..=MAX_MAIN_STACK / PAGE)
+            .map(|pages| match up {
+                true => page + pages * PAGE,
+                false => page - pages * PAGE,
+            })
+            .take_while(|&page| is_mapped(page))
+            .count()
+    };
+    let below = pages(false);
+    let size = (pages(true) + 1 + below) * PAGE;
+    if !(MIN_MAIN_STACK..=MAX_MAIN_STACK).contains(&size) {
+        fail(&format!("overflow: a main stack of {size} bytes"));
+    }
+    let base = page - below * PAGE;
+    // Down to the last pages, which are for the calls themselves.
+    descend(base + 4 * PAGE);
+    println!("main stack: {} KiB, all used", size / 1024);
+    descend(base - PAGE / 2);
+    std::process::exit(SURVIVED)
+}
+
 fn stack_overflow_ends_the_process() {
-    let status = run_self(&OVERFLOW);
-    if status != FAULTED {
-        fail(&format!("overflow process status: {status}"));
+    for case in [&OVERFLOW, &MAIN_OVERFLOW] {
+        let status = run_self(case);
+        if status != FAULTED {
+            fail(&format!("{} process status: {status}", case[0]));
+        }
     }
 }
 
@@ -1277,11 +1310,14 @@ fn output() -> usize {
     both.stdout.len() + both.stderr.len()
 }
 
-/// The bytes of arguments that the kernel takes, with the NUL after each
-/// (`ARGV_STRINGS_CAP` in `kernel/src/userland/spawn.rs`).
-const ARGV_CAP: usize = 16 * 1024;
 /// The short arguments of `std-rt`'s case `many`, the same number as there.
 const MANY: usize = 500;
+/// The bytes of arguments that the kernel takes for that case, with the NUL after
+/// each (`argv_fits` in `mmpolicy/src/stack.rs`): all that a record of `proc_args`
+/// has room for beside its header and an offset for each argument. A quarter of the
+/// child's stack is more than that where at least 64 MiB are free for programs, as
+/// on the lane's machine.
+const ARGV_CAP: usize = u16::MAX as usize - 8 - 2 * (MANY + 3);
 /// The exit status that `std-rt` gives after that case.
 const MANY_MATCH: i32 = 16;
 
@@ -1332,6 +1368,9 @@ pub extern "C" fn main() -> ! {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments == OVERFLOW {
         overflow_a_stack();
+    }
+    if arguments == MAIN_OVERFLOW {
+        overflow_the_main_stack();
     }
     if !arguments.is_empty() {
         if arguments != ARGUMENTS {

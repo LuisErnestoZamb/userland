@@ -23,10 +23,10 @@ const ARGUMENTS: [&str; 4] = ["/GIT.ELF", "arguments", "", "forty two"];
 /// in `std-smoke`: more than a pipe holds.
 const PRINTED_LINES: usize = 1000;
 
-/// The bytes that the arguments of the case `many` take with their NULs, and how
-/// many short ones there are, the same as `ARGV_CAP` and `MANY` in `std-smoke`.
-const ARGV_CAP: usize = 16 * 1024;
+/// How many short arguments the case `many` has, and the bytes that all of them
+/// take with their NULs, the same as `MANY` and `ARGV_CAP` in `std-smoke`.
 const MANY: usize = 500;
+const ARGV_CAP: usize = u16::MAX as usize - 8 - 2 * (MANY + 3);
 
 /// The program, the case, the short arguments, and one that takes the rest.
 fn has_many_arguments() -> bool {

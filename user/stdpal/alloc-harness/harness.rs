@@ -53,12 +53,12 @@ const MAX_WINDOW_SPAN: usize = 1024 * PAGE_SIZE;
 
 // D4 review F3-3 / F3-N8: the fake is the stricter of the two only while its
 // window ends inside the kernel's. `BRK_END` is the measured loader brk end for
-// the D4 std-linked artifact; `USER_END`/`USER_STACK_SIZE` are re-read from
-// `kernel/src/memory.rs` by run.py, so a kernel-side change to the user window
+// the D4 std-linked artifact; `USER_END` and `MAX_USER_STACK`, the largest stack
+// that a process can have, are re-read from the kernel's sources by run.py, so a kernel-side change to the user window
 // fails this compile instead of silently shrinking the real window under a
 // green suite.
 const BRK_END: u64 = 0x0000_0080_0000_9000;
-const STACK_BASE: u64 = USER_END - USER_STACK_SIZE;
+const STACK_BASE: u64 = USER_END - MAX_USER_STACK;
 const _: () = assert!(
     BRK_END >= USER_BASE,
     "window precondition: brk_end must lie inside the user window"

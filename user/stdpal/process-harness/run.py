@@ -90,13 +90,16 @@ def pin_constants(backend: str) -> None:
     ):
         if constant(kernel, live) != constant(backend, mine):
             raise RuntimeError(f"{mine} differs from the kernel's {live}")
-    # The fake kernel takes as many bytes of arguments as the real one: a quarter
-    # of the stack of 64 KiB.
-    memory = (KERNEL_REPO / "kernel/src/memory.rs").read_text(encoding="utf-8")
+    # The fake kernel takes as many bytes of arguments as the real one gives a
+    # child with the smallest stack (issue #95): a quarter of its 64 KiB.
+    policy = (KERNEL_REPO / "mmpolicy/src/stack.rs").read_text(encoding="utf-8")
     fake = (STDPAL / "process-harness/harness.rs").read_text(encoding="utf-8")
     for source, text in (
-        (memory, "pub const USER_STACK_SIZE: u64 = 64 * 1024;"),
-        (kernel, "const ARGV_STRINGS_CAP: usize = USER_STACK_SIZE as usize / 4;"),
+        (policy, "pub const MIN: u64 = 64 * 1024;"),
+        (policy, "pub const ARGV_PART: u64 = 4;"),
+        (policy, "    len <= size / ARGV_PART\n"),
+        (kernel, "if !stack::argv_fits(stack_size, count_args(argv), len) {\n        return Err(E2BIG);"),
+        (kernel, "let argv = user_argv(argv_ptr, argv_len, stack_size)?;"),
         (fake, "const ARGV_STRINGS_CAP: usize = 16 * 1024;"),
     ):
         if source.count(text) != 1:
