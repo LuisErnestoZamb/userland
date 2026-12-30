@@ -71,12 +71,16 @@ const ENOMEM: i64 = -12;
 const EPERM: i64 = -13;
 
 const PIPE_FD_TAG: u64 = 0x8000_0000;
-const PIPE_CAP: usize = 4096;
+/// What a pipe of the kernel holds: from the least to the most, by the memory that
+/// is free when it is made.
+const MIN_CAPACITY: usize = 4096;
+const MAX_CAPACITY: usize = 65_536;
 const MAX_IO_LEN: u64 = 64 * 1024;
 
 #[derive(Default)]
 struct Ring {
     bytes: VecDeque<u8>,
+    capacity: usize,
     /// The reading end and the writing end.
     open: [bool; 2],
 }
@@ -87,6 +91,8 @@ struct Kernel {
     rings: Vec<Ring>,
     /// How many pipes there is memory for; `None` for as many as asked.
     room: Option<usize>,
+    /// The new pipes are of the largest capacity, and not of the least.
+    large: bool,
     calls: usize,
     /// Closing an end that is not open.
     bad_closes: usize,
@@ -111,6 +117,15 @@ fn fresh() -> MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
     kernel(|k| *k = Kernel::default());
     guard
+}
+
+/// Run `test` with pipes of the least and of the largest capacity.
+fn with_each_capacity(test: impl Fn(usize)) {
+    for (large, capacity) in [(false, MIN_CAPACITY), (true, MAX_CAPACITY)] {
+        let _guard = fresh();
+        kernel(|k| k.large = large);
+        test(capacity);
+    }
 }
 
 fn open_ends() -> usize {
@@ -148,6 +163,7 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, _a4:
             }
             k.rings[index] = Ring {
                 bytes: VecDeque::new(),
+                capacity: if k.large { MAX_CAPACITY } else { MIN_CAPACITY },
                 open: [true; 2],
             };
             let fd = PIPE_FD_TAG | (index as u64) << 1;
@@ -184,9 +200,9 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, _a4:
                 count as i64
             }
             13 if !ring.open[0] => EPERM,
-            13 if ring.bytes.len() == PIPE_CAP => EAGAIN,
+            13 if ring.bytes.len() == ring.capacity => EAGAIN,
             13 => {
-                let count = (PIPE_CAP - ring.bytes.len()).min(a3 as usize);
+                let count = (ring.capacity - ring.bytes.len()).min(a3 as usize);
                 // SAFETY: as above.
                 ring.bytes
                     .extend(unsafe { std::slice::from_raw_parts(a2 as *const u8, count) });
@@ -275,34 +291,36 @@ fn what_was_written_comes_before_the_end() {
 
 #[test]
 fn a_write_waits_for_room() {
-    let _guard = fresh();
-    let (reader, writer) = pipe().unwrap();
-    // As much as fits, and no error.
-    assert_eq!(writer.write(&[7; PIPE_CAP + 1]).unwrap(), PIPE_CAP);
-    let writing = in_time(move || (writer.write(b"xy").unwrap(), writer));
-    std::thread::sleep(LATER);
-    assert!(writing.try_recv().is_err(), "a full pipe took more");
-    assert_eq!(reader.read(&mut [0; 1]).unwrap(), 1);
-    assert_eq!(writing.recv_timeout(LIMIT).unwrap().0, 1);
+    with_each_capacity(|capacity| {
+        let (reader, writer) = pipe().unwrap();
+        // As much as fits, and no error.
+        assert_eq!(writer.write(&vec![7; capacity + 1]).unwrap(), capacity);
+        let writing = in_time(move || (writer.write(b"xy").unwrap(), writer));
+        std::thread::sleep(LATER);
+        assert!(writing.try_recv().is_err(), "a full pipe took more");
+        assert_eq!(reader.read(&mut [0; 1]).unwrap(), 1);
+        assert_eq!(writing.recv_timeout(LIMIT).unwrap().0, 1);
+    });
 }
 
 #[test]
 fn a_write_without_a_reader_is_a_broken_pipe() {
-    let _guard = fresh();
-    let (reader, writer) = pipe().unwrap();
-    drop(reader);
-    assert_eq!(
-        writer.write(b"x").unwrap_err().kind(),
-        ErrorKind::BrokenPipe
-    );
+    with_each_capacity(|capacity| {
+        let (reader, writer) = pipe().unwrap();
+        drop(reader);
+        assert_eq!(
+            writer.write(b"x").unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
 
-    // Also for one that waits already.
-    let (reader, writer) = pipe().unwrap();
-    write_all(&writer, &[0; PIPE_CAP]).unwrap();
-    let writing = in_time(move || writer.write(b"x").unwrap_err().kind());
-    std::thread::sleep(LATER);
-    drop(reader);
-    assert_eq!(writing.recv_timeout(LIMIT).unwrap(), ErrorKind::BrokenPipe);
+        // Also for one that waits already.
+        let (reader, writer) = pipe().unwrap();
+        write_all(&writer, &vec![0; capacity]).unwrap();
+        let writing = in_time(move || writer.write(b"x").unwrap_err().kind());
+        std::thread::sleep(LATER);
+        drop(reader);
+        assert_eq!(writing.recv_timeout(LIMIT).unwrap(), ErrorKind::BrokenPipe);
+    });
 }
 
 #[test]
@@ -318,7 +336,7 @@ fn only_memory_limits_the_number_of_pipes() {
     // Those that exist go on: one that is full waits, and one without a reader
     // is broken.
     let (reader, writer) = pipes.pop().unwrap();
-    write_all(&writer, &[7; PIPE_CAP - 4]).unwrap();
+    write_all(&writer, &[7; MIN_CAPACITY - 4]).unwrap();
     let writing = in_time(move || (writer.write(b"x").unwrap(), writer));
     std::thread::sleep(LATER);
     assert!(writing.try_recv().is_err(), "a full pipe took more");
@@ -368,11 +386,12 @@ fn an_empty_buffer_does_not_wait() {
 
 #[test]
 fn a_buffer_over_the_kernels_limit_is_cut() {
-    let _guard = fresh();
-    let (reader, writer) = pipe().unwrap();
-    let mut large = vec![5; MAX_IO_LEN as usize + 1];
-    assert_eq!(writer.write(&large).unwrap(), PIPE_CAP);
-    assert_eq!(reader.read(&mut large).unwrap(), PIPE_CAP);
+    with_each_capacity(|capacity| {
+        let (reader, writer) = pipe().unwrap();
+        let mut large = vec![5; MAX_IO_LEN as usize + 1];
+        assert_eq!(writer.write(&large).unwrap(), capacity);
+        assert_eq!(reader.read(&mut large).unwrap(), capacity);
+    });
 }
 
 #[test]
@@ -423,43 +442,45 @@ fn as_streams() -> (Pipe, Pipe) {
 
 #[test]
 fn printing_to_a_full_pipe_waits_for_the_reader() {
-    let _guard = fresh();
-    let (reader, writer) = as_streams();
-    write_all(&writer, &[7; PIPE_CAP]).unwrap();
-    // More than the pipe holds, and more than one call to the kernel takes.
-    let text = "año nuevo\n".repeat(8000);
-    let copy = text.clone();
-    let printing = in_time(move || {
-        Stdout::new().write_all(copy.as_bytes())?;
-        Stderr::new().write_all(b"end")
-    });
-    std::thread::sleep(LATER);
-    assert!(printing.try_recv().is_err(), "a full pipe took more");
-    let (yields, sleeps) = kernel(|k| (k.yields, k.sleeps));
-    assert!(yields > 0 && sleeps > 0, "{yields} yields, {sleeps} sleeps");
+    with_each_capacity(|capacity| {
+        let (reader, writer) = as_streams();
+        write_all(&writer, &vec![7; capacity]).unwrap();
+        // More than the pipe holds, and more than one call to the kernel takes.
+        let text = "año nuevo\n".repeat(8000);
+        let copy = text.clone();
+        let printing = in_time(move || {
+            Stdout::new().write_all(copy.as_bytes())?;
+            Stderr::new().write_all(b"end")
+        });
+        std::thread::sleep(LATER);
+        assert!(printing.try_recv().is_err(), "a full pipe took more");
+        let (yields, sleeps) = kernel(|k| (k.yields, k.sleeps));
+        assert!(yields > 0 && sleeps > 0, "{yields} yields, {sleeps} sleeps");
 
-    let mut got = Vec::new();
-    let mut chunk = [0; 1000];
-    while got.len() < PIPE_CAP + text.len() + 3 {
-        let count = reader.read(&mut chunk).unwrap();
-        got.extend_from_slice(&chunk[..count]);
-    }
-    printing.recv_timeout(LIMIT).unwrap().unwrap();
-    assert!(got[..PIPE_CAP] == [7; PIPE_CAP]);
-    assert!(got[PIPE_CAP..] == [text.as_bytes(), b"end"].concat());
+        let mut got = Vec::new();
+        let mut chunk = [0; 1000];
+        while got.len() < capacity + text.len() + 3 {
+            let count = reader.read(&mut chunk).unwrap();
+            got.extend_from_slice(&chunk[..count]);
+        }
+        printing.recv_timeout(LIMIT).unwrap().unwrap();
+        assert!(got[..capacity] == vec![7; capacity]);
+        assert!(got[capacity..] == [text.as_bytes(), b"end"].concat());
+    });
 }
 
 #[test]
 fn a_short_print_gives_its_count_without_waiting() {
-    let _guard = fresh();
-    let (reader, _writer) = as_streams();
-    let printed = Stdout::new().write(&[7; PIPE_CAP + 1]).unwrap();
-    assert_eq!(printed, PIPE_CAP);
-    assert_eq!(kernel(|k| (k.yields, k.sleeps)), (0, 0));
-    // The errno that ended it is the next call's.
-    drop(reader);
-    let error = Stdout::new().write(b"x").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    with_each_capacity(|capacity| {
+        let (reader, _writer) = as_streams();
+        let printed = Stdout::new().write(&vec![7; capacity + 1]).unwrap();
+        assert_eq!(printed, capacity);
+        assert_eq!(kernel(|k| (k.yields, k.sleeps)), (0, 0));
+        // The errno that ended it is the next call's.
+        drop(reader);
+        let error = Stdout::new().write(b"x").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    });
 }
 
 #[test]
@@ -491,26 +512,27 @@ fn reading_both(first: Pipe, second: Pipe) -> mpsc::Receiver<[Vec<u8>; 2]> {
 
 #[test]
 fn two_full_pipes_are_read_at_once() {
-    let _guard = fresh();
-    // One writer, which goes on only if the pipe that it fills is read, while
-    // the other one is empty and open.
-    for order in [[0, 1, 0], [1, 0, 1]] {
-        let (ends, writers): (Vec<_>, Vec<_>) = (0..2).map(|_| pipe().unwrap()).unzip();
-        let writing = in_time(move || {
-            for index in order {
-                write_all(&writers[index], &[index as u8; PIPE_CAP * 2 + 1]).unwrap();
+    with_each_capacity(|capacity| {
+        // One writer, which goes on only if the pipe that it fills is read, while
+        // the other one is empty and open.
+        for order in [[0, 1, 0], [1, 0, 1]] {
+            let (ends, writers): (Vec<_>, Vec<_>) = (0..2).map(|_| pipe().unwrap()).unzip();
+            let writing = in_time(move || {
+                for index in order {
+                    write_all(&writers[index], &vec![index as u8; capacity * 2 + 1]).unwrap();
+                }
+            });
+            let [first, second] = <[Pipe; 2]>::try_from(ends).unwrap();
+            let got = reading_both(first, second).recv_timeout(LIMIT).unwrap();
+            writing.recv_timeout(LIMIT).unwrap();
+            for (index, got) in got.iter().enumerate() {
+                let times = order.iter().filter(|&&other| other == index).count();
+                assert_eq!(got[0], index as u8 + 1, "it adds to what the vector has");
+                assert_eq!(got[1..], vec![index as u8; (capacity * 2 + 1) * times]);
             }
-        });
-        let [first, second] = <[Pipe; 2]>::try_from(ends).unwrap();
-        let got = reading_both(first, second).recv_timeout(LIMIT).unwrap();
-        writing.recv_timeout(LIMIT).unwrap();
-        for (index, got) in got.iter().enumerate() {
-            let times = order.iter().filter(|&&other| other == index).count();
-            assert_eq!(got[0], index as u8 + 1, "it adds to what the vector has");
-            assert_eq!(got[1..], vec![index as u8; (PIPE_CAP * 2 + 1) * times]);
         }
-    }
-    assert_eq!((open_ends(), kernel(|k| k.bad_closes)), (0, 0));
+        assert_eq!((open_ends(), kernel(|k| k.bad_closes)), (0, 0));
+    });
 }
 
 #[test]
@@ -555,25 +577,26 @@ fn the_input_waits_for_the_writer() {
 
 #[test]
 fn a_wait_without_an_answer_ends_in_an_error() {
-    let _guard = fresh();
-    let (reader, writer) = as_streams();
-    kernel(|k| k.skip = Duration::from_secs(1));
-    let waiting = in_time(move || {
-        let mut kinds = vec![
-            reader.read(&mut [0]).unwrap_err().kind(),
-            Stdin::new().read(&mut [0]).unwrap_err().kind(),
-        ];
-        // Each wait has all of its time, and no more: 60 sleeps of a second.
-        assert_eq!(kernel(|k| k.sleeps), 2 * 60);
-        write_all(&writer, &[7; PIPE_CAP]).unwrap();
-        kinds.push(writer.write(b"x").unwrap_err().kind());
-        kinds.push(Stdout::new().write(b"x").unwrap_err().kind());
-        (kinds, reader, writer)
+    with_each_capacity(|capacity| {
+        let (reader, writer) = as_streams();
+        kernel(|k| k.skip = Duration::from_secs(1));
+        let waiting = in_time(move || {
+            let mut kinds = vec![
+                reader.read(&mut [0]).unwrap_err().kind(),
+                Stdin::new().read(&mut [0]).unwrap_err().kind(),
+            ];
+            // Each wait has all of its time, and no more: 60 sleeps of a second.
+            assert_eq!(kernel(|k| k.sleeps), 2 * 60);
+            write_all(&writer, &vec![7; capacity]).unwrap();
+            kinds.push(writer.write(b"x").unwrap_err().kind());
+            kinds.push(Stdout::new().write(b"x").unwrap_err().kind());
+            (kinds, reader, writer)
+        });
+        let (kinds, reader, writer) = waiting.recv_timeout(LIMIT).unwrap();
+        assert_eq!(kinds, [ErrorKind::TimedOut; 4]);
+        // Nothing was lost or added, and the pipe still works.
+        assert_eq!(reader.read(&mut vec![0; capacity]).unwrap(), capacity);
+        assert_eq!(writer.write(b"y").unwrap(), 1);
+        assert_eq!(reader.read(&mut [0; 8]).unwrap(), 1);
     });
-    let (kinds, reader, writer) = waiting.recv_timeout(LIMIT).unwrap();
-    assert_eq!(kinds, [ErrorKind::TimedOut; 4]);
-    // Nothing was lost or added, and the pipe still works.
-    assert_eq!(reader.read(&mut [0; PIPE_CAP]).unwrap(), PIPE_CAP);
-    assert_eq!(writer.write(b"y").unwrap(), 1);
-    assert_eq!(reader.read(&mut [0; 8]).unwrap(), 1);
 }

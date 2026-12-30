@@ -101,10 +101,14 @@ def pin_constants(backend: str, wait: str) -> None:
             raise RuntimeError(f"{name} differs from the kernel's")
     if constant(calls, "ENOMEM") != constant(harness, "ENOMEM"):
         raise RuntimeError("the harness's ENOMEM differs from the kernel's")
-    # The fake kernel's pipes have the size of the real ones, and no fixed number.
+    # The fake kernel's pipes have the least and the largest size of the real ones
+    # (issue #92), and no fixed number.
     table = (KERNEL_REPO / "fdtable/src/pipes.rs").read_text(encoding="utf-8")
-    if constant(table, "PIPE_CAP") != constant(harness, "PIPE_CAP"):
-        raise RuntimeError("the harness's PIPE_CAP differs from the kernel's")
+    for name in ("MIN_CAPACITY", "MAX_CAPACITY"):
+        if constant(table, name) != constant(harness, name):
+            raise RuntimeError(f"the harness's {name} differs from the kernel's")
+    if "PIPE_CAP" in table or "let capacity = capacity(memory.available());" not in table:
+        raise RuntimeError("the kernel's pipes do not get their size from the memory")
     if "return ENOMEM;" not in pipe or "MAX_PIPES" in pipe + table:
         raise RuntimeError("the kernel's pipes have another limit than the memory")
     limit = "const MAX_IO_LEN: usize = 64 * 1024;"

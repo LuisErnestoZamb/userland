@@ -95,7 +95,10 @@ const EPERM: i64 = -13;
 const EBUSY: i64 = -16;
 
 const PIPE_FD_TAG: u64 = 0x8000_0000;
-const PIPE_CAP: usize = 4096;
+/// What a pipe of the kernel holds: from the least to the most, by the memory that
+/// is free when it is made.
+const MIN_CAPACITY: usize = 4096;
+const MAX_CAPACITY: usize = 65_536;
 /// The bytes of arguments that the kernel takes for a child with the smallest
 /// stack: a quarter of it.
 const ARGV_STRINGS_CAP: usize = 16 * 1024;
@@ -123,6 +126,7 @@ struct Child {
 #[derive(Default)]
 struct Ring {
     bytes: VecDeque<u8>,
+    capacity: usize,
     /// Whether the parent has the reading and the writing end.
     ours: [bool; 2],
     /// How many children have each.
@@ -152,6 +156,8 @@ struct Kernel {
     rings: Vec<Ring>,
     /// How many pipes there is memory for; `None` for as many as asked.
     room: Option<usize>,
+    /// The new pipes are of the largest capacity, and not of the least.
+    large: bool,
     waits: usize,
     kills: usize,
     /// `kill` answers this and does nothing.
@@ -180,7 +186,7 @@ impl Kernel {
                         if let Some((ring, _)) = place(child.map[*stream]) {
                             let ring = &mut rings[ring];
                             assert!(ring.open(0), "the child has no reader");
-                            let room = PIPE_CAP - ring.bytes.len();
+                            let room = ring.capacity - ring.bytes.len();
                             ring.bytes.extend(bytes.drain(..room.min(bytes.len())));
                             bytes.is_empty()
                         } else {
@@ -190,7 +196,7 @@ impl Kernel {
                     Step::Copy => {
                         let (from, _) = place(child.map[0]).expect("no input");
                         let (to, _) = place(child.map[1]).expect("no output");
-                        let room = PIPE_CAP - rings[to].bytes.len();
+                        let room = rings[to].capacity - rings[to].bytes.len();
                         let count = room.min(rings[from].bytes.len());
                         let bytes: Vec<u8> = rings[from].bytes.drain(..count).collect();
                         rings[to].bytes.extend(bytes);
@@ -232,6 +238,11 @@ impl Kernel {
             }
             self.rings[index] = Ring {
                 ours: [true; 2],
+                capacity: if self.large {
+                    MAX_CAPACITY
+                } else {
+                    MIN_CAPACITY
+                },
                 ..Ring::default()
             };
             let fd = PIPE_FD_TAG | (index as u64) << 1;
@@ -263,9 +274,9 @@ impl Kernel {
                 count as i64
             }
             (13, 1) if !ring.open(0) => EPERM,
-            (13, 1) if ring.bytes.len() == PIPE_CAP => EAGAIN,
+            (13, 1) if ring.bytes.len() == ring.capacity => EAGAIN,
             (13, 1) => {
-                let count = (PIPE_CAP - ring.bytes.len()).min(a3 as usize);
+                let count = (ring.capacity - ring.bytes.len()).min(a3 as usize);
                 // SAFETY: as above.
                 ring.bytes
                     .extend(unsafe { std::slice::from_raw_parts(a2 as *const u8, count) });
@@ -583,25 +594,35 @@ fn a_refused_spawn_leaves_no_pipe() {
 }
 
 /// More than two pipes hold, and different for each stream.
-fn text(stream: usize) -> Vec<u8> {
-    let bytes = (0..PIPE_CAP * 2 + 1000).map(|n| (n % 251) as u8);
+fn text(stream: usize, capacity: usize) -> Vec<u8> {
+    let bytes = (0..capacity * 2 + 1000).map(|n| (n % 251) as u8);
     bytes.map(|byte| byte ^ stream as u8).collect()
 }
 
 #[test]
 fn output_takes_both_streams_in_any_order() {
     let _guard = fresh();
-    for order in [[1, 2, 1], [2, 1, 2]] {
-        // Each time it fills one pipe while the other one is empty.
-        prepare(0, 0, order.map(|stream| Step::Write(stream, text(stream))));
-        let (status, stdout, stderr) = output(&mut command(&[])).unwrap();
-        assert_eq!(status, ExitStatus::Exited(0));
-        for (stream, got) in [(1, stdout), (2, stderr)] {
-            let times = order.iter().filter(|&&other| other == stream).count();
-            assert!(got == text(stream).repeat(times), "stream {stream}");
+    for (large, capacity) in [(false, MIN_CAPACITY), (true, MAX_CAPACITY)] {
+        kernel(|k| k.large = large);
+        for order in [[1, 2, 1], [2, 1, 2]] {
+            // Each time it fills one pipe while the other one is empty.
+            prepare(
+                0,
+                0,
+                order.map(|stream| Step::Write(stream, text(stream, capacity))),
+            );
+            let (status, stdout, stderr) = output(&mut command(&[])).unwrap();
+            assert_eq!(status, ExitStatus::Exited(0));
+            for (stream, got) in [(1, stdout), (2, stderr)] {
+                let times = order.iter().filter(|&&other| other == stream).count();
+                assert!(
+                    got == text(stream, capacity).repeat(times),
+                    "stream {stream}"
+                );
+            }
+            assert_eq!(kernel(|k| k.maps.pop().unwrap()[0]), 1, "the input is null");
+            assert_eq!(kernel(|k| k.open_ends()), 0);
         }
-        assert_eq!(kernel(|k| k.maps.pop().unwrap()[0]), 1, "the input is null");
-        assert_eq!(kernel(|k| k.open_ends()), 0);
     }
 }
 
