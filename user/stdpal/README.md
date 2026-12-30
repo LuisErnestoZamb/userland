@@ -124,7 +124,7 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   run since they were added;
 - that the arena's cycles cross the whole address window in ring 3: `std-smoke`
   does it before `STD_ALLOC_ARENA_OK`, but the lane has not run since the cycles
-  were raised for the window of 1006 MiB;
+  were raised for the window of 1022 MiB;
 - a program with more than four arguments in ring 3: `std-smoke` does it before
   `STD_ARGS_MANY_OK`, but the lane has not run since that was added. The
   arguments are in the child's stack and take at most a quarter of it, 16 KiB;

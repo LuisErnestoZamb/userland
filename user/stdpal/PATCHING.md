@@ -290,7 +290,7 @@ of the arena: mappings of 32 KiB or more that are never unmapped, with one free
 list in address order that merges neighbours of the same mapping, so releasing and allocating again
 spends neither mappings nor addresses. Above 96 KiB it is a mapping of its own,
 with `page_round(layout.size())` for both `mmap` and `munmap`; the kernel gives
-out its addresses again, so the window of 1006 MiB (`mmpolicy::MAX_WINDOW_SPAN`)
+out its addresses again, so the window of 1022 MiB (`mmpolicy::MAX_WINDOW_SPAN`)
 limits only what is allocated at one time. Layout alignments through 4096 are served and
 larger ones return null. An invalid release aborts without unwinding. `realloc`
 resizes an arena block in place when the space after it allows, and otherwise

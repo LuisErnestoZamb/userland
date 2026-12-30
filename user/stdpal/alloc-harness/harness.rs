@@ -36,8 +36,7 @@ use sys::alloc::reemplazo as pal;
 include!("../target/alloc-harness/caps.rs");
 const LOADER_PAGES: usize = 24; // 8 PT_LOAD pages + 16 stack pages (64 KiB)
 const LOADER_VMAS: usize = 4; // three PT_LOADs + one stack VMA
-const SURFACE_VMAS: usize = 2; // D1's conservative live-surface allowance
-const STD_RESERVED_VMAS: usize = LOADER_VMAS + SURFACE_VMAS;
+const STD_RESERVED_VMAS: usize = LOADER_VMAS;
 /// The kernel has no maximum of mappings. A mapping has a page or more, so the
 /// pages always run out before these places.
 const REGIONS: usize = MAX_LIVE_PAGES + STD_RESERVED_VMAS;

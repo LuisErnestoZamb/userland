@@ -215,7 +215,7 @@ def generate_caps(host: str) -> dict[str, int]:
         f"const MAX_MAPPING_BYTES: usize = {mapping_bytes}; // compiled from mmpolicy",
         f"const KERNEL_WINDOW_SPAN: u64 = {window_bytes}; // mmpolicy::MAX_WINDOW_SPAN",
         f"const MAX_TABLE_FRAMES_PER_PROCESS: usize = {table_frames}; // compiled from mmpolicy",
-        f"const MAX_TABLE_FRAMES_REQUIRED: usize = {table_frames_required}; // mmpolicy::max_table_frames_for_adjacent_spans",
+        f"const MAX_TABLE_FRAMES_REQUIRED: usize = {table_frames_required}; // mmpolicy::max_pt_frames_for_span",
         f"const USER_BASE: u64 = {user_base:#x}; // kernel/src/memory.rs (USER_BASE)",
         f"const USER_END: u64 = {user_end:#x}; // kernel/src/memory.rs (USER_BASE + (1 << 30))",
         f"const MAX_USER_STACK: u64 = {user_stack}; // mmpolicy/src/stack.rs (MAX)",

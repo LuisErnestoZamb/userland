@@ -177,7 +177,7 @@ fn directories() -> io::Result<()> {
 
 /// The address window of a process (`mmpolicy`).
 /// `alloc-harness/run.py` fails when it is not the kernel's.
-const WINDOW_MIB: usize = 1006;
+const WINDOW_MIB: usize = 1022;
 
 const LIVE_BLOCKS: usize = 64;
 
