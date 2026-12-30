@@ -1,24 +1,33 @@
-//! Host proof for the exact generated process backend (patch `0018`) over a fake
-//! kernel that models `spawn_path`, `waitpid` and `kill` as
-//! `kernel/src/userland/spawn.rs` has them.
+//! Host proof for the exact generated process backend (patches `0018` and `0021`)
+//! and the pipe backend under it, over a fake kernel that models `spawn_stdio`,
+//! `waitpid` and `kill` as `kernel/src/userland/spawn.rs` has them, and the pipes
+//! of `kernel/src/userland/pipe.rs`.
+//!
+//! There is one thread. The children do their work while the backend sleeps or
+//! lets the others run, and the clock only moves in a sleep, so a test that waits
+//! for a minute takes no time and always goes the same way.
 
 #![feature(
+    core_io_borrowed_buf,
     exact_size_is_empty,
     io_error_input_output_error,
     io_error_uncategorized
 )]
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
-pub use std::{ffi, fmt, num, path, slice, time};
+pub use std::{ffi, fmt, num, path, slice};
 
 /// std's `io`, plus the crate-internal `const_error!` the backends use.
 pub mod io {
-    pub use std::io::{Error, ErrorKind, Result, Stderr, Stdout};
+    pub use std::io::{
+        BorrowedCursor, Error, ErrorKind, IoSlice, IoSliceMut, Result, Stderr, Stdout,
+    };
 
     macro_rules! const_error {
         ($kind:expr, $message:expr $(,)?) => {
@@ -38,30 +47,94 @@ pub mod process {
     }
 }
 
-/// `wait` sleeps here: it takes no time, and the children run meanwhile.
+/// The clock of the fake kernel.
+pub mod time {
+    pub use std::time::Duration;
+
+    pub struct Instant(Duration);
+
+    impl Instant {
+        pub fn now() -> Self {
+            Self(crate::kernel(|k| k.clock))
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            crate::kernel(|k| k.clock) - self.0
+        }
+    }
+}
+
+/// Nothing waits here: the children run instead.
 pub mod thread {
+    pub fn yield_now() {
+        crate::kernel(crate::Kernel::run_children);
+    }
+
     pub fn sleep(pause: std::time::Duration) {
         crate::kernel(|k| {
             k.sleeps.push(pause);
+            k.clock += pause.max(k.sleep_at_least);
             for child in k.children.values_mut() {
                 child.left = child.left.saturating_sub(1);
             }
+            k.run_children();
         });
     }
 }
 
 mod sys;
 use sys::error::decode_error_kind;
-use sys::process::reemplazo::{Command, ExitStatus, Process, Stdio, output};
+use sys::pipe::Pipe;
+use sys::process::reemplazo::{Command, ExitStatus, Process, Stdio, output, read_output};
 
 const EINVAL: i64 = -1;
+const EAGAIN: i64 = -11;
 const EPERM: i64 = -13;
 const EBUSY: i64 = -16;
 
+const PIPE_FD_TAG: u64 = 0x8000_0000;
+const PIPE_CAP: usize = 4096;
+const MAX_PIPES: usize = 8;
+
+/// What a child does before it ends, in order.
+enum Step {
+    /// All of the bytes to its descriptor 1 or 2.
+    Write(usize, Vec<u8>),
+    /// Its input to its output, until the input ends.
+    Copy,
+    /// Nothing until the clock says so.
+    Until(Duration),
+}
+
+#[derive(Default)]
 struct Child {
     /// How many sleeps it still runs.
     left: u32,
     code: i64,
+    steps: VecDeque<Step>,
+    /// The map that it was started with.
+    map: [u64; 3],
+}
+
+#[derive(Default)]
+struct Ring {
+    bytes: VecDeque<u8>,
+    /// Whether the parent has the reading and the writing end.
+    ours: [bool; 2],
+    /// How many children have each.
+    theirs: [usize; 2],
+}
+
+impl Ring {
+    fn open(&self, end: usize) -> bool {
+        self.ours[end] || self.theirs[end] > 0
+    }
+}
+
+/// The ring and the end that a descriptor names.
+fn place(fd: u64) -> Option<(usize, usize)> {
+    let body = usize::try_from(fd.checked_sub(PIPE_FD_TAG)?).ok()?;
+    (body < MAX_PIPES * 2).then_some((body >> 1, body & 1))
 }
 
 #[derive(Default)]
@@ -70,11 +143,145 @@ struct Kernel {
     /// What the next spawn gives; `EINVAL` without one.
     next: Option<Result<Child, i64>>,
     spawned: Vec<(Vec<u8>, Vec<u8>)>,
+    maps: Vec<[u64; 3]>,
+    rings: [Ring; MAX_PIPES],
     waits: usize,
     kills: usize,
     /// `kill` answers this and does nothing.
     kill_refusal: Option<i64>,
-    sleeps: Vec<std::time::Duration>,
+    sleeps: Vec<Duration>,
+    clock: Duration,
+    /// The clock moves at least this much in a sleep.
+    sleep_at_least: Duration,
+}
+
+impl Kernel {
+    /// Let each child go as far as its pipes allow. One that has nothing left to
+    /// do ends, and its ends close.
+    fn run_children(&mut self) {
+        let Kernel {
+            children,
+            rings,
+            clock,
+            ..
+        } = self;
+        for child in children.values_mut() {
+            while let Some(step) = child.steps.front_mut() {
+                let done = match step {
+                    Step::Write(stream, bytes) => {
+                        // The console and the null device take all of it.
+                        if let Some((ring, _)) = place(child.map[*stream]) {
+                            let ring = &mut rings[ring];
+                            assert!(ring.open(0), "the child has no reader");
+                            let room = PIPE_CAP - ring.bytes.len();
+                            ring.bytes.extend(bytes.drain(..room.min(bytes.len())));
+                            bytes.is_empty()
+                        } else {
+                            true
+                        }
+                    }
+                    Step::Copy => {
+                        let (from, _) = place(child.map[0]).expect("no input");
+                        let (to, _) = place(child.map[1]).expect("no output");
+                        let room = PIPE_CAP - rings[to].bytes.len();
+                        let count = room.min(rings[from].bytes.len());
+                        let bytes: Vec<u8> = rings[from].bytes.drain(..count).collect();
+                        rings[to].bytes.extend(bytes);
+                        rings[from].bytes.is_empty() && !rings[from].open(1)
+                    }
+                    Step::Until(time) => *clock >= *time,
+                };
+                if !done {
+                    break;
+                }
+                child.steps.pop_front();
+            }
+            if child.left == 0 && child.steps.is_empty() {
+                for fd in std::mem::take(&mut child.map) {
+                    if let Some((ring, end)) = place(fd) {
+                        rings[ring].theirs[end] -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_ends(&self) -> usize {
+        let ours = self.rings.iter().flat_map(|ring| ring.ours);
+        ours.filter(|&open| open).count()
+    }
+
+    fn pipe_call(&mut self, nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+        if nr == 60 {
+            assert_eq!(a2, 16);
+            let free = |ring: &Ring| !ring.open(0) && !ring.open(1);
+            let Some(index) = self.rings.iter().position(free) else {
+                return EPERM;
+            };
+            self.rings[index] = Ring {
+                ours: [true; 2],
+                ..Ring::default()
+            };
+            let fd = PIPE_FD_TAG | (index as u64) << 1;
+            // SAFETY: the backend's live buffer of the 16 bytes that it passed.
+            unsafe { (a1 as *mut [u64; 2]).write_unaligned([fd, fd | 1]) };
+            return 0;
+        }
+        let (index, end) = place(a1).expect("no pipe");
+        let ring = &mut self.rings[index];
+        assert!(ring.ours[end], "system call {nr} on an end that is closed");
+        match (nr, end) {
+            (11, _) => {
+                ring.ours[end] = false;
+                0
+            }
+            (12, 0) if ring.bytes.is_empty() => {
+                if ring.open(1) {
+                    EAGAIN
+                } else {
+                    0
+                }
+            }
+            (12, 0) => {
+                let count = ring.bytes.len().min(a3 as usize);
+                // SAFETY: the backend's live buffer of `a3` bytes.
+                let out = unsafe { std::slice::from_raw_parts_mut(a2 as *mut u8, count) };
+                out.iter_mut()
+                    .for_each(|byte| *byte = ring.bytes.pop_front().unwrap());
+                count as i64
+            }
+            (13, 1) if !ring.open(0) => EPERM,
+            (13, 1) if ring.bytes.len() == PIPE_CAP => EAGAIN,
+            (13, 1) => {
+                let count = (PIPE_CAP - ring.bytes.len()).min(a3 as usize);
+                // SAFETY: as above.
+                ring.bytes
+                    .extend(unsafe { std::slice::from_raw_parts(a2 as *const u8, count) });
+                count as i64
+            }
+            _ => EPERM,
+        }
+    }
+
+    /// Give the child the ends in `map`, which the parent must have, or refuse.
+    fn give(&mut self, map: [u64; 3]) -> Result<(), i64> {
+        for (stream, value) in map.into_iter().enumerate() {
+            if value <= 1 {
+                continue;
+            }
+            let (index, end) = place(value).ok_or(EINVAL)?;
+            if !self.rings[index].ours[end] {
+                return Err(EINVAL);
+            }
+            if end != usize::from(stream != 0) {
+                return Err(EPERM);
+            }
+        }
+        for (index, end) in map.into_iter().filter_map(place) {
+            self.rings[index].theirs[end] += 1;
+        }
+        Ok(())
+    }
 }
 
 static KERNEL: Mutex<Option<Kernel>> = Mutex::new(None);
@@ -93,32 +300,57 @@ fn fresh() -> MutexGuard<'static, ()> {
 
 const PID: u32 = 0x0003_0007;
 
+/// `spawn_stdio`, the only call with more than four arguments.
 #[unsafe(no_mangle)]
-extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+extern "C" fn reemplazo_harness_syscall6(
+    nr: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> i64 {
+    assert_eq!((nr, a6), (94, 24));
     // SAFETY: the pointers come from live buffers of the backend under test, with
     // the lengths it passed.
     let bytes = |at: u64, len: u64| unsafe {
         std::slice::from_raw_parts(at as *const u8, len as usize).to_vec()
     };
-    kernel(|k| match nr {
-        61 => {
-            k.spawned.push((bytes(a1, a2), bytes(a3, a4)));
-            match k.next.take().unwrap_or(Err(EINVAL)) {
-                Ok(child) => {
-                    k.children.insert(PID, child);
-                    i64::from(PID)
-                }
-                Err(errno) => errno,
-            }
+    let map = bytes(a5, a6);
+    let value = |place: usize| map[place * 8..][..8].try_into().unwrap();
+    let map = [0, 1, 2].map(|place| u64::from_le_bytes(value(place)));
+    kernel(|k| {
+        k.spawned.push((bytes(a1, a2), bytes(a3, a4)));
+        k.maps.push(map);
+        let child = match k.next.take().unwrap_or(Err(EINVAL)) {
+            Ok(child) => child,
+            Err(errno) => return errno,
+        };
+        if let Err(errno) = k.give(map) {
+            return errno;
         }
+        k.children.insert(PID, Child { map, ..child });
+        i64::from(PID)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, _a4: u64) -> i64 {
+    kernel(|k| match nr {
+        11..=13 | 60 => k.pipe_call(nr, a1, a2, a3),
         23 => {
             k.waits += 1;
             assert_eq!(a2, 0, "WNOHANG makes a child that runs look like success");
             let pid = a1 as u32;
             match k.children.get(&pid) {
                 None => EINVAL,
-                Some(child) if child.left > 0 => EBUSY,
-                Some(_) => k.children.remove(&pid).unwrap().code,
+                Some(child) if child.left > 0 || !child.steps.is_empty() => EBUSY,
+                Some(_) => {
+                    // The ends of one that did nothing at all close here.
+                    k.run_children();
+                    k.children.remove(&pid).unwrap().code
+                }
             }
         }
         24 => {
@@ -129,7 +361,8 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
             match k.children.get_mut(&(a1 as u32)) {
                 // It ends a little later, with the status 0.
                 Some(child) if child.left > 0 => {
-                    *child = Child { left: 1, code: 0 };
+                    child.steps.clear();
+                    (child.left, child.code) = (1, 0);
                     0
                 }
                 _ => EPERM,
@@ -147,9 +380,20 @@ fn command(args: &[&str]) -> Command {
     command
 }
 
+/// What the next child does.
+fn prepare(left: u32, code: i64, steps: impl Into<VecDeque<Step>>) {
+    let child = Child {
+        left,
+        code,
+        steps: steps.into(),
+        map: [0; 3],
+    };
+    kernel(|k| k.next = Some(Ok(child)));
+}
+
 /// Start a child that runs for `left` sleeps and ends with `code`.
 fn child(left: u32, code: i64) -> Process {
-    kernel(|k| k.next = Some(Ok(Child { left, code })));
+    prepare(left, code, []);
     let (process, pipes) = command(&[]).spawn(Stdio::Inherit, true).unwrap();
     assert!(pipes.stdin.is_none() && pipes.stdout.is_none() && pipes.stderr.is_none());
     assert_eq!(process.id(), PID);
@@ -160,13 +404,14 @@ fn child(left: u32, code: i64) -> Process {
 fn refused(mut command: Command, default: Stdio) -> ErrorKind {
     let error = command.spawn(default, true).err().expect("it was started");
     assert!(kernel(|k| k.spawned.is_empty()), "the kernel was asked");
+    assert_eq!(kernel(|k| k.open_ends()), 0, "a pipe is left");
     error.kind()
 }
 
 #[test]
 fn spawn_passes_the_path_and_the_arguments() {
     let _guard = fresh();
-    kernel(|k| k.next = Some(Ok(Child { left: 0, code: 0 })));
+    kernel(|k| k.next = Some(Ok(Child::default())));
     command(&["one", "", "a b"])
         .spawn(Stdio::Inherit, true)
         .unwrap();
@@ -189,7 +434,7 @@ fn more_than_160_bytes_are_refused() {
     let kind = refused(command(&["x".repeat(144).as_str()]), Stdio::Inherit);
     assert_eq!(kind, ErrorKind::ArgumentListTooLong);
 
-    kernel(|k| k.next = Some(Ok(Child { left: 0, code: 0 })));
+    kernel(|k| k.next = Some(Ok(Child::default())));
     command(&["x".repeat(143).as_str()])
         .spawn(Stdio::Inherit, true)
         .unwrap();
@@ -225,35 +470,176 @@ fn environment_and_directory_are_unsupported() {
 }
 
 #[test]
-fn only_inherited_streams_are_supported() {
+fn other_streams_are_unsupported() {
     let _guard = fresh();
     let set: [fn(&mut Command, Stdio); 3] = [Command::stdin, Command::stdout, Command::stderr];
-    for set in set {
+    for (place, last) in set.into_iter().enumerate() {
+        let (reader, _writer) = sys::pipe::pipe().unwrap();
         for stream in [
-            Stdio::Null,
-            Stdio::MakePipe,
             Stdio::ParentStdout,
             Stdio::ParentStderr,
+            Stdio::InheritFile(sys::fs::File),
+            Stdio::InheritPipe(reader),
         ] {
             let mut command = command(&[]);
-            set(&mut command, stream);
-            assert_eq!(refused(command, Stdio::Inherit), ErrorKind::Unsupported);
+            // The pipes that were made for the streams before it are closed.
+            for before in &set[..place] {
+                before(&mut command, Stdio::MakePipe);
+            }
+            last(&mut command, stream);
+            let error = command.spawn(Stdio::Inherit, true).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
         }
     }
-    assert_eq!(
-        refused(command(&[]), Stdio::MakePipe),
-        ErrorKind::Unsupported
-    );
-    let error = output(&mut command(&[])).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(kernel(|k| k.spawned.is_empty()), "the kernel was asked");
+    assert_eq!(kernel(|k| k.open_ends()), 0);
+}
+
+#[test]
+fn each_stream_has_its_place_in_the_map() {
+    let _guard = fresh();
+    let start = |mut command: Command, default| {
+        prepare(0, 0, []);
+        let (_process, pipes) = command.spawn(default, true).unwrap();
+        // It ends, so its ends close.
+        thread::yield_now();
+        (pipes, kernel(|k| *k.maps.last().unwrap()))
+    };
+    assert_eq!(start(command(&[]), Stdio::Inherit).1, [0, 0, 0]);
 
     // What the program asked for goes before the default.
-    kernel(|k| k.next = Some(Ok(Child { left: 0, code: 0 })));
-    let mut inherits = command(&[]);
-    for set in set {
-        set(&mut inherits, Stdio::Inherit);
+    let mut mixed = command(&[]);
+    mixed.stdin(Stdio::Null);
+    mixed.stderr(Stdio::Inherit);
+    let (pipes, map) = start(mixed, Stdio::MakePipe);
+    assert!(pipes.stdin.is_none() && pipes.stdout.is_some() && pipes.stderr.is_none());
+    assert_eq!(map, [1, PIPE_FD_TAG | 1, 0]);
+    // This process has the reading end only.
+    assert_eq!(kernel(|k| k.rings[0].ours), [true, false]);
+    drop(pipes);
+
+    let (pipes, map) = start(command(&[]), Stdio::MakePipe);
+    assert_eq!(map, [0, 3, 5].map(|end| PIPE_FD_TAG | end));
+    // It writes to the input and reads the two others.
+    let ours = kernel(|k| [0, 1, 2].map(|ring: usize| k.rings[ring].ours));
+    assert_eq!(ours, [[false, true], [true, false], [true, false]]);
+    drop(pipes);
+    assert_eq!(kernel(|k| k.open_ends()), 0);
+}
+
+#[test]
+fn a_refused_spawn_leaves_no_pipe() {
+    let _guard = fresh();
+    kernel(|k| k.next = Some(Err(-14)));
+    let error = output(&mut command(&[])).err().unwrap();
+    assert_eq!(error.raw_os_error(), Some(-14));
+    assert_eq!(kernel(|k| (k.open_ends(), k.spawned.len())), (0, 1));
+
+    // Two of the three pipes can be made, so the kernel is not asked to start it.
+    let others: Vec<_> = (0..MAX_PIPES - 2)
+        .map(|_| sys::pipe::pipe().unwrap())
+        .collect();
+    let error = command(&[]).spawn(Stdio::MakePipe, true).err().unwrap();
+    assert_eq!(error.raw_os_error(), Some(EPERM as i32));
+    drop(others);
+    assert_eq!(kernel(|k| (k.open_ends(), k.spawned.len())), (0, 1));
+}
+
+/// More than two pipes hold, and different for each stream.
+fn text(stream: usize) -> Vec<u8> {
+    let bytes = (0..PIPE_CAP * 2 + 1000).map(|n| (n % 251) as u8);
+    bytes.map(|byte| byte ^ stream as u8).collect()
+}
+
+#[test]
+fn output_takes_both_streams_in_any_order() {
+    let _guard = fresh();
+    for order in [[1, 2, 1], [2, 1, 2]] {
+        // Each time it fills one pipe while the other one is empty.
+        prepare(0, 0, order.map(|stream| Step::Write(stream, text(stream))));
+        let (status, stdout, stderr) = output(&mut command(&[])).unwrap();
+        assert_eq!(status, ExitStatus::Exited(0));
+        for (stream, got) in [(1, stdout), (2, stderr)] {
+            let times = order.iter().filter(|&&other| other == stream).count();
+            assert!(got == text(stream).repeat(times), "stream {stream}");
+        }
+        assert_eq!(kernel(|k| k.maps.pop().unwrap()[0]), 1, "the input is null");
+        assert_eq!(kernel(|k| k.open_ends()), 0);
     }
-    assert!(inherits.spawn(Stdio::MakePipe, true).is_ok());
+}
+
+#[test]
+fn output_gives_the_status_and_only_what_is_piped() {
+    let _guard = fresh();
+    let print = |stream, text: &str| Step::Write(stream, text.into());
+    prepare(3, 9, [print(1, "out"), print(2, "err")]);
+    let mut one = command(&[]);
+    one.stdout(Stdio::Null);
+    let (status, stdout, stderr) = output(&mut one).unwrap();
+    assert_eq!(status, ExitStatus::Exited(9));
+    assert_eq!((&stdout[..], &stderr[..]), (&b""[..], &b"err"[..]));
+
+    // An input that was asked for is closed at once, or this child would not end.
+    prepare(0, 0, [Step::Copy]);
+    let mut reads = command(&[]);
+    reads.stdin(Stdio::MakePipe);
+    assert_eq!(output(&mut reads).unwrap().1, b"");
+    assert_eq!(kernel(|k| k.open_ends()), 0);
+}
+
+#[test]
+fn a_pipe_carries_the_input_until_it_is_closed() {
+    let _guard = fresh();
+    prepare(0, 0, [Step::Copy]);
+    let (mut process, pipes) = command(&[]).spawn(Stdio::MakePipe, true).unwrap();
+    let (stdin, stdout) = (pipes.stdin.unwrap(), pipes.stdout.unwrap());
+    assert_eq!(stdin.write(b"one").unwrap(), 3);
+    assert_eq!(stdout.read(&mut [0; 8]).unwrap(), 3);
+    assert_eq!(stdin.write(b"two").unwrap(), 3);
+    assert_eq!(process.try_wait().unwrap(), None);
+    drop(stdin);
+    let (mut out, mut err) = (vec![1], Vec::new());
+    read_output(stdout, &mut out, pipes.stderr.unwrap(), &mut err).unwrap();
+    assert_eq!((&out[..], &err[..]), (&b"\x01two"[..], &b""[..]));
+    assert_eq!(process.wait().unwrap(), ExitStatus::Exited(0));
+}
+
+#[test]
+fn writing_to_a_child_that_has_ended_is_a_broken_pipe() {
+    let _guard = fresh();
+    prepare(0, 0, []);
+    let mut command = command(&[]);
+    command.stdin(Stdio::MakePipe);
+    let (_process, pipes) = command.spawn(Stdio::Inherit, true).unwrap();
+    thread::yield_now();
+    let stdin: Pipe = pipes.stdin.unwrap();
+    let error = stdin.write(b"x").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn a_slow_child_has_time_and_a_silent_one_is_an_error() {
+    let _guard = fresh();
+    let until = |seconds| Step::Until(Duration::from_secs(seconds));
+    kernel(|k| k.sleep_at_least = Duration::from_secs(1));
+    // Two minutes in all, but never a minute without a byte from one of them.
+    let slow = [
+        until(50),
+        Step::Write(1, b"a".into()),
+        until(100),
+        Step::Write(2, b"b".into()),
+        until(120),
+    ];
+    prepare(0, 0, slow);
+    let (_, stdout, stderr) = output(&mut command(&[])).unwrap();
+    assert_eq!((&stdout[..], &stderr[..]), (&b"a"[..], &b"b"[..]));
+
+    let start = kernel(|k| k.clock);
+    prepare(0, 0, [until(10_000)]);
+    let error = output(&mut command(&[])).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(kernel(|k| k.clock) - start, Duration::from_secs(60));
+    assert_eq!(kernel(|k| (k.open_ends(), k.kills)), (0, 0));
 }
 
 #[test]

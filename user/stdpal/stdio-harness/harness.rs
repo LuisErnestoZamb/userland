@@ -23,8 +23,17 @@
 use std::io::{Read, Write};
 // The mounted stdio backend names std's io module as `crate::io` (its real
 // home in the std build); a crate-root re-export gives that path the same
-// meaning here.
-pub use std::io;
+// meaning here, with the crate-internal `const_error!` that a backend uses.
+pub mod io {
+    pub use std::io::{Error, ErrorKind, Read, Result, Write};
+
+    macro_rules! const_error {
+        ($kind:expr, $message:expr $(,)?) => {
+            std::io::Error::new($kind, $message)
+        };
+    }
+    pub(crate) use const_error;
+}
 // The same for what the wait for a pipe uses.
 pub use std::{thread, time};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -86,6 +95,8 @@ struct FakeKernel {
     written: Vec<u8>,
     /// The console input queue: `read` drains it, empty means EOF.
     stdin: Vec<u8>,
+    /// Every `write` answers this, as when the stream is a pipe.
+    refusal: Option<i64>,
 }
 
 impl FakeKernel {
@@ -94,6 +105,7 @@ impl FakeKernel {
             calls: Vec::new(),
             written: Vec::new(),
             stdin: Vec::new(),
+            refusal: None,
         }
     }
 
@@ -149,6 +161,9 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64) 
             // kernel/src/userland/syscall.rs sys_write: fd 1 or 2 only.
             if a1 != 1 && a1 != 2 {
                 return -1; // EINVAL
+            }
+            if let Some(errno) = fake.refusal {
+                return errno;
             }
             if a3 > MAX_IO_LEN as u64 {
                 return -1; // EINVAL: above userptr::MAX_IO_LEN
@@ -242,6 +257,25 @@ fn write_maps_kernel_errno() {
     let mut out = stdio_backend::Stdout::new();
     let error = out.write(b"\xff\xfe").expect_err("non-UTF-8 must fail");
     assert_eq!(error.raw_os_error(), Some(-1), "the kernel's EINVAL must map verbatim");
+}
+
+#[test]
+fn write_without_a_reader_is_a_broken_pipe() {
+    let _serial = serial();
+    reset();
+    kernel().refusal = Some(-13); // EPERM: the stream is a pipe that nobody reads
+    let errors = [
+        stdio_backend::Stdout::new().write_all(b"x").expect_err("stdout"),
+        stdio_backend::Stderr::new().write_all(b"x").expect_err("stderr"),
+    ];
+    for error in errors {
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        // As std's `print_to` has it when `println!` panics.
+        assert_eq!(
+            format!("failed printing to stdout: {error}"),
+            "failed printing to stdout: the reading end of the pipe is closed"
+        );
+    }
 }
 
 #[test]

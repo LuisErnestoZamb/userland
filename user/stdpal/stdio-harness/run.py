@@ -44,7 +44,7 @@ KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 ALLOC_READ = TREE / "alloc/src/io/read.rs"
 HARNESS_SYS = STDPAL / "stdio-harness/sys.rs"
 
-EXPECTED_TESTS = "test result: ok. 13 passed;"
+EXPECTED_TESTS = "test result: ok. 14 passed;"
 
 
 def run(
@@ -270,7 +270,7 @@ def replace_once(source: str, old: str, new: str) -> str:
 def mutations(
     stdio_source: str, seam_source: str, key_source: str
 ) -> list[tuple[str, Path, str, str]]:
-    """The eight mutations, each with its named witness test."""
+    """The nine mutations, each with its named witness test."""
     fd_misroute = replace_once(
         stdio_source,
         "const STDOUT_FD: u64 = 1;",
@@ -289,11 +289,17 @@ def mutations(
     errno_swallowed = replace_once(
         stdio_source,
         "        if result < 0 {\n"
-        "            return Err(io::Error::from_raw_os_error(result as i32));\n"
+        "            return Err(write_error(result));\n"
         "        }",
         "        if result < 0 {\n"
-        "            let _ = io::Error::from_raw_os_error(result as i32);\n"
+        "            let _ = write_error(result);\n"
         "        }",
+    )
+    broken_pipe_is_an_errno = replace_once(
+        stdio_source,
+        "return Err(write_error(result));",
+        "let _ = write_error;\n"
+        "            return Err(io::Error::from_raw_os_error(result as i32));",
     )
     seam_drops_length = replace_once(
         seam_source,
@@ -328,6 +334,8 @@ def mutations(
          "read_uses_fd0_and_returns_queue_bytes"),
         ("stdio_errno_swallowed", STDIO_PAL, errno_swallowed,
          "write_maps_kernel_errno"),
+        ("stdio_broken_pipe_is_an_errno", STDIO_PAL, broken_pipe_is_an_errno,
+         "write_without_a_reader_is_a_broken_pipe"),
         ("tls_walk_skips_dtors", KEY_PAL, walk_skips_dtors,
          "walk_runs_registered_dtors_once_and_clears_slots"),
         ("tls_walk_single_round", KEY_PAL, walk_single_round,
@@ -368,7 +376,7 @@ def main() -> int:
         print(main_result.stdout, end="", flush=True)
         if EXPECTED_TESTS not in main_result.stdout:
             raise RuntimeError(
-                f"main harness did not run exactly 13 passing tests; see {LOGS / 'tests.log'}"
+                f"main harness did not run exactly 14 passing tests; see {LOGS / 'tests.log'}"
             )
 
         for name, path, mutated, test_name in mutation_cases:
@@ -407,7 +415,7 @@ def main() -> int:
     if KEY_PAL.read_text(encoding="utf-8") != original_key:
         raise RuntimeError("key PAL was not restored after the mutation sweep")
     print(
-        f"STDIO_HARNESS_OK tests=13 mutations={len(mutation_cases)} survivors=0"
+        f"STDIO_HARNESS_OK tests=14 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 

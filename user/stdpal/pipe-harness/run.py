@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and prove the exact generated pipe backend (patches 0019 and 0020).
+"""Compile and prove the exact generated pipe backend (patches 0019 to 0021).
 
 Run from user/stdpal/ with:
 
@@ -29,7 +29,7 @@ BACKEND = SYS / "pipe/reemplazo.rs"
 WAIT = SYS / "pipe/reemplazo_wait.rs"
 STDIO = SYS / "stdio/reemplazo.rs"
 TOOLCHAIN = "nightly-2026-11-20"
-TESTS = 15
+TESTS = 18
 
 # Name, file, its text, the replacement, and the test that must fail.
 MUTATIONS = [
@@ -42,9 +42,19 @@ MUTATIONS = [
     ("wait_has_no_limit", WAIT,
      "        if start.elapsed() >= LIMIT {", "        if start.elapsed() == Duration::MAX {",
      "a_wait_without_an_answer_ends_in_an_error"),
-    ("broken_pipe_is_a_refusal", BACKEND,
-     "            Err(_) if written == EPERM =>", "            Err(_) if written == 1 =>",
+    ("broken_pipe_is_a_refusal", WAIT,
+     "    if errno == EPERM {", "    if errno == 1 {",
      "a_write_without_a_reader_is_a_broken_pipe"),
+    ("printing_gives_the_errno", STDIO,
+     "return Err(write_error(result));",
+     "let _ = write_error;\n            return Err(io::Error::from_raw_os_error(result as i32));",
+     "printing_without_a_reader_is_a_broken_pipe"),
+    ("only_one_pipe_is_asked", BACKEND,
+     "for index in [turn, 1 - turn] {", "for index in [turn, turn] {",
+     "two_full_pipes_are_read_at_once"),
+    ("one_end_is_both", BACKEND,
+     "            Ok(0) => pipes[from] = None,", "            Ok(0) => pipes = [None, None],",
+     "the_end_of_one_pipe_is_not_the_end_of_the_other"),
     ("ends_are_not_closed", BACKEND,
      "        unsafe { reemplazo_syscall(NR_CLOSE, self.fd, 0) };\n", "",
      "a_ninth_pipe_is_refused_until_one_is_closed"),
@@ -80,13 +90,14 @@ def pin_constants(backend: str, wait: str) -> None:
     files = (userland / "fs.rs").read_text(encoding="utf-8")
     calls = (userland / "syscall.rs").read_text(encoding="utf-8")
     for source, name in (
-        (pipe, "NR_PIPE_CREATE"), (calls, "EPERM"),
+        (pipe, "NR_PIPE_CREATE"),
         (files, "NR_CLOSE"), (files, "NR_READ"), (files, "NR_WRITE"),
     ):
         if constant(source, name) != constant(backend, name):
             raise RuntimeError(f"{name} differs from the kernel's")
-    if constant(pipe, "EAGAIN") != constant(wait, "EAGAIN"):
-        raise RuntimeError("EAGAIN differs from the kernel's")
+    for source, name in ((pipe, "EAGAIN"), (calls, "EPERM")):
+        if constant(source, name) != constant(wait, name):
+            raise RuntimeError(f"{name} differs from the kernel's")
     # The fake kernel has the size of the real one.
     fake = (STDPAL / "pipe-harness/harness.rs").read_text(encoding="utf-8")
     for name in ("PIPE_CAP", "MAX_PIPES"):

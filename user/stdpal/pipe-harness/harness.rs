@@ -1,4 +1,4 @@
-//! Host proof for the exact generated pipe backend (patches `0019` and `0020`)
+//! Host proof for the exact generated pipe backend (patches `0019` to `0021`)
 //! over a fake kernel that models `kernel/src/userland/pipe.rs`: calls that never
 //! wait, over eight rings of 4096 bytes. The two ends are used by real threads.
 //!
@@ -62,7 +62,7 @@ pub mod thread {
 
 mod sys;
 use io::{Read, Write};
-use sys::pipe::reemplazo::{Pipe, pipe};
+use sys::pipe::reemplazo::{Pipe, pipe, read_both};
 use sys::stdio::reemplazo::{Stderr, Stdin, Stdout};
 
 const EINVAL: i64 = -1;
@@ -422,7 +422,83 @@ fn a_short_print_gives_its_count_without_waiting() {
     // The errno that ended it is the next call's.
     drop(reader);
     let error = Stdout::new().write(b"x").unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(EPERM as i32));
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn printing_without_a_reader_is_a_broken_pipe() {
+    let _guard = fresh();
+    let (reader, writer) = as_streams();
+    drop(reader);
+    let errors = [
+        Stdout::new().write_all(b"x").unwrap_err(),
+        Stderr::new().write_all(b"x").unwrap_err(),
+        writer.write(b"x").unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        // `println!` panics with this after "failed printing to stdout: ".
+        assert_eq!(error.to_string(), "the reading end of the pipe is closed");
+    }
+}
+
+/// Read both pipes in a thread, as `Command::output` does.
+fn reading_both(first: Pipe, second: Pipe) -> mpsc::Receiver<[Vec<u8>; 2]> {
+    in_time(move || {
+        let mut bufs = [vec![1], vec![2]];
+        let [one, two] = &mut bufs;
+        read_both((Some(first), one), (Some(second), two)).unwrap();
+        bufs
+    })
+}
+
+#[test]
+fn two_full_pipes_are_read_at_once() {
+    let _guard = fresh();
+    // One writer, which goes on only if the pipe that it fills is read, while
+    // the other one is empty and open.
+    for order in [[0, 1, 0], [1, 0, 1]] {
+        let (ends, writers): (Vec<_>, Vec<_>) = (0..2).map(|_| pipe().unwrap()).unzip();
+        let writing = in_time(move || {
+            for index in order {
+                write_all(&writers[index], &[index as u8; PIPE_CAP * 2 + 1]).unwrap();
+            }
+        });
+        let [first, second] = <[Pipe; 2]>::try_from(ends).unwrap();
+        let got = reading_both(first, second).recv_timeout(LIMIT).unwrap();
+        writing.recv_timeout(LIMIT).unwrap();
+        for (index, got) in got.iter().enumerate() {
+            let times = order.iter().filter(|&&other| other == index).count();
+            assert_eq!(got[0], index as u8 + 1, "it adds to what the vector has");
+            assert_eq!(got[1..], vec![index as u8; (PIPE_CAP * 2 + 1) * times]);
+        }
+    }
+    assert_eq!((open_ends(), kernel(|k| k.bad_closes)), (0, 0));
+}
+
+#[test]
+fn the_end_of_one_pipe_is_not_the_end_of_the_other() {
+    let _guard = fresh();
+    for first_ends in [true, false] {
+        let ((one, ends), (two, goes_on)) = (pipe().unwrap(), pipe().unwrap());
+        let reading = if first_ends {
+            reading_both(one, two)
+        } else {
+            reading_both(two, one)
+        };
+        write_all(&ends, b"short").unwrap();
+        drop(ends);
+        std::thread::sleep(LATER);
+        assert!(reading.try_recv().is_err(), "the other one is open");
+        write_all(&goes_on, b"late").unwrap();
+        drop(goes_on);
+        let [mut one, mut two] = reading.recv_timeout(LIMIT).unwrap();
+        if !first_ends {
+            std::mem::swap(&mut one, &mut two);
+        }
+        assert_eq!((&one[1..], &two[1..]), (&b"short"[..], &b"late"[..]));
+    }
+    assert_eq!((open_ends(), kernel(|k| k.bad_closes)), (0, 0));
 }
 
 #[test]

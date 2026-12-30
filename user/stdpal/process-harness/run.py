@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compile and prove the exact generated process backend (patch 0018).
+"""Compile and prove the exact generated process backend (patches 0018
+and 0021).
 
 Run from user/stdpal/ with:
 
@@ -27,7 +28,7 @@ OUT = STDPAL / "target" / "process-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 BACKEND = SYS / "process/reemplazo.rs"
 TOOLCHAIN = "nightly-2026-11-20"
-TESTS = 14
+TESTS = 21
 
 # Name, text of the backend, its replacement, and the test that must fail.
 MUTATIONS = [
@@ -40,10 +41,24 @@ MUTATIONS = [
     ("environment_is_ignored",
      "if !self.env.is_unchanged() || self.cwd.is_some() {", "if self.cwd.is_some() {",
      "environment_and_directory_are_unsupported"),
-    ("streams_are_ignored",
-     "if !matches!(stream.as_ref().unwrap_or(&default), Stdio::Inherit) {",
-     "if let (_, _, true) = (stream, &default, false) {",
-     "only_inherited_streams_are_supported"),
+    ("other_streams_are_inherited",
+     "            _ => return unsupported(),", "            _ => REQUEST_INHERIT,",
+     "other_streams_are_unsupported"),
+    ("the_childs_ends_stay_open",
+     "        drop([stdin.theirs, stdout.theirs, stderr.theirs]);",
+     "        std::mem::forget([stdin.theirs, stdout.theirs, stderr.theirs]);",
+     "each_stream_has_its_place_in_the_map"),
+    ("the_input_of_output_is_a_pipe",
+     "let default_stdin = if needs_stdin {", "let default_stdin = if needs_stdin || true {",
+     "output_takes_both_streams_in_any_order"),
+    ("the_input_of_output_stays_open",
+     "    drop(pipes.stdin);", "    std::mem::forget(pipes.stdin);",
+     "output_gives_the_status_and_only_what_is_piped"),
+    ("one_stream_after_the_other",
+     "    read_both((pipes.stdout, &mut stdout), (pipes.stderr, &mut stderr))?;",
+     "    read_both((pipes.stdout, &mut stdout), (None, &mut Vec::new()))?;\n"
+     "    read_both((None, &mut Vec::new()), (pipes.stderr, &mut stderr))?;",
+     "output_takes_both_streams_in_any_order"),
     ("kill_is_forgotten",
      "            self.killed = true;\n", "",
      "a_killed_child_did_not_succeed"),
@@ -70,12 +85,22 @@ def constant(source: str, name: str) -> int:
 def pin_constants(backend: str) -> None:
     kernel = (KERNEL_REPO / "kernel/src/userland/spawn.rs").read_text(encoding="utf-8")
     for live, mine in (
-        ("NR_SPAWN_PATH", "NR_SPAWN_PATH"), ("NR_WAITPID", "NR_WAITPID"),
+        ("NR_SPAWN_STDIO", "NR_SPAWN_STDIO"), ("NR_WAITPID", "NR_WAITPID"),
         ("NR_KILL", "NR_KILL"), ("EBUSY", "EBUSY"),
         ("MAX_ARGC", "MAX_ARGS"), ("ARGV_STRINGS_CAP", "MAX_ARGV"),
     ):
         if constant(kernel, live) != constant(backend, mine):
             raise RuntimeError(f"{mine} differs from the kernel's {live}")
+    requests = (KERNEL_REPO / "fdtable/src/stdio.rs").read_text(encoding="utf-8")
+    for name in ("REQUEST_INHERIT", "REQUEST_NULL"):
+        if constant(requests, name) != constant(backend, name):
+            raise RuntimeError(f"{name} differs from the kernel's")
+    # Upstream's `wait_with_output` panics when a read fails, and a child that is
+    # silent for a minute is such a failure here. It is not compiled here either.
+    shared = (SYS.parent / "process.rs").read_text(encoding="utf-8")
+    body = shared[shared.index("pub fn wait_with_output("):].split("self.wait()?", 1)[0]
+    if "unwrap()" in body or body.count("res?;") != 3:
+        raise RuntimeError("wait_with_output panics when a read fails")
     # `sys/exit.rs` is not compiled here: a status outside 0 to 255 would be
     # taken for an errno by whoever waits.
     if "reemplazo_syscall(NR_EXIT, (code & 0xff) as u64, 0)" not in (

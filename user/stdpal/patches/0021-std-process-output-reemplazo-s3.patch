@@ -1,0 +1,499 @@
+diff --git a/library/std/src/process.rs b/library/std/src/process.rs
+--- a/library/std/src/process.rs
++++ b/library/std/src/process.rs
+@@ -2487,15 +2487,15 @@ impl Child {
+             (None, None) => {}
+             (Some(mut out), None) => {
+                 let res = out.read_to_end(&mut stdout);
+-                res.unwrap();
++                res?;
+             }
+             (None, Some(mut err)) => {
+                 let res = err.read_to_end(&mut stderr);
+-                res.unwrap();
++                res?;
+             }
+             (Some(out), Some(err)) => {
+                 let res = imp::read_output(out.inner, &mut stdout, err.inner, &mut stderr);
+-                res.unwrap();
++                res?;
+             }
+         }
+ 
+diff --git a/library/std/src/sys/pipe/mod.rs b/library/std/src/sys/pipe/mod.rs
+--- a/library/std/src/sys/pipe/mod.rs
++++ b/library/std/src/sys/pipe/mod.rs
+@@ -17,7 +17,8 @@ cfg_select! {
+         mod reemplazo;
+         mod reemplazo_wait;
+         pub use reemplazo::{Pipe, pipe};
+-        pub(crate) use reemplazo_wait::until_ready;
++        pub(crate) use reemplazo::read_both;
++        pub(crate) use reemplazo_wait::{until_ready, write_error};
+     }
+     _ => {
+         mod unsupported;
+diff --git a/library/std/src/sys/pipe/reemplazo.rs b/library/std/src/sys/pipe/reemplazo.rs
+--- a/library/std/src/sys/pipe/reemplazo.rs
++++ b/library/std/src/sys/pipe/reemplazo.rs
+@@ -5,13 +5,11 @@
+ //! or full. So `read` and `write` ask again until there is something to do, up to
+ //! the limit of [`until_ready`].
+ //!
+-//! A child gets both ends of each pipe that its parent has when it starts,
+-//! because the kernel gives them, but `std` in the child has no way to reach
+-//! them. Until that child ends, dropping the last writer here is not the end of
+-//! the pipe for its reader.
++//! A child that `Command` starts gets only the ends that are its streams, so
++//! dropping the last writer here is the end of the pipe for its reader.
+ 
+ use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall3};
+-use super::until_ready;
++use super::reemplazo_wait::{EAGAIN, until_ready, write_error};
+ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
+ 
+ const NR_CLOSE: u64 = 11;
+@@ -19,9 +17,6 @@ const NR_READ: u64 = 12;
+ const NR_WRITE: u64 = 13;
+ const NR_PIPE_CREATE: u64 = 60;
+ 
+-/// From `write`: there is no reader any more. The ABI has no `EPIPE`.
+-const EPERM: i64 = -13;
+-
+ /// The kernel refuses a longer buffer.
+ const MAX_IO_LEN: usize = 64 * 1024;
+ 
+@@ -47,7 +42,60 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+     Ok((reader, writer))
+ }
+ 
++/// Add to each vector all that its pipe gives, until both pipes end. It takes
++/// from whichever has something, so a writer that fills one of them while the
++/// other is empty goes on. The limit of [`until_ready`] is for the two together:
++/// it ends only when neither gave a byte in that time. What was read before an
++/// error stays in the vectors.
++pub fn read_both(
++    first: (Option<Pipe>, &mut Vec<u8>),
++    second: (Option<Pipe>, &mut Vec<u8>),
++) -> io::Result<()> {
++    let (mut pipes, bufs) = ([first.0, second.0], [first.1, second.1]);
++    let mut chunk = [0_u8; 512];
++    // Whose turn it is to be asked first: not the one that gave something last,
++    // so that a busy pipe does not keep the other one waiting.
++    let mut turn = 0;
++    while pipes.iter().any(Option::is_some) {
++        let mut from = turn;
++        let read = until_ready(|| {
++            for index in [turn, 1 - turn] {
++                let Some(pipe) = &pipes[index] else { continue };
++                let answer = pipe.try_read(&mut chunk);
++                if answer != EAGAIN {
++                    from = index;
++                    return answer;
++                }
++            }
++            EAGAIN
++        })?;
++        match usize::try_from(read) {
++            Ok(0) => pipes[from] = None,
++            Ok(read) => {
++                let read = &chunk[..read.min(chunk.len())];
++                bufs[from].try_reserve(read.len())?;
++                bufs[from].extend_from_slice(read);
++            }
++            Err(_) => return Err(io::Error::from_raw_os_error(read as i32)),
++        }
++        turn = 1 - from;
++    }
++    Ok(())
++}
++
+ impl Pipe {
++    /// The descriptor, for the map of `spawn_stdio`. It stays this value's.
++    pub(crate) fn fd(&self) -> u64 {
++        self.fd
++    }
++
++    /// Ask once: the kernel's answer, `EAGAIN` too.
++    fn try_read(&self, buf: &mut [u8]) -> i64 {
++        let length = buf.len().min(MAX_IO_LEN);
++        // SAFETY: `buf` is exclusively borrowed and at least `length` long.
++        unsafe { reemplazo_syscall3(NR_READ, self.fd, buf.as_mut_ptr() as u64, length as u64) }
++    }
++
+     /// A descriptor cannot be duplicated.
+     pub fn try_clone(&self) -> io::Result<Self> {
+         crate::sys::unsupported()
+@@ -58,10 +106,7 @@ impl Pipe {
+         if length == 0 {
+             return Ok(0);
+         }
+-        let at = buf.as_mut_ptr() as u64;
+-        // SAFETY: `buf` is exclusively borrowed and at least `length` long.
+-        let read =
+-            until_ready(|| unsafe { reemplazo_syscall3(NR_READ, self.fd, at, length as u64) })?;
++        let read = until_ready(|| self.try_read(buf))?;
+         match usize::try_from(read) {
+             Ok(read) => Ok(read.min(length)),
+             Err(_) => Err(io::Error::from_raw_os_error(read as i32)),
+@@ -112,11 +157,7 @@ impl Pipe {
+             until_ready(|| unsafe { reemplazo_syscall3(NR_WRITE, self.fd, at, length as u64) })?;
+         match usize::try_from(written) {
+             Ok(written) => Ok(written.min(length)),
+-            Err(_) if written == EPERM => Err(io::const_error!(
+-                io::ErrorKind::BrokenPipe,
+-                "the reading end of the pipe is closed",
+-            )),
+-            Err(_) => Err(io::Error::from_raw_os_error(written as i32)),
++            Err(_) => Err(write_error(written)),
+         }
+     }
+ 
+diff --git a/library/std/src/sys/pipe/reemplazo_wait.rs b/library/std/src/sys/pipe/reemplazo_wait.rs
+--- a/library/std/src/sys/pipe/reemplazo_wait.rs
++++ b/library/std/src/sys/pipe/reemplazo_wait.rs
+@@ -10,7 +10,9 @@ use crate::thread;
+ use crate::time::{Duration, Instant};
+ 
+ /// From a read: empty, with a writer. From a write: full, with a reader.
+-const EAGAIN: i64 = -11;
++pub const EAGAIN: i64 = -11;
++/// From a write: there is no reader any more. The ABI has no `EPIPE`.
++const EPERM: i64 = -13;
+ 
+ /// The other threads and processes run between the first tries. After these it
+ /// sleeps, so that a long wait does not keep the processor busy.
+@@ -20,10 +22,22 @@ const PAUSE: Duration = Duration::from_millis(1);
+ /// The longest wait for one byte, or for room for one.
+ const LIMIT: Duration = Duration::from_secs(60);
+ 
++/// The error for the errno of a write to a pipe, also when it is a standard
++/// stream. The console never answers `EPERM` to a write.
++pub fn write_error(errno: i64) -> io::Error {
++    if errno == EPERM {
++        return io::const_error!(
++            io::ErrorKind::BrokenPipe,
++            "the reading end of the pipe is closed",
++        );
++    }
++    io::Error::from_raw_os_error(errno as i32)
++}
++
+ /// Ask until the answer is not `EAGAIN`, and give it. After [`LIMIT`] of only
+ /// `EAGAIN` it is `TimedOut`; nothing was read or written then, and the caller
+ /// may try again.
+-pub fn until_ready(ask: impl Fn() -> i64) -> io::Result<i64> {
++pub fn until_ready(mut ask: impl FnMut() -> i64) -> io::Result<i64> {
+     for _ in 0..YIELDS {
+         let answer = ask();
+         if answer != EAGAIN {
+diff --git a/library/std/src/sys/process/reemplazo.rs b/library/std/src/sys/process/reemplazo.rs
+--- a/library/std/src/sys/process/reemplazo.rs
++++ b/library/std/src/sys/process/reemplazo.rs
+@@ -1,4 +1,4 @@
+-//! Processes for Reemplazo: `spawn_path` (61), `waitpid` (23) and `kill` (24).
++//! Processes for Reemplazo: `spawn_stdio` (94), `waitpid` (23) and `kill` (24).
+ //!
+ //! What the kernel does not offer is an error, never something else done in
+ //! silence:
+@@ -6,9 +6,11 @@
+ //! - a program gets at most [`MAX_ARGS`] arguments, its own name included, and
+ //!   [`MAX_ARGV`] bytes with the NUL after each. The kernel drops the arguments
+ //!   that are too many, so they are counted here;
+-//! - standard streams are inherited: all processes write to the one console.
+-//!   There is no null device, and an end of a pipe cannot become a stream of the
+-//!   child yet, so `output` is `Unsupported` too;
++//! - a standard stream is inherited, nothing, or a new pipe to this process. A
++//!   file, a pipe that exists already and this process's own `Stdout` or `Stderr`
++//!   cannot be one;
++//! - an inherited stream that is a pipe has room for one child at a time: while
++//!   that one runs, the kernel refuses the next with `EBUSY`;
+ //! - there is no environment and no working directory to change.
+ //!
+ //! The exit status and the errno come back in the same register. A program made
+@@ -16,23 +18,33 @@
+ //! an errno: a program of `/APPS` is loaded after `spawn` has answered, and one
+ //! that cannot be loaded ends with the reason. `wait` gives that as its error.
+ //!
++//! The child owns the ends of the pipes that are its streams and no other, so a
++//! pipe ends when the child does, if this process has closed its copy: `spawn`
++//! does that before it returns.
++//!
+ //! `kill` leaves the status 0, like success, so [`Process`] remembers it.
+ 
+ use super::env::{CommandEnv, CommandEnvs, CommandResolvedEnvs};
+-use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall4};
++use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall6};
+ pub use crate::ffi::OsString as EnvKey;
+ use crate::ffi::{OsStr, OsString};
+ use crate::num::NonZero;
+ use crate::path::Path;
+ use crate::process::StdioPipes;
+ use crate::sys::fs::File;
++use crate::sys::pipe::{pipe, read_both};
+ use crate::sys::unsupported;
+ use crate::time::Duration;
+ use crate::{fmt, io};
+ 
+ const NR_WAITPID: u64 = 23;
+ const NR_KILL: u64 = 24;
+-const NR_SPAWN_PATH: u64 = 61;
++const NR_SPAWN_STDIO: u64 = 94;
++
++/// In the map of `spawn_stdio`: what this process has in the same place.
++const REQUEST_INHERIT: u64 = 0;
++/// In the map: reads end at once, and what is written is thrown away.
++const REQUEST_NULL: u64 = 1;
+ 
+ /// From `waitpid`: the child has not ended.
+ const EBUSY: i64 = -16;
+@@ -71,6 +83,33 @@ pub enum Stdio {
+     InheritPipe(ChildPipe),
+ }
+ 
++/// One stream of a child that is about to start.
++struct Stream {
++    /// Its value in the map of `spawn_stdio`.
++    value: u64,
++    /// The end of a new pipe that this process keeps.
++    ours: Option<ChildPipe>,
++    /// The other one. It must be open until the kernel has given it to the child,
++    /// and closed then, or the pipe would never end.
++    theirs: Option<ChildPipe>,
++}
++
++impl Stream {
++    fn new(asked: &Stdio, is_input: bool) -> io::Result<Stream> {
++        let value = match asked {
++            Stdio::Inherit => REQUEST_INHERIT,
++            Stdio::Null => REQUEST_NULL,
++            Stdio::MakePipe => {
++                let (reader, writer) = pipe()?;
++                let (ours, theirs) = if is_input { (writer, reader) } else { (reader, writer) };
++                return Ok(Stream { value: theirs.fd(), ours: Some(ours), theirs: Some(theirs) });
++            }
++            _ => return unsupported(),
++        };
++        Ok(Stream { value, ours: None, theirs: None })
++    }
++}
++
+ impl Command {
+     pub fn new(program: &OsStr) -> Command {
+         Command {
+@@ -137,33 +176,36 @@ impl Command {
+     pub fn spawn(
+         &mut self,
+         default: Stdio,
+-        _needs_stdin: bool,
++        needs_stdin: bool,
+     ) -> io::Result<(Process, StdioPipes)> {
+         if !self.env.is_unchanged() || self.cwd.is_some() {
+             return unsupported();
+         }
+-        for stream in [&self.stdin, &self.stdout, &self.stderr] {
+-            if !matches!(stream.as_ref().unwrap_or(&default), Stdio::Inherit) {
+-                return unsupported();
+-            }
+-        }
+         let argv = self.argv()?;
++        let default_stdin = if needs_stdin { &default } else { &Stdio::Null };
++        let stdin = Stream::new(self.stdin.as_ref().unwrap_or(default_stdin), true)?;
++        let stdout = Stream::new(self.stdout.as_ref().unwrap_or(&default), false)?;
++        let stderr = Stream::new(self.stderr.as_ref().unwrap_or(&default), false)?;
++        let map = [stdin.value, stdout.value, stderr.value];
+         let path = self.program.as_encoded_bytes();
+-        // SAFETY: two live buffers with their exact lengths, which the kernel
++        // SAFETY: three live buffers with their exact lengths, which the kernel
+         // only reads.
+         let result = unsafe {
+-            reemplazo_syscall4(
+-                NR_SPAWN_PATH,
++            reemplazo_syscall6(
++                NR_SPAWN_STDIO,
+                 path.as_ptr() as u64,
+                 path.len() as u64,
+                 argv.as_ptr() as u64,
+                 argv.len() as u64,
++                map.as_ptr() as u64,
++                size_of_val(&map) as u64,
+             )
+         };
++        drop([stdin.theirs, stdout.theirs, stderr.theirs]);
+         match u32::try_from(result) {
+             Ok(pid) if pid != 0 => Ok((
+                 Process { pid, killed: false, ending: None },
+-                StdioPipes { stdin: None, stdout: None, stderr: None },
++                StdioPipes { stdin: stdin.ours, stdout: stdout.ours, stderr: stderr.ours },
+             )),
+             _ => Err(io::Error::from_raw_os_error(result as i32)),
+         }
+@@ -199,8 +241,15 @@ impl Command {
+     }
+ }
+ 
+-pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+-    unsupported()
++/// Start it, take all that it prints, and wait for its end. If it prints nothing
++/// for the limit of `until_ready`, that is `TimedOut`: the child goes on, as after
++/// any other error of a read, and what it prints later has no reader.
++pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
++    let (mut process, pipes) = cmd.spawn(Stdio::MakePipe, false)?;
++    drop(pipes.stdin);
++    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
++    read_both((pipes.stdout, &mut stdout), (pipes.stderr, &mut stderr))?;
++    Ok((process.wait()?, stdout, stderr))
+ }
+ 
+ impl From<ChildPipe> for Stdio {
+@@ -483,12 +532,12 @@ impl<'a> fmt::Debug for CommandArgs<'a> {
+ pub type ChildPipe = crate::sys::pipe::Pipe;
+ 
+ pub fn read_output(
+-    _out: ChildPipe,
+-    _stdout: &mut Vec<u8>,
+-    _err: ChildPipe,
+-    _stderr: &mut Vec<u8>,
++    out: ChildPipe,
++    stdout: &mut Vec<u8>,
++    err: ChildPipe,
++    stderr: &mut Vec<u8>,
+ ) -> io::Result<()> {
+-    unsupported()
++    read_both((Some(out), stdout), (Some(err), stderr))
+ }
+ 
+ pub fn getpid() -> u32 {
+diff --git a/library/std/src/sys/reemplazo.rs b/library/std/src/sys/reemplazo.rs
+--- a/library/std/src/sys/reemplazo.rs
++++ b/library/std/src/sys/reemplazo.rs
+@@ -7,14 +7,16 @@
+ //! more `super` for the deeper `sys/sync/futex` module) —
+ //! `reemplazo_syscall` (two register arguments), `reemplazo_syscall3`
+ //! (three — `write`/`read` carry the buffer length in `rdx`,
+-//! `futex_wait` its absolute deadline), or `reemplazo_syscall4` (four —
+-//! `thread_create` carries `tls` in `r10`, the kernel's `args[3]`) — and
+-//! the host harness binds its fake kernel through the same
+-//! `reemplazo_harness_syscall` declaration. The `std` build declares but
++//! `futex_wait` its absolute deadline), `reemplazo_syscall4` (four —
++//! `thread_create` carries `tls` in `r10`, the kernel's `args[3]`), or
++//! `reemplazo_syscall6` (six — `spawn_stdio` carries its map in `r8` and
++//! `r9`) — and the host harness binds its fake kernel through the same
++//! `reemplazo_harness_syscall` declaration. Only a harness of a backend
++//! that uses the six-register form defines `reemplazo_harness_syscall6`. The `std` build declares but
+ //! never sets `reemplazo_harness`; only a harness sets it (with
+ //! `--check-cfg=cfg(reemplazo_harness)`). All register forms funnel into
+-//! the one `int 0x80` in `reemplazo_syscall4`: still exactly one
+-//! trampoline, one extern (D-23).
++//! the one `int 0x80` in `reemplazo_syscall6`: still exactly one
++//! trampoline (D-23).
+ 
+ /// The one syscall seam: `nr` = the number, `a1`/`a2` = the arguments, the
+ /// result is the kernel's raw `i64` (negative = errno). `a3`/`a4` are
+@@ -48,10 +50,27 @@ pub(crate) unsafe fn reemplazo_syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i
+ #[cfg(not(reemplazo_harness))]
+ #[inline(always)]
+ pub(crate) unsafe fn reemplazo_syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
++    // SAFETY: dummy fifth and sixth arguments only; as above.
++    unsafe { reemplazo_syscall6(nr, a1, a2, a3, a4, 0, 0) }
++}
++
++/// The six-register form, with all that the ABI has: `a5` lands in `r8` and
++/// `a6` in `r9`, which `spawn_stdio` (94) reads as its map and its length.
++#[cfg(not(reemplazo_harness))]
++#[inline(always)]
++pub(crate) unsafe fn reemplazo_syscall6(
++    nr: u64,
++    a1: u64,
++    a2: u64,
++    a3: u64,
++    a4: u64,
++    a5: u64,
++    a6: u64,
++) -> i64 {
+     let ret: i64;
+     // SAFETY: `int 0x80` is the ABI's entry gate; the kernel validates every
+     // argument and never trusts a user buffer. `nostack`: the instruction
+-    // itself does not touch our stack. The CPU does not clobber `r10`, and
++    // itself does not touch our stack. The CPU does not clobber a register, and
+     // the kernel restores every general register from the saved frame.
+     unsafe {
+         core::arch::asm!(
+@@ -61,6 +80,8 @@ pub(crate) unsafe fn reemplazo_syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4:
+             in("rsi") a2,
+             in("rdx") a3,
+             in("r10") a4,
++            in("r8") a5,
++            in("r9") a6,
+             options(nostack),
+         );
+     }
+@@ -103,8 +124,38 @@ pub(crate) unsafe fn reemplazo_syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4:
+     unsafe { reemplazo_harness_syscall(nr, a1, a2, a3, a4) }
+ }
+ 
++/// The harness arm of the six-register form. It is only for the calls that take
++/// more than four arguments; the others reach the function above.
++#[cfg(reemplazo_harness)]
++#[allow(dead_code)]
++#[inline(always)]
++pub(crate) unsafe fn reemplazo_syscall6(
++    nr: u64,
++    a1: u64,
++    a2: u64,
++    a3: u64,
++    a4: u64,
++    a5: u64,
++    a6: u64,
++) -> i64 {
++    // SAFETY: the harness that uses this form defines the function with these
++    // same seven arguments; all of them are forwarded verbatim.
++    unsafe { reemplazo_harness_syscall6(nr, a1, a2, a3, a4, a5, a6) }
++}
++
+ #[cfg(reemplazo_harness)]
++#[allow(dead_code)]
+ unsafe extern "C" {
+     /// The host harness's fake kernel. Never present in the `std` build.
+     fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64;
++    /// The same, for the calls with more than four arguments.
++    fn reemplazo_harness_syscall6(
++        nr: u64,
++        a1: u64,
++        a2: u64,
++        a3: u64,
++        a4: u64,
++        a5: u64,
++        a6: u64,
++    ) -> i64;
+ }
+diff --git a/library/std/src/sys/stdio/reemplazo.rs b/library/std/src/sys/stdio/reemplazo.rs
+--- a/library/std/src/sys/stdio/reemplazo.rs
++++ b/library/std/src/sys/stdio/reemplazo.rs
+@@ -15,14 +15,15 @@
+ //! full, or empty: `until_ready` asks again, up to its limit.
+ //!
+ //! Every errno is mapped through `io::Error::from_raw_os_error` (D2's
+-//! `sys/io/error` backend decodes it) and never swallowed: [`is_ebadf`] is
++//! `sys/io/error` backend decodes it), but for the `EPERM` of a pipe without a
++//! reader, which `write_error` makes `BrokenPipe`. None is swallowed: [`is_ebadf`] is
+ //! `false` because the blueprint errno table has no `EBADF` — the kernel
+ //! maps a bad descriptor to `EINVAL`, and swallowing *that* would turn a
+ //! failed `print!` into a silent one.
+ 
+ use super::super::reemplazo::reemplazo_syscall3;
+ use crate::io;
+-use crate::sys::pipe::until_ready;
++use crate::sys::pipe::{until_ready, write_error};
+ 
+ const NR_WRITE: u64 = 0;
+ const NR_READ: u64 = 4;
+@@ -59,7 +60,7 @@ fn write_chunked(fd: u64, buf: &[u8]) -> io::Result<usize> {
+             break;
+         }
+         if result < 0 {
+-            return Err(io::Error::from_raw_os_error(result as i32));
++            return Err(write_error(result));
+         }
+         // The kernel returns the length it consumed; clamp a lying kernel
+         // to the chunk so the loop always makes progress.

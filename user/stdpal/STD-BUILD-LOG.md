@@ -32,6 +32,7 @@ cargo -Zjson-target-spec build --release \
 | S3 (processes) | 0 → **0** | patch `0018`; proved by `process-harness/`, and run by `std-smoke` | — |
 | S3 (pipes) | 0 → **0** | patch `0019`; proved by `pipe-harness/`, and run by `std-smoke` | — |
 | S3 (streams over a pipe) | 0 → **0** | patch `0020`; proved by `pipe-harness/`, and run by `std-smoke` | — |
+| S3 (`output` and piped streams) | 0 → **0** | patch `0021`; proved by `process-harness/`, `pipe-harness/` and `stdio-harness/`, and run by `std-smoke` | — |
 
 The test counts in a row are those of its commit. Today's are in `README.md`,
 section 3: 25 tests and 14 mutations for `thread-harness/`, for example.

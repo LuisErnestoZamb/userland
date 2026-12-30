@@ -6,18 +6,15 @@ pub mod reemplazo;
 #[path = "../target/stdpal/rust-src/library/std/src/sys/io/error/reemplazo.rs"]
 pub mod error;
 
+pub mod pipe;
 pub mod process;
 
-/// The backend only names these types.
+/// The backend only names this type.
 pub mod fs {
     #[derive(Debug)]
     pub struct File;
 }
 
-pub mod pipe {
-    #[derive(Debug)]
-    pub struct Pipe;
-}
 
 pub fn unsupported<T>() -> std::io::Result<T> {
     Err(std::io::ErrorKind::Unsupported.into())
