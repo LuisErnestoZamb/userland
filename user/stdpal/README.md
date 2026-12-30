@@ -56,17 +56,22 @@ Load-bearing facts (do not remove):
   save/restore in the ISR stubs) — never just the flag.
 - The single syscall seam is `library/std/src/sys/reemplazo.rs` (**D-23**).
 
+An ordinary program, with a `fn main` and no `#![no_main]`, links with
+`examples/std-rt.ld` in place of `examples/std-linked.ld`. Its entry is
+`reemplazo_start`, in `std` itself (patch `0017`), and it goes through
+`lang_start`. It still needs `#![feature(restricted_std)]`.
+
 ## 3. Running the proofs
 
 | Command, from the kernel checkout next to this one | Machine | What it runs |
 |---|---|---|
-| `cargo xtask stdharness` | the Mac; no VM, no Docker | `stdsrc`, then the six harnesses below, about 3 minutes |
+| `cargo xtask stdharness` | the Mac; no VM, no Docker | `stdsrc`, then the eight harnesses below, about 3 minutes |
 | `cargo xtask stdsrc` | the Mac | only the preparer, twice, with the same digest both times |
-| `cargo xtask smoke-user` | the lanes VM (Docker and QEMU) | `examples/std-smoke.rs` in ring 3 |
+| `cargo xtask smoke-user` | the lanes VM (Docker and QEMU) | `examples/std-smoke.rs` in ring 3, which starts `examples/std-rt.rs` |
 
 `stdharness` needs `python3`, `git` and the pinned nightly. It runs every step
 even after a failure, prints one `PASS` or `FAIL` line per step, and ends with
-`STDHARNESS_OK steps=7` and status 0, or `STDHARNESS_FAILED` and status 1. A
+`STDHARNESS_OK steps=9` and status 0, or `STDHARNESS_FAILED` and status 1. A
 `*-harness` directory it does not know is a failure too. `cargo xtask check`
 does not run it, because of the time it takes: run it after any change in this
 directory or in the kernel constants that the harnesses read.
@@ -74,12 +79,14 @@ directory or in the kernel constants that the harnesses read.
 | Step | What it proves | Success line |
 |---|---|---|
 | `stdsrc` | the patched `rust-src` is reproducible | `STDSRC_REPRO_OK digest=…` |
-| `link` | the std example links; the gate refuses the empty image; no instruction after x86-64-v1 | `LINK_HARNESS_OK … husk=reject isa=ok` |
+| `link` | the std examples link; the gate refuses the empty image; `std-rt` starts at `std`'s own entry; no instruction after x86-64-v1 | `LINK_HARNESS_OK … husk=reject runtime=ok isa=ok` |
 | `alloc` | the allocator | `ALLOC_HARNESS_OK tests=26 mutations=15 survivors=0` |
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=13 mutations=8 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
 | `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=17` |
 | `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=25 mutations=14 survivors=0` |
+| `process` | `Command`: arguments, exit status, `wait`, `kill`, and what it refuses | `PROCESS_HARNESS_OK tests=14 mutations=7 survivors=0` |
+| `pipe` | `io::pipe`: order, waiting, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=11 mutations=5 survivors=0` |
 
 To run one alone, from this directory: `python3 <step>-harness/run.py`. It
 reads the kernel's constants from `../../../reemplazo`, or from
@@ -95,12 +102,14 @@ STD_LINKED_FORMAT_OK  STD_LINKED_ALLOC_OK  STD_LINKED_FS_OK
 STD_LINKED_THREAD_OK  STD_LINKED_TIME_OK   STD_ALLOC_ARENA_OK
 STD_STDERR_OK         STD_HASHMAP_OK       STD_STDIN_WAITING
 STD_STDIN_OK          STD_ARGS_OK          STD_SYNC_OK
+STD_RT_OK             STD_PROCESS_OK       STD_PIPE_OK
 STD_LINKED_EXIT_OK    USER_RETURN_OK
 ```
 
 A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails. The
 `USER_FAULT` before `STD_SYNC_OK` is expected: it is a second process that
-overflows a stack on purpose.
+overflows a stack on purpose. So are the ones before `STD_RT_OK` and
+`STD_PROCESS_OK`: a `main` that panics.
 
 ## 4. Status
 
@@ -108,14 +117,21 @@ overflows a stack on purpose.
 with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 
 - any run on real hardware;
-- upstream's `rt` startup: the examples are `#![no_main]` and enter at `main`;
+- upstream's `rt` startup, `std::process` and `io::pipe` in ring 3: the examples
+  link, but the lane has not run since they were added;
 - that the arena's cycles cross the whole address window in ring 3: `std-smoke`
   does it before `STD_ALLOC_ARENA_OK`, but the lane has not run since the cycles
   were raised for the window of 1006 MiB;
 - `Barrier` in ring 3;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
-- `std::process` and `std::net`, which have no backend here;
+- `Command` with an environment, a working directory, or streams that are not
+  inherited, and so `output`: all are `Unsupported`. `process::id` panics,
+  because no system call gives it;
+- a pipe as a stream of a child, and `try_clone` of an end. A child also holds
+  both ends of its parent's pipes until it ends, because the kernel gives them
+  to it, so meanwhile a reader in the parent does not see the end;
+- `std::net`, which has no backend here;
 - many allocations over 96 KiB: each takes a mapping of its own, and the
   kernel does not reuse the 1006 MiB of addresses.
 

@@ -1,0 +1,531 @@
+diff --git a/library/std/src/sys/exit.rs b/library/std/src/sys/exit.rs
+--- a/library/std/src/sys/exit.rs
++++ b/library/std/src/sys/exit.rs
+@@ -156,9 +156,11 @@ pub fn exit(code: i32) -> ! {
+             // must equal the kernel's `NR_EXIT` (pinned by the stdio
+             // harness's runner against `kernel/src/userland/syscall.rs`).
+             const NR_EXIT: u64 = 1;
++            // Only the last byte, as on Unix: whoever waits gets the status in the
++            // register of the errno, where a negative one would be taken for that.
+             // SAFETY: syscall 1 takes one register argument (the status);
+             // no pointer or Rust stack operand crosses the boundary.
+-            unsafe { super::reemplazo::reemplazo_syscall(NR_EXIT, code as u64, 0) };
++            unsafe { super::reemplazo::reemplazo_syscall(NR_EXIT, (code & 0xff) as u64, 0) };
+             // The kernel never returns from exit; if it ever did, fail loud
+             // instead of falling through into the caller's stack frame.
+             crate::intrinsics::abort_immediate()
+diff --git a/library/std/src/sys/process/mod.rs b/library/std/src/sys/process/mod.rs
+--- a/library/std/src/sys/process/mod.rs
++++ b/library/std/src/sys/process/mod.rs
+@@ -15,6 +15,10 @@ cfg_select! {
+         mod motor;
+         use motor as imp;
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        use reemplazo as imp;
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;
+diff --git a/library/std/src/sys/process/reemplazo.rs b/library/std/src/sys/process/reemplazo.rs
+new file mode 100644
+--- /dev/null
++++ b/library/std/src/sys/process/reemplazo.rs
+@@ -0,0 +1,496 @@
++//! Processes for Reemplazo: `spawn_path` (61), `waitpid` (23) and `kill` (24).
++//!
++//! What the kernel does not offer is an error, never something else done in
++//! silence:
++//!
++//! - a program gets at most [`MAX_ARGS`] arguments, its own name included, and
++//!   [`MAX_ARGV`] bytes with the NUL after each. The kernel drops the arguments
++//!   that are too many, so they are counted here;
++//! - standard streams are inherited: all processes write to the one console.
++//!   There is no null device, and an end of a pipe cannot become a stream of the
++//!   child yet, so `output` is `Unsupported` too;
++//! - there is no environment and no working directory to change.
++//!
++//! The exit status and the errno come back in the same register. A program made
++//! with this `std` ends with 0 to 255 (`sys/exit.rs`), so a negative answer is
++//! an errno: a program of `/APPS` is loaded after `spawn` has answered, and one
++//! that cannot be loaded ends with the reason. `wait` gives that as its error.
++//!
++//! `kill` leaves the status 0, like success, so [`Process`] remembers it.
++
++use super::env::{CommandEnv, CommandEnvs, CommandResolvedEnvs};
++use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall4};
++pub use crate::ffi::OsString as EnvKey;
++use crate::ffi::{OsStr, OsString};
++use crate::num::NonZero;
++use crate::path::Path;
++use crate::process::StdioPipes;
++use crate::sys::fs::File;
++use crate::sys::unsupported;
++use crate::time::Duration;
++use crate::{fmt, io};
++
++const NR_WAITPID: u64 = 23;
++const NR_KILL: u64 = 24;
++const NR_SPAWN_PATH: u64 = 61;
++
++/// From `waitpid`: the child has not ended.
++const EBUSY: i64 = -16;
++
++/// The kernel's `MAX_ARGC`.
++const MAX_ARGS: usize = 4;
++/// The kernel's `ARGV_STRINGS_CAP`.
++const MAX_ARGV: usize = 160;
++
++/// `waitpid` does not wait, so `wait` asks again: first after `POLL_MIN`, then
++/// each time after twice as long, up to `POLL_MAX`.
++const POLL_MIN: Duration = Duration::from_millis(1);
++const POLL_MAX: Duration = Duration::from_millis(16);
++
++pub struct Command {
++    program: OsString,
++    args: Vec<OsString>,
++    env: CommandEnv,
++
++    cwd: Option<OsString>,
++    stdin: Option<Stdio>,
++    stdout: Option<Stdio>,
++    stderr: Option<Stdio>,
++}
++
++#[derive(Debug)]
++pub enum Stdio {
++    Inherit,
++    Null,
++    MakePipe,
++    ParentStdout,
++    ParentStderr,
++    #[allow(dead_code)] // The next two are only for the Debug impl: spawn refuses them
++    InheritFile(File),
++    #[allow(dead_code)]
++    InheritPipe(ChildPipe),
++}
++
++impl Command {
++    pub fn new(program: &OsStr) -> Command {
++        Command {
++            program: program.to_owned(),
++            args: vec![program.to_owned()],
++            env: Default::default(),
++            cwd: None,
++            stdin: None,
++            stdout: None,
++            stderr: None,
++        }
++    }
++
++    pub fn arg(&mut self, arg: &OsStr) {
++        self.args.push(arg.to_owned());
++    }
++
++    pub fn env_mut(&mut self) -> &mut CommandEnv {
++        &mut self.env
++    }
++
++    pub fn cwd(&mut self, dir: &OsStr) {
++        self.cwd = Some(dir.to_owned());
++    }
++
++    pub fn stdin(&mut self, stdin: Stdio) {
++        self.stdin = Some(stdin);
++    }
++
++    pub fn stdout(&mut self, stdout: Stdio) {
++        self.stdout = Some(stdout);
++    }
++
++    pub fn stderr(&mut self, stderr: Stdio) {
++        self.stderr = Some(stderr);
++    }
++
++    pub fn get_program(&self) -> &OsStr {
++        &self.program
++    }
++
++    pub fn get_args(&self) -> CommandArgs<'_> {
++        let mut iter = self.args.iter();
++        iter.next();
++        CommandArgs { iter }
++    }
++
++    pub fn get_envs(&self) -> CommandEnvs<'_> {
++        self.env.iter()
++    }
++
++    pub fn get_env_clear(&self) -> bool {
++        self.env.does_clear()
++    }
++
++    pub fn get_resolved_envs(&self) -> CommandResolvedEnvs {
++        CommandResolvedEnvs::new(self.env.capture())
++    }
++
++    pub fn get_current_dir(&self) -> Option<&Path> {
++        self.cwd.as_ref().map(|cs| Path::new(cs))
++    }
++
++    pub fn spawn(
++        &mut self,
++        default: Stdio,
++        _needs_stdin: bool,
++    ) -> io::Result<(Process, StdioPipes)> {
++        if !self.env.is_unchanged() || self.cwd.is_some() {
++            return unsupported();
++        }
++        for stream in [&self.stdin, &self.stdout, &self.stderr] {
++            if !matches!(stream.as_ref().unwrap_or(&default), Stdio::Inherit) {
++                return unsupported();
++            }
++        }
++        let argv = self.argv()?;
++        let path = self.program.as_encoded_bytes();
++        // SAFETY: two live buffers with their exact lengths, which the kernel
++        // only reads.
++        let result = unsafe {
++            reemplazo_syscall4(
++                NR_SPAWN_PATH,
++                path.as_ptr() as u64,
++                path.len() as u64,
++                argv.as_ptr() as u64,
++                argv.len() as u64,
++            )
++        };
++        match u32::try_from(result) {
++            Ok(pid) if pid != 0 => Ok((
++                Process { pid, killed: false, ending: None },
++                StdioPipes { stdin: None, stdout: None, stderr: None },
++            )),
++            _ => Err(io::Error::from_raw_os_error(result as i32)),
++        }
++    }
++
++    /// The arguments as the kernel takes them, a NUL after each.
++    fn argv(&self) -> io::Result<Vec<u8>> {
++        if self.args.len() > MAX_ARGS {
++            return Err(io::const_error!(
++                io::ErrorKind::ArgumentListTooLong,
++                "a program gets at most 4 arguments, its name included",
++            ));
++        }
++        let mut argv = Vec::new();
++        for arg in &self.args {
++            let arg = arg.as_encoded_bytes();
++            if arg.contains(&0) {
++                return Err(io::const_error!(
++                    io::ErrorKind::InvalidInput,
++                    "nul byte found in provided data",
++                ));
++            }
++            argv.extend_from_slice(arg);
++            argv.push(0);
++        }
++        if argv.len() > MAX_ARGV {
++            return Err(io::const_error!(
++                io::ErrorKind::ArgumentListTooLong,
++                "the arguments of a program take at most 160 bytes",
++            ));
++        }
++        Ok(argv)
++    }
++}
++
++pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
++    unsupported()
++}
++
++impl From<ChildPipe> for Stdio {
++    fn from(pipe: ChildPipe) -> Stdio {
++        Stdio::InheritPipe(pipe)
++    }
++}
++
++impl From<io::Stdout> for Stdio {
++    fn from(_: io::Stdout) -> Stdio {
++        Stdio::ParentStdout
++    }
++}
++
++impl From<io::Stderr> for Stdio {
++    fn from(_: io::Stderr) -> Stdio {
++        Stdio::ParentStderr
++    }
++}
++
++impl From<File> for Stdio {
++    fn from(file: File) -> Stdio {
++        Stdio::InheritFile(file)
++    }
++}
++
++impl fmt::Debug for Command {
++    // show all attributes
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        if f.alternate() {
++            let mut debug_command = f.debug_struct("Command");
++            debug_command.field("program", &self.program).field("args", &self.args);
++            if !self.env.is_unchanged() {
++                debug_command.field("env", &self.env);
++            }
++
++            if self.cwd.is_some() {
++                debug_command.field("cwd", &self.cwd);
++            }
++
++            if self.stdin.is_some() {
++                debug_command.field("stdin", &self.stdin);
++            }
++            if self.stdout.is_some() {
++                debug_command.field("stdout", &self.stdout);
++            }
++            if self.stderr.is_some() {
++                debug_command.field("stderr", &self.stderr);
++            }
++
++            debug_command.finish()
++        } else {
++            if let Some(ref cwd) = self.cwd {
++                write!(f, "cd {cwd:?} && ")?;
++            }
++            if self.env.does_clear() {
++                write!(f, "env -i ")?;
++                // Altered env vars will be printed next, that should exactly work as expected.
++            } else {
++                // Removed env vars need the command to be wrapped in `env`.
++                let mut any_removed = false;
++                for (key, value_opt) in self.get_envs() {
++                    if value_opt.is_none() {
++                        if !any_removed {
++                            write!(f, "env ")?;
++                            any_removed = true;
++                        }
++                        write!(f, "-u {} ", key.to_string_lossy())?;
++                    }
++                }
++            }
++            // Altered env vars can just be added in front of the program.
++            for (key, value_opt) in self.get_envs() {
++                if let Some(value) = value_opt {
++                    write!(f, "{}={value:?} ", key.to_string_lossy())?;
++                }
++            }
++            if self.program != self.args[0] {
++                write!(f, "[{:?}] ", self.program)?;
++            }
++            write!(f, "{:?}", self.args[0])?;
++
++            for arg in &self.args[1..] {
++                write!(f, " {:?}", arg)?;
++            }
++            Ok(())
++        }
++    }
++}
++
++/// 0 to 255, or killed by [`Process::kill`].
++#[derive(PartialEq, Eq, Clone, Copy, Debug)]
++pub enum ExitStatus {
++    Exited(u8),
++    Killed,
++}
++
++impl Default for ExitStatus {
++    fn default() -> ExitStatus {
++        ExitStatus::Exited(0)
++    }
++}
++
++impl ExitStatus {
++    pub fn exit_ok(&self) -> Result<(), ExitStatusError> {
++        if *self == ExitStatus::Exited(0) { Ok(()) } else { Err(ExitStatusError(*self)) }
++    }
++
++    pub fn code(&self) -> Option<i32> {
++        match *self {
++            ExitStatus::Exited(code) => Some(i32::from(code)),
++            ExitStatus::Killed => None,
++        }
++    }
++}
++
++impl fmt::Display for ExitStatus {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            ExitStatus::Exited(code) => write!(f, "exit status: {code}"),
++            ExitStatus::Killed => f.write_str("killed"),
++        }
++    }
++}
++
++/// Any status but `Exited(0)`: only `exit_ok` makes one.
++#[derive(PartialEq, Eq, Clone, Copy, Debug)]
++pub struct ExitStatusError(ExitStatus);
++
++impl Into<ExitStatus> for ExitStatusError {
++    fn into(self) -> ExitStatus {
++        self.0
++    }
++}
++
++impl ExitStatusError {
++    pub fn code(self) -> Option<NonZero<i32>> {
++        self.0.code().and_then(NonZero::new)
++    }
++}
++
++#[derive(PartialEq, Eq, Clone, Copy, Debug)]
++pub struct ExitCode(u8);
++
++impl ExitCode {
++    pub const SUCCESS: ExitCode = ExitCode(0);
++    pub const FAILURE: ExitCode = ExitCode(1);
++
++    pub fn as_i32(&self) -> i32 {
++        self.0 as i32
++    }
++}
++
++impl From<u8> for ExitCode {
++    fn from(code: u8) -> Self {
++        Self(code)
++    }
++}
++
++/// How a child ended.
++#[derive(Clone, Copy)]
++enum Ending {
++    Status(ExitStatus),
++    /// It gave no exit status: an errno, or a number that is no status.
++    Other(i64),
++}
++
++impl Ending {
++    /// `answer` is what `waitpid` said, other than `EBUSY`.
++    fn new(answer: i64, killed: bool) -> Ending {
++        match u8::try_from(answer) {
++            Ok(0) if killed => Ending::Status(ExitStatus::Killed),
++            Ok(code) => Ending::Status(ExitStatus::Exited(code)),
++            Err(_) => Ending::Other(answer),
++        }
++    }
++
++    fn status(self) -> io::Result<ExitStatus> {
++        match self {
++            Ending::Status(status) => Ok(status),
++            Ending::Other(answer) => match i32::try_from(answer) {
++                Ok(errno) if errno < 0 => Err(io::Error::from_raw_os_error(errno)),
++                _ => Err(io::const_error!(
++                    io::ErrorKind::InvalidData,
++                    "the process ended with a status that is not 0 to 255",
++                )),
++            },
++        }
++    }
++}
++
++/// A child. Dropping it neither ends nor reaps it: the kernel does that when this
++/// process ends.
++pub struct Process {
++    pid: u32,
++    /// The kernel accepted a `kill`.
++    killed: bool,
++    /// The kernel tells it once, and may then give the pid to another process, so
++    /// from then on the pid is not used.
++    ending: Option<Ending>,
++}
++
++impl Process {
++    pub fn id(&self) -> u32 {
++        self.pid
++    }
++
++    pub fn kill(&mut self) -> io::Result<()> {
++        if self.ending.is_some() {
++            return Ok(());
++        }
++        // SAFETY: a pid, and no address.
++        let result = unsafe { reemplazo_syscall(NR_KILL, u64::from(self.pid), 0) };
++        if result == 0 {
++            self.killed = true;
++            return Ok(());
++        }
++        // The kernel refuses one that has ended too, and that is no error here.
++        if self.poll().is_some() { Ok(()) } else { Err(io::Error::from_raw_os_error(result as i32)) }
++    }
++
++    pub fn wait(&mut self) -> io::Result<ExitStatus> {
++        let mut pause = POLL_MIN;
++        loop {
++            if let Some(ending) = self.poll() {
++                return ending.status();
++            }
++            crate::thread::sleep(pause);
++            pause = (pause * 2).min(POLL_MAX);
++        }
++    }
++
++    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
++        self.poll().map(Ending::status).transpose()
++    }
++
++    /// How it ended, or `None` while it runs.
++    fn poll(&mut self) -> Option<Ending> {
++        if self.ending.is_none() {
++            // Without `WNOHANG`: with it, a child that runs looks like success.
++            // SAFETY: a pid and the options, and no address.
++            let answer = unsafe { reemplazo_syscall(NR_WAITPID, u64::from(self.pid), 0) };
++            if answer != EBUSY {
++                self.ending = Some(Ending::new(answer, self.killed));
++            }
++        }
++        self.ending
++    }
++}
++
++pub struct CommandArgs<'a> {
++    iter: crate::slice::Iter<'a, OsString>,
++}
++
++impl<'a> Iterator for CommandArgs<'a> {
++    type Item = &'a OsStr;
++    fn next(&mut self) -> Option<&'a OsStr> {
++        self.iter.next().map(|os| &**os)
++    }
++    fn size_hint(&self) -> (usize, Option<usize>) {
++        self.iter.size_hint()
++    }
++}
++
++impl<'a> ExactSizeIterator for CommandArgs<'a> {
++    fn len(&self) -> usize {
++        self.iter.len()
++    }
++    fn is_empty(&self) -> bool {
++        self.iter.is_empty()
++    }
++}
++
++impl<'a> fmt::Debug for CommandArgs<'a> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_list().entries(self.iter.clone()).finish()
++    }
++}
++
++pub type ChildPipe = crate::sys::pipe::Pipe;
++
++pub fn read_output(
++    _out: ChildPipe,
++    _stdout: &mut Vec<u8>,
++    _err: ChildPipe,
++    _stderr: &mut Vec<u8>,
++) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn getpid() -> u32 {
++    panic!("no pids on this platform")
++}

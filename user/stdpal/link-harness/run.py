@@ -17,7 +17,12 @@ The full suite:
 3. **the negative leg**: the same link *without* `-C link-arg=-T…`, which
    is the historical 1 080-byte `e_entry=0` husk — and the very same gate
    must REJECT it. The rejection is asserted (red on purpose): a gate that
-   accepts the husk fails this suite.
+   accepts the husk fails this suite;
+4. **the runtime leg** (reemplazo issue #78, S3): `std-rt`, which has an
+   ordinary `fn main`, links with `std-rt.ld`; its entry address must be that
+   of `reemplazo_start`, and `lang_start` must be in the image. With the script
+   of the other examples, whose entry skips the runtime, the gate must
+   REJECT it.
 
 `--emit` runs steps 1–2 for one example (the xtask lane's ring-3
 consumer, e.g. `std-smoke`) and copies the gated ELF to `<path>` — the
@@ -31,6 +36,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import struct
 import subprocess
 import sys
 
@@ -108,7 +114,7 @@ def prepare() -> str:
 def build_command(example: str, overlay: Path | None) -> list[str]:
     """The one link step: the documented invocation (PATCHING.md).
 
-    `overlay` is the `-C link-arg=-T…/std-linked.ld` selection; `None`
+    `overlay` is the `-C link-arg=-T…` selection (`gate.SCRIPTS`); `None`
     reproduces the husk recipe on purpose (the negative leg).
     """
     command = [
@@ -251,16 +257,41 @@ def isa_scan(elf: Path, label: str) -> str:
 
 def gated_link(example: str, rust_src: str, label: str) -> tuple[Path, str]:
     """Link `example` through the ONE link step and gate the result."""
-    overlay = (STDPAL / "examples" / "std-linked.ld").resolve()
+    overlay = gate.SCRIPTS.get(example)
+    if overlay is None:
+        raise RuntimeError(f"no linker script for the example {example!r}")
     command = build_command(example, overlay)
     result = run(command, LOGS / f"{label}-link.log", env=build_env(rust_src, None))
     assert_zero_diagnostics(result.stderr, f"{label} link")
     elf = artifact_path(example)
-    accepted, report = gate.gate(elf, f"-T{overlay}")
+    accepted, report = gate.gate(elf, f"-T{overlay}", example)
     if not accepted:
         raise RuntimeError(f"{label}: the gate refused the real link: {report}")
     print(report, flush=True)
     return elf, report
+
+
+def runtime_leg(rust_src: str) -> None:
+    """`std-rt` starts at `std`'s own entry and goes through `lang_start`."""
+    elf, _ = gated_link("std-rt", rust_src, "runtime")
+    print(isa_scan(elf, "std-rt"), flush=True)
+    symbols = dict(
+        (name, int(address, 16))
+        for address, name in re.findall(
+            r"^([0-9a-f]{16}) <(.+)>:$",
+            (LOGS / "std-rt.disasm").read_text(encoding="utf-8"),
+            flags=re.MULTILINE,
+        )
+    )
+    entry = struct.unpack_from("<Q", elf.read_bytes(), 24)[0]
+    if symbols.get("reemplazo_start") != entry:
+        raise RuntimeError(f"std-rt: the entry {entry:#x} is not reemplazo_start")
+    if not any("lang_start" in name for name in symbols):
+        raise RuntimeError("std-rt: lang_start is not in the image")
+    accepted, report = gate.gate(elf, f"-T{gate.SCRIPTS['std-linked']}", "std-rt")
+    if accepted:
+        raise RuntimeError(f"the gate ACCEPTED std-rt with ENTRY(main): {report}")
+    print(f"LINK_HARNESS_RUNTIME_OK entry={entry:#x} | {report}", flush=True)
 
 
 def full_suite() -> int:
@@ -286,7 +317,7 @@ def full_suite() -> int:
         env=build_env(rust_src, HUSK_TARGET_DIR),
     )
     husk = artifact_path("std-linked", HUSK_TARGET_DIR)
-    overlay = (STDPAL / "examples" / "std-linked.ld").resolve()
+    overlay = gate.SCRIPTS["std-linked"]
     accepted_no_script, report_no_script = gate.gate(husk, "")
     if accepted_no_script:
         raise RuntimeError(
@@ -314,8 +345,9 @@ def full_suite() -> int:
             f"bytes={len(raw)} | {report_no_script} | {report_shape}",
             flush=True,
         )
+    runtime_leg(rust_src)
     print(
-        "LINK_HARNESS_OK prepare=1 link=accept husk=reject "
+        "LINK_HARNESS_OK prepare=1 link=accept husk=reject runtime=ok "
         f"isa=ok instructions={scan_report.split('instructions=')[1].split()[0]}",
         flush=True,
     )
