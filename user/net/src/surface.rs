@@ -2,7 +2,9 @@
 //!
 //! Pixels are written with ordinary CPL3 stores. The kernel then samples the
 //! same bytes through physical frames, after which stale handles and stale VAs
-//! must fail closed and the independent anonymous/surface budgets must coexist.
+//! must fail closed. There is no limit but the memory and the free addresses
+//! (reemplazo issue #90): neither of live surfaces, nor of one's size, nor of how
+//! many come and go.
 
 use userlib as sys;
 
@@ -12,6 +14,8 @@ const WIDTH: usize = 64;
 const HEIGHT: usize = 64;
 const SURFACE_BYTES: usize = WIDTH * HEIGHT * 4;
 const SMALL_BYTES: usize = 32 * 32 * 4;
+/// Together more than 16 MiB, all that a process could once map in its life.
+const SCREENS: usize = 8;
 const PATTERN: &[u8; 16] = b"USER_SURFACE_OK\n";
 
 pub fn prove() {
@@ -22,8 +26,9 @@ pub fn prove() {
         b"surface zero width accepted",
     );
     expect(
-        sys::gfx_surface_create(1281, 800) == sys::EINVAL,
-        b"surface over-wide accepted",
+        sys::gfx_surface_create(16_384, 16_385) == sys::EINVAL
+            && sys::gfx_surface_create(u64::MAX, 2) == sys::EINVAL,
+        b"surface larger than the address space accepted",
     );
     expect(
         sys::gfx_surface_map(0) == sys::EINVAL,
@@ -99,26 +104,35 @@ pub fn prove() {
         b"released never-mapped surface mapped",
     );
 
-    // Surface pages did not consume the anonymous window or its page budget.
+    // The addresses of the unmapped surface are free for an anonymous mapping.
     let anonymous = match sys::mmap(4096) {
         Ok(pointer) => pointer,
         Err(_) => die(b"anonymous mmap after surface"),
     };
     expect(
+        anonymous.as_ptr() as i64 == va,
+        b"surface addresses not used again",
+    );
+    expect(
         sys::munmap(anonymous, 4096) == 0,
         b"anonymous munmap after surface",
     );
+    screens();
 
-    // Two live surfaces fit the per-process count budget. The next create is
-    // the third live one and must be refused without retiring either handle.
+    // Three at one time, each at a place of its own.
     let second = sys::gfx_surface_create(32, 32);
     let third = sys::gfx_surface_create(32, 32);
-    expect(second > 0 && third > 0, b"two live surfaces");
+    let fourth = sys::gfx_surface_create(8, 8);
+    expect(
+        second > 0 && third > 0 && fourth > 0,
+        b"three live surfaces",
+    );
     let second_va = sys::gfx_surface_map(second);
     let third_va = sys::gfx_surface_map(third);
+    let fourth_va = sys::gfx_surface_map(fourth);
     expect(
-        second_va > 0 && third_va > 0 && second_va != va && third_va != second_va,
-        b"surface VA band reused an address",
+        second_va > 0 && third_va > second_va && fourth_va > third_va,
+        b"live surfaces share an address",
     );
     {
         // SAFETY: second_va is a live 32x32x4 mapping owned by this process;
@@ -127,25 +141,50 @@ pub fn prove() {
         pixels[0] = 0xA5;
         pixels[SMALL_BYTES - 1] = 0x5A;
     }
-    expect(
-        sys::gfx_surface_create(8, 8) == sys::ENOMEM,
-        b"third live surface was not refused",
-    );
-
     let mut first = [0u8; 1];
     let mut last = [0u8; 1];
     expect(
         sys::gfx_surface_read(second, 0, &mut first) == 1 && first[0] == 0xA5,
-        b"second surface changed after budget refusal",
+        b"second surface changed beside others",
     );
     expect(
         sys::gfx_surface_read(second, (SMALL_BYTES - 1) as u64, &mut last) == 1 && last[0] == 0x5A,
-        b"second surface tail changed after budget refusal",
+        b"second surface tail changed beside others",
     );
     expect(
-        sys::gfx_surface_unmap(second) == 0 && sys::gfx_surface_unmap(third) == 0,
-        b"live surfaces missing after budget refusal",
+        sys::gfx_surface_unmap(second) == 0
+            && sys::gfx_surface_unmap(third) == 0
+            && sys::gfx_surface_unmap(fourth) == 0,
+        b"live surfaces missing",
     );
 
     sys::write_str("USER_SURFACE_OK\n");
+}
+
+/// Surfaces larger than a full screen that come and go, one after the other.
+fn screens() {
+    let mut place = 0;
+    for _ in 0..SCREENS {
+        let handle = sys::gfx_surface_create(1281, 800);
+        expect(handle > 0, b"surface larger than a screen");
+        let va = sys::gfx_surface_map(handle);
+        expect(va > 0, b"surface larger than a screen not mapped");
+        expect(
+            place == 0 || va == place,
+            b"surface that came and went took new addresses",
+        );
+        place = va;
+        // SAFETY: gfx_surface_map returned a live, writable mapping of
+        // 1281x800x4 bytes, and this is its last pixel. It is aligned and nothing
+        // else refers to it.
+        let old = unsafe { (va as *mut u32).add(1281 * 800 - 1).replace(0x5A5A_5A5A) };
+        expect(old == 0, b"surface with the pixels of another");
+        let mut last = [0u8; 4];
+        expect(
+            sys::gfx_surface_read(handle, (1281 * 800 - 1) * 4, &mut last) == 4
+                && last == [0x5A; 4],
+            b"last pixel of a large surface",
+        );
+        expect(sys::gfx_surface_unmap(handle) == 0, b"large surface unmap");
+    }
 }

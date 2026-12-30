@@ -106,8 +106,7 @@ fn expect_refused_band(err: WindowError) {
 pub fn prove() {
     // (1) Force the console-band refusal inside Window::open, then confirm the
     // real open still succeeds. Window::open unmaps+destroys the surface on a
-    // window-create refusal (D-27 makes the never-mapped release safe), so the
-    // 2-surface-per-process budget is intact if the cleanup worked.
+    // window-create refusal (D-27 makes the never-mapped release safe).
     let refused = Window::open(
         px(BAND_X),
         px(BAND_Y),

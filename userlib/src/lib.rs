@@ -1060,15 +1060,17 @@ pub fn proc_args(out: &mut [u8]) -> i64 {
 // --- UAL-4b: shared pixel surfaces ----------------------------------------
 
 /// Create a kernel-owned, zero-filled 32-bpp surface. The handle is opaque and
-/// generation-checked; a negative result is [`EINVAL`] (bad dimensions),
-/// [`ENOMEM`] (surface budget or frames exhausted), or [`EPERM`] (PID0).
+/// generation-checked; a negative result is [`EINVAL`] (a zero
+/// dimension, or more than the 1 GiB of addresses of a process), [`ENOMEM`] (no
+/// memory for it, which is the only limit), or [`EPERM`] (PID0).
 #[inline]
 pub fn gfx_surface_create(width: u64, height: u64) -> i64 {
     arch::syscall2(NR_GFX_SURFACE_CREATE, width, height)
 }
 
 /// Map a created surface into a kernel-chosen, page-aligned user VA. Ring 3
-/// writes pixels at that address with ordinary stores. A negative result is an
+/// writes pixels at that address with ordinary stores. After an unmap the address
+/// may be given out again, also by `mmap`. A negative result is an
 /// errno; a stale handle or an already mapped surface is [`EINVAL`].
 #[inline]
 pub fn gfx_surface_map(handle: i64) -> i64 {
