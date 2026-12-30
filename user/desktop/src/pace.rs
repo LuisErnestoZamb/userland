@@ -1,7 +1,5 @@
-//! Two limits the binary keeps: how long the programs wait for their turn, and
-//! how many surfaces the menu may use.
-
-use user_gpui::tab_strip::MAX_ROWS;
+//! How long the programs wait for their turn, and when the menu needs another
+//! surface.
 
 /// The longest the programs wait while input keeps arriving.
 const TURN_MS: i64 = 15;
@@ -25,32 +23,21 @@ impl Turns {
     }
 }
 
-/// How many surfaces of an exact size the menu gets.
-const EXACT_SURFACES: usize = 16;
-
-/// The surface of the menu. A window is as large as its surface, and the kernel
-/// never gives a process the addresses of an unmapped surface again. So the
-/// menu keeps its surface while the number of rows is the same, and once it has
-/// changed too often, takes one for [`MAX_ROWS`] and keeps that one for good.
+/// The surface of the menu. A window is as large as its surface, so the menu keeps
+/// its surface while the number of rows is the same, and has another one when that
+/// changes.
 #[derive(Default)]
 pub struct MenuSurface {
     rows: Option<usize>,
-    made: usize,
 }
 
 impl MenuSurface {
     /// The rows of the surface to make for a menu of `rows`; `None` to use the
     /// one there is.
     pub fn replace(&mut self, rows: usize) -> Option<usize> {
-        if self.rows == Some(rows) || (self.rows == Some(MAX_ROWS) && self.made > EXACT_SURFACES) {
+        if self.rows == Some(rows) {
             return None;
         }
-        self.made += 1;
-        let rows = if self.made > EXACT_SURFACES {
-            MAX_ROWS
-        } else {
-            rows
-        };
         self.rows = Some(rows);
         self.rows
     }
@@ -64,7 +51,6 @@ impl MenuSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use user_gpui::tab_strip::{Layout, Menu};
 
     #[test]
     fn programs_get_a_turn_while_input_keeps_arriving() {
@@ -74,13 +60,6 @@ mod tests {
         assert_eq!(given, [1_015, 1_030, 1_045, 1_060, 1_075, 1_090]);
         assert!(turns.due(1_091, false));
         assert!(turns.due(-1, true) && turns.due(-1, true));
-    }
-
-    fn pages(rows: usize) -> usize {
-        let size = Menu::new(1280, &Layout::new(1280, 0, None), rows)
-            .frame
-            .size;
-        (size.width.0 as usize * size.height.0 as usize * 4).div_ceil(4096)
     }
 
     #[test]
@@ -93,19 +72,13 @@ mod tests {
         assert_eq!(surface.replace(4), Some(4));
     }
 
-    /// Whatever the number of programs does, everything fits the addresses the
-    /// kernel has for one process: 4096 pages, 1000 of them the desktop's.
+    /// The kernel uses the addresses of a surface again, so there may be any number.
     #[test]
-    fn a_menu_that_keeps_changing_stays_within_the_address_space() {
+    fn a_menu_that_keeps_changing_always_has_its_own_size() {
         let mut surface = MenuSurface::default();
-        let mut used = 1000;
         for turn in 0..10_000 {
-            if let Some(rows) = surface.replace(MAX_ROWS - turn % 2) {
-                assert!(1000 + pages(rows) <= 1000 + 128);
-                used += pages(rows);
-            }
+            let rows = 3 + turn % 2;
+            assert_eq!(surface.replace(rows), Some(rows));
         }
-        assert!(used <= 4096, "{used}");
-        assert_eq!(surface.replace(1), None, "the largest one holds any menu");
     }
 }

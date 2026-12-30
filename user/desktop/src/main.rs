@@ -251,7 +251,7 @@ impl Desktop {
         let at = place.frame.origin;
         let rows = place.room();
         if let Some(rows) = self.machine.menu_surface.replace(rows) {
-            // First, because both together are more than the kernel gives.
+            // First, so that its memory is there for the new one.
             self.machine.menu = None;
             let size = view::menu_size(self.size, rows);
             match Pane::open(at.x.0, at.y.0, size.width.0, size.height.0) {
