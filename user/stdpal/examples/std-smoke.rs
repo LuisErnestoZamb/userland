@@ -47,8 +47,7 @@
 //! 13. `STD_PROCESS_OK` — `std::process::Command` (patch `0018`) over the same
 //!     program: `status`, `spawn`, `try_wait`, `wait` and `kill`. A killed child
 //!     did not succeed, a status is 0 to 255, and what is not supported is an
-//!     error: more arguments than the kernel takes, an environment, a directory,
-//!     and this program's own `Stdout` as a stream;
+//!     error: an environment, a directory, and this program's own `Stdout` as a stream;
 //! 14. `STD_PIPE_OK` — `std::io::pipe` (patch `0019`) between threads: more bytes
 //!     than the kernel keeps, in order, a read that waits for a late writer, the
 //!     end after the last writer, `BrokenPipe` without a reader, and more pipes
@@ -62,7 +61,11 @@
 //!     both arrives, with the status 0. Also an input that is null or a pipe,
 //!     streams that are null, and a `println!` that nobody can read any more: it
 //!     panics with the message of `BrokenPipe`;
-//! 17. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
+//! 17. `STD_ARGS_MANY_OK` — `std-rt` gets as many bytes of arguments as the
+//!     kernel takes, in hundreds of them and a large one, and finds them all with
+//!     `std::env::args` (patch `0022`). One byte more is `ArgumentListTooLong`
+//!     and starts nothing;
+//! 18. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
 //!     and the process leaves through std's real exit path (patch `0008`'s
 //!     TLS-destructor walk, then kernel exit syscall 1), which the kernel
 //!     answers with `USER_RETURN_OK`.
@@ -849,7 +852,6 @@ fn refused(case: &str, mut command: Command, kind: io::ErrorKind) {
 }
 
 fn processes() {
-    // `RT_ARGUMENTS` is as many as the kernel takes, with the program's name.
     for (arguments, code) in [
         (&["ok"][..], 0),
         (&["code"], 9),
@@ -889,18 +891,8 @@ fn processes() {
         "process killed is not success",
     );
 
-    use io::ErrorKind::{ArgumentListTooLong, NotFound, Unsupported};
+    use io::ErrorKind::{NotFound, Unsupported};
     refused("missing", Command::new("/STDMISS.ELF"), NotFound);
-    refused(
-        "fifth argument",
-        rt_command(&["1", "2", "3", "4"]),
-        ArgumentListTooLong,
-    );
-    refused(
-        "long argument",
-        rt_command(&[&"x".repeat(160)]),
-        ArgumentListTooLong,
-    );
     let changed = |change: fn(&mut Command) -> &mut Command| {
         let mut command = rt_command(&["ok"]);
         change(&mut command);
@@ -1140,6 +1132,43 @@ fn output() -> usize {
     both.stdout.len() + both.stderr.len()
 }
 
+/// The bytes of arguments that the kernel takes, with the NUL after each
+/// (`ARGV_STRINGS_CAP` in `kernel/src/userland/spawn.rs`).
+const ARGV_CAP: usize = 16 * 1024;
+/// The short arguments of `std-rt`'s case `many`, the same number as there.
+const MANY: usize = 500;
+/// The exit status that `std-rt` gives after that case.
+const MANY_MATCH: i32 = 16;
+
+/// Returns how many arguments the child got.
+fn many_arguments() -> usize {
+    let mut arguments = vec!["many".to_string()];
+    arguments.extend((0..MANY).map(|number| format!("argument {number}")));
+    let mut used = RT_IMAGE.len() + 1;
+    used += arguments.iter().map(|one| one.len() + 1).sum::<usize>();
+    // The last one takes all that is left, but for its NUL.
+    arguments.push("x".repeat(ARGV_CAP - used - 1));
+
+    let with = |arguments: &[String]| {
+        let mut command = Command::new(RT_IMAGE);
+        command.args(arguments);
+        command
+    };
+    let status = ended("many arguments", &mut started(with(&arguments)));
+    if status.code() != Some(MANY_MATCH) {
+        fail(&format!("many arguments: {status}"));
+    }
+    if let Some(last) = arguments.last_mut() {
+        last.push('x');
+    }
+    refused(
+        "arguments that do not fit",
+        with(&arguments),
+        io::ErrorKind::ArgumentListTooLong,
+    );
+    arguments.len() + 1
+}
+
 /// Fail loud: the lane greps for this exact prefix and turns it red.
 fn fail(case: &str) -> ! {
     println!("STD_SMOKE_FAIL: {case}");
@@ -1308,7 +1337,11 @@ pub extern "C" fn main() -> ! {
     let bytes = output();
     println!("STD_OUTPUT_OK bytes={bytes}");
 
-    // 17. exit status — every check above passed, so the status is 0.
+    // 17. as many arguments as fit.
+    let count = many_arguments();
+    println!("STD_ARGS_MANY_OK count={count} bytes={ARGV_CAP}");
+
+    // 18. exit status — every check above passed, so the status is 0.
     println!("STD_LINKED_EXIT_OK status=0");
     std::process::exit(0)
 }

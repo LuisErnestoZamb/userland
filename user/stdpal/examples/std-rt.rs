@@ -23,6 +23,21 @@ const ARGUMENTS: [&str; 4] = ["/GIT.ELF", "arguments", "", "forty two"];
 /// in `std-smoke`: more than a pipe holds.
 const PRINTED_LINES: usize = 1000;
 
+/// The bytes that the arguments of the case `many` take with their NULs, and how
+/// many short ones there are, the same as `ARGV_CAP` and `MANY` in `std-smoke`.
+const ARGV_CAP: usize = 16 * 1024;
+const MANY: usize = 500;
+
+/// The program, the case, the short arguments, and one that takes the rest.
+fn has_many_arguments() -> bool {
+    let arguments: Vec<String> = std::env::args().collect();
+    let bytes: usize = arguments.iter().map(|one| one.len() + 1).sum();
+    arguments.len() == MANY + 3
+        && bytes == ARGV_CAP
+        && (0..MANY).all(|number| arguments[number + 2] == format!("argument {number}"))
+        && arguments[MANY + 2].bytes().all(|byte| byte == b'x')
+}
+
 /// Start a thread that is asleep for longer than the process lives.
 fn sleeper() {
     thread::spawn(|| thread::sleep(LONG));
@@ -55,6 +70,7 @@ fn main() -> Result<ExitCode, String> {
             Ok(ExitCode::from(13))
         }
         Some("arguments") if std::env::args().eq(ARGUMENTS) => Ok(ExitCode::from(14)),
+        Some("many") if has_many_arguments() => Ok(ExitCode::from(16)),
         // Without a line end it stays in stdout's buffer until the runtime cleans
         // up after `main`. The lane waits for it.
         Some("flush") => {

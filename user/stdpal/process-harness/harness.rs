@@ -1,5 +1,5 @@
-//! Host proof for the exact generated process backend (patches `0018` and `0021`)
-//! and the pipe backend under it, over a fake kernel that models `spawn_stdio`,
+//! Host proof for the exact generated process backend (patches `0018`, `0021`
+//! and `0022`) and the pipe backend under it, over a fake kernel that models `spawn_stdio`,
 //! `waitpid` and `kill` as `kernel/src/userland/spawn.rs` has them, and the pipes
 //! of `kernel/src/userland/pipe.rs`.
 //!
@@ -88,6 +88,7 @@ use sys::pipe::Pipe;
 use sys::process::reemplazo::{Command, ExitStatus, Process, Stdio, output, read_output};
 
 const EINVAL: i64 = -1;
+const E2BIG: i64 = -7;
 const EAGAIN: i64 = -11;
 const EPERM: i64 = -13;
 const EBUSY: i64 = -16;
@@ -95,6 +96,8 @@ const EBUSY: i64 = -16;
 const PIPE_FD_TAG: u64 = 0x8000_0000;
 const PIPE_CAP: usize = 4096;
 const MAX_PIPES: usize = 8;
+/// The bytes of arguments that the kernel takes, a quarter of a program's stack.
+const ARGV_STRINGS_CAP: usize = 16 * 1024;
 
 /// What a child does before it ends, in order.
 enum Step {
@@ -323,6 +326,9 @@ extern "C" fn reemplazo_harness_syscall6(
     kernel(|k| {
         k.spawned.push((bytes(a1, a2), bytes(a3, a4)));
         k.maps.push(map);
+        if a4 > ARGV_STRINGS_CAP as u64 {
+            return E2BIG;
+        }
         let child = match k.next.take().unwrap_or(Err(EINVAL)) {
             Ok(child) => child,
             Err(errno) => return errno,
@@ -421,24 +427,46 @@ fn spawn_passes_the_path_and_the_arguments() {
 }
 
 #[test]
-fn a_fifth_argument_is_refused() {
+fn many_and_large_arguments_arrive_whole() {
     let _guard = fresh();
-    let kind = refused(command(&["1", "2", "3", "4"]), Stdio::Inherit);
-    assert_eq!(kind, ErrorKind::ArgumentListTooLong);
+    let mut arguments: Vec<String> = (0..1000).map(|n| format!("argument {n}")).collect();
+    arguments[500] = "x".repeat(2000);
+    arguments.push(String::new());
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    kernel(|k| k.next = Some(Ok(Child::default())));
+    command(&arguments).spawn(Stdio::Inherit, true).unwrap();
+    let (_, argv) = kernel(|k| k.spawned.remove(0));
+    let argv = argv.strip_suffix(b"\0").unwrap();
+    let got: Vec<&[u8]> = argv.split(|&byte| byte == 0).collect();
+    assert_eq!(got.len(), 1002);
+    assert_eq!(got[0], b"/APPS/CHILD.ELF");
+    let sent = arguments.iter().map(|argument| argument.as_bytes());
+    assert!(got[1..].iter().copied().eq(sent));
 }
 
 #[test]
-fn more_than_160_bytes_are_refused() {
+fn arguments_that_do_not_fit_in_the_child_are_an_error() {
     let _guard = fresh();
     // The name of the program takes 16 with its NUL, and the argument has one too.
-    let kind = refused(command(&["x".repeat(144).as_str()]), Stdio::Inherit);
-    assert_eq!(kind, ErrorKind::ArgumentListTooLong);
-
+    let most = ARGV_STRINGS_CAP - 17;
     kernel(|k| k.next = Some(Ok(Child::default())));
-    command(&["x".repeat(143).as_str()])
+    command(&[&"x".repeat(most)])
         .spawn(Stdio::Inherit, true)
         .unwrap();
-    assert_eq!(kernel(|k| k.spawned[0].1.len()), 160);
+    assert_eq!(kernel(|k| k.spawned[0].1.len()), ARGV_STRINGS_CAP);
+
+    let many = vec![""; ARGV_STRINGS_CAP - 15];
+    for arguments in [&["x".repeat(most + 1).as_str()][..], &many] {
+        kernel(|k| k.next = Some(Ok(Child::default())));
+        // The pipes that were made for it are closed too.
+        let error = command(arguments).spawn(Stdio::MakePipe, true).err();
+        let raw = error.expect("it was started").raw_os_error().unwrap();
+        assert_eq!(i64::from(raw), E2BIG);
+        assert_eq!(decode_error_kind(raw), ErrorKind::ArgumentListTooLong);
+        let (_, argv) = kernel(|k| k.spawned.pop().unwrap());
+        assert_eq!(argv.len(), ARGV_STRINGS_CAP + 1, "the kernel saw all of it");
+        assert_eq!(kernel(|k| k.open_ends()), 0);
+    }
 }
 
 #[test]

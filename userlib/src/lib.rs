@@ -218,7 +218,8 @@ pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
 /// The only flag value currently accepted by [`mem_map_aligned`].
 pub const MEM_MAP_DEFAULT: u64 = 0;
-/// Maximum serialized size of one `proc_args` record.
+/// Enough for the `proc_args` record of a program with a few short arguments.
+/// The kernel refuses a buffer that is too small; 64 KiB hold any record.
 pub const PROC_ARGS_RECORD_CAP: usize = 256;
 /// Serialized size of `pipe_create`'s read-fd/write-fd pair.
 pub const PIPE_FDS_LEN: usize = 16;
@@ -1035,8 +1036,8 @@ pub fn mem_map_aligned(len: usize, align: u64, flags: u64) -> Result<core::ptr::
 
 /// Serialize the calling process's argv/environment record into `out`.
 /// Returns the whole record length or a negative errno; short buffers are
-/// refused without a partial write. Wire format: `ARGV`, version 1, `argc`,
-/// `envc`, reserved byte, little-endian `u16` payload offsets, then the
+/// refused without a partial write. Wire format: `ARGV`, version 1, the low byte
+/// of `argc`, `envc`, the high byte of `argc`, little-endian `u16` payload offsets, then the
 /// NUL-terminated strings. `envc` is currently zero.
 #[inline]
 pub fn proc_args(out: &mut [u8]) -> i64 {
@@ -1243,10 +1244,10 @@ pub fn ipc_handle(pid: u32) -> u64 {
 /// The kernel only accepts the image staged for this boot (the smoke volume
 /// carries `/GIT.ELF`, kernel `spawn::GIT_IMAGE`); any other path is a
 /// lookup failure, never a silent fallback. `argv` is a flat, NUL-separated
-/// and NUL-terminated blob: at most 160 bytes and at most four arguments
-/// (kernel `MAX_ARGC`) are representable. The kernel writes `argc`, the
-/// first two argv pointers, the spawning pid and the strings into the
-/// child's own bottom stack page (`spawn::ARGV_BASE`); a process that was
+/// and NUL-terminated blob, with as many arguments as fit in a quarter of the
+/// child's stack (kernel `ARGV_STRINGS_CAP`); a larger one is [`E2BIG`]. The
+/// kernel writes `argc`, the first two argv pointers, the spawning pid and the
+/// strings at the bottom of that stack (`spawn::ARGV_BASE`); a process that was
 /// loaded but never spawned reads `argc == 0` there.
 ///
 /// The child starts `Ready` but nothing runs until this process calls
@@ -1255,8 +1256,9 @@ pub fn ipc_handle(pid: u32) -> u64 {
 /// Returns the child pid, or a negative errno: [`EINVAL`] (empty/over-long
 /// path, unknown image, malformed argv blob, no staged executable, malformed
 /// ELF), [`EPERM`] (the bounded child table is full — a live child is never
-/// overwritten — or the scheduler refused the spawn), [`EFAULT`] (unmapped
-/// pointer, or the argv block could not be written).
+/// overwritten — or the scheduler refused the spawn), [`E2BIG`] (the arguments
+/// do not fit), [`EFAULT`] (unmapped pointer, an argv without its last NUL, or
+/// the argv block could not be written).
 #[inline]
 pub fn spawn(path: &[u8], argv: &[u8]) -> i64 {
     arch::syscall4(
@@ -1273,8 +1275,8 @@ pub fn spawn(path: &[u8], argv: &[u8]) -> i64 {
 /// Same argv contract as [`spawn`], but the executable is read from `path`
 /// (syscall 61, `spawn_path`): a program of the store at
 /// `/APPS/<NAME>.ELF`, or a file of the volume. Returns the child pid, or a
-/// negative errno: [`ENOENT`] (no such program), [`E2BIG`] (over the size
-/// limit), [`ENOEXEC`] (not a valid ELF), [`EAGAIN`] (the process or child
+/// negative errno: [`ENOENT`] (no such program), [`E2BIG`] (the program or
+/// its arguments are too large), [`ENOEXEC`] (not a valid ELF), [`EAGAIN`] (the process or child
 /// table is full), [`EIO`] (the disk could not be read), [`ENOMEM`], and
 /// [`EINVAL`]/[`EFAULT`] for a malformed argument.
 #[inline]

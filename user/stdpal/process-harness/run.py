@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Compile and prove the exact generated process backend (patches 0018
-and 0021).
+"""Compile and prove the exact generated process backend (patches 0018,
+0021 and 0022).
 
 Run from user/stdpal/ with:
 
     python3 process-harness/run.py
 
-The syscall numbers and the limits of the arguments are re-read from the kernel
-sources on every run and pinned against the backend's own constants, so a drift
+The syscall numbers and the fake kernel's limit of the arguments are re-read from the kernel
+sources on every run and pinned against the copies here, so a drift
 fails closed. Each mutation of the generated backend must turn its named test
 red; the backend is restored after them.
 """
@@ -32,12 +32,12 @@ TESTS = 21
 
 # Name, text of the backend, its replacement, and the test that must fail.
 MUTATIONS = [
-    ("arguments_are_not_counted",
-     "if self.args.len() > MAX_ARGS {", "if false {",
-     "a_fifth_argument_is_refused"),
-    ("argument_bytes_are_not_counted",
-     "if argv.len() > MAX_ARGV {", "if false {",
-     "more_than_160_bytes_are_refused"),
+    ("later_arguments_are_dropped",
+     "        for arg in &self.args {", "        for arg in self.args.iter().take(4) {",
+     "many_and_large_arguments_arrive_whole"),
+    ("arguments_are_cut_to_what_fits",
+     "        Ok(argv)\n", "        argv.truncate(16 * 1024);\n        Ok(argv)\n",
+     "arguments_that_do_not_fit_in_the_child_are_an_error"),
     ("environment_is_ignored",
      "if !self.env.is_unchanged() || self.cwd.is_some() {", "if self.cwd.is_some() {",
      "environment_and_directory_are_unsupported"),
@@ -87,10 +87,20 @@ def pin_constants(backend: str) -> None:
     for live, mine in (
         ("NR_SPAWN_STDIO", "NR_SPAWN_STDIO"), ("NR_WAITPID", "NR_WAITPID"),
         ("NR_KILL", "NR_KILL"), ("EBUSY", "EBUSY"),
-        ("MAX_ARGC", "MAX_ARGS"), ("ARGV_STRINGS_CAP", "MAX_ARGV"),
     ):
         if constant(kernel, live) != constant(backend, mine):
             raise RuntimeError(f"{mine} differs from the kernel's {live}")
+    # The fake kernel takes as many bytes of arguments as the real one: a quarter
+    # of the stack of 64 KiB.
+    memory = (KERNEL_REPO / "kernel/src/memory.rs").read_text(encoding="utf-8")
+    fake = (STDPAL / "process-harness/harness.rs").read_text(encoding="utf-8")
+    for source, text in (
+        (memory, "pub const USER_STACK_SIZE: u64 = 64 * 1024;"),
+        (kernel, "const ARGV_STRINGS_CAP: usize = USER_STACK_SIZE as usize / 4;"),
+        (fake, "const ARGV_STRINGS_CAP: usize = 16 * 1024;"),
+    ):
+        if source.count(text) != 1:
+            raise RuntimeError(f"not found once: {text}")
     requests = (KERNEL_REPO / "fdtable/src/stdio.rs").read_text(encoding="utf-8")
     for name in ("REQUEST_INHERIT", "REQUEST_NULL"):
         if constant(requests, name) != constant(backend, name):

@@ -25,7 +25,7 @@ KERNEL_REPO = Path(
 OUT = STDPAL / "target" / "d5b-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 TOOLCHAIN = "nightly-2026-11-20"
-EXPECTED_TESTS = "test result: ok. 17 passed;"
+EXPECTED_TESTS = "test result: ok. 18 passed;"
 
 
 def constant(source: str, name: str) -> int:
@@ -88,8 +88,8 @@ def main() -> int:
     tests = run([str(binary)])
     print(tests.stdout, end="")
     if EXPECTED_TESTS not in tests.stdout:
-        raise RuntimeError("the harness did not run exactly 17 passing tests")
-    print("D5B_HARNESS_OK tests=17")
+        raise RuntimeError("the harness did not run exactly 18 passing tests")
+    print("D5B_HARNESS_OK tests=18")
     return 0
 
 
