@@ -1,0 +1,65 @@
+diff --git a/library/std/src/sys/pal/mod.rs b/library/std/src/sys/pal/mod.rs
+--- a/library/std/src/sys/pal/mod.rs
++++ b/library/std/src/sys/pal/mod.rs
+@@ -60,6 +60,10 @@ cfg_select! {
+         mod zkvm;
+         pub use self::zkvm::*;
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        pub use self::reemplazo::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use self::unsupported::*;
+diff --git a/library/std/src/sys/pal/reemplazo/mod.rs b/library/std/src/sys/pal/reemplazo/mod.rs
+new file mode 100644
+--- /dev/null
++++ b/library/std/src/sys/pal/reemplazo/mod.rs
+@@ -0,0 +1,46 @@
++//! System bindings for Reemplazo: the entry point of a program with an ordinary
++//! `fn main`. The rest is what `unsupported` has.
++
++#![deny(unsafe_op_in_unsafe_fn)]
++
++#[path = "../unsupported/common.rs"]
++mod common;
++pub use common::*;
++
++/// Where the kernel starts a program linked with `ENTRY(reemplazo_start)`: on
++/// the user stack, with nothing in the registers. Arguments are asked for with a
++/// system call (`sys/args/reemplazo.rs`).
++///
++/// It is not called `_start`: the linker takes the entry symbol out of an
++/// archive, so every image would find this one, and a program that brings its
++/// own entry (`#![no_main]`) and forgets to name it would link in silence.
++///
++/// # Safety
++///
++/// Only the kernel may enter here, once per process.
++#[cfg(not(test))]
++#[unsafe(no_mangle)]
++#[unsafe(naked)]
++unsafe extern "C" fn reemplazo_start() -> ! {
++    core::arch::naked_asm!(
++        "cld",
++        "xor ebp, ebp",
++        "and rsp, -16",
++        "call {run}",
++        "ud2",
++        run = sym run,
++    )
++}
++
++/// Run the program and end the process with the status `main` gives.
++#[cfg(not(test))]
++extern "C" fn run() -> ! {
++    unsafe extern "C" {
++        /// What the compiler makes for `fn main`: it calls `lang_start`.
++        fn main(argc: i32, argv: *const *const u8) -> i32;
++    }
++    // SAFETY: the compiler's `main` with its own signature, called once, on the
++    // main thread. `rt::init` does nothing with the two arguments here.
++    let status = unsafe { main(0, crate::ptr::null()) };
++    crate::sys::exit::exit(status)
++}

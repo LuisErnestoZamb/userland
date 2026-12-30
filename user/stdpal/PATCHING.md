@@ -22,6 +22,7 @@ patch series**, applied in C-locale lexical order:
 | `patches/0014-std-futex-relative-timeout-reemplazo-s2.patch` | `futex_wait` passes the timeout itself, in nanoseconds, as syscall 56 expects (issue #78, S2). `0007` passed a `clock_monotonic` reading, and the kernel added its own clock again, so every wait with a timeout also lasted the uptime. A zero timeout goes as 1 ns, because 0 means no deadline. `python3 thread-harness/run.py` is the host proof |
 | `patches/0015-std-thread-detach-reemplazo-s2.patch` | a `Thread` dropped without `join` is detached with `thread_detach` (93), so its place is free when it ends (issue #78, S2). Its stack goes to a list, kept in the stacks' own TLS blocks, and each later spawn or detach frees those whose thread the kernel no longer knows. A spawn that finds the table full while a detached thread is there tries again up to ten times, 1 ms apart: a finished `thread::scope` can be ahead of the end of its threads. `python3 thread-harness/run.py` is the host proof |
 | `patches/0016-std-thread-stack-guard-reemplazo-s2.patch` | a page that is never mapped below each thread's stack, so an overflow is a page fault that ends the process (issue #78, S2). A stack is a mapping of its own over `mmap` and `munmap` (31, 32), with the TLS block above it instead of below. The guard is a mapping released right after the stack was mapped above it: the kernel never gives out an address twice. The stacks of ended threads are kept for the next ones, up to three of at most 96 KiB, so that starting threads does not use up the addresses. `python3 thread-harness/run.py` is the host proof |
+| `patches/0017-std-start-reemplazo-s3.patch` | the `target_os = "reemplazo"` arm of `sys/pal`, with the entry point `reemplazo_start` of a program with an ordinary `fn main` (issue #78, S3): it calls the compiler's `main`, which goes through `lang_start`, and gives the status to `sys::exit`. The rest is `sys/pal/unsupported/common.rs`, as before. The name is not `_start` on purpose: the linker would find that in `std` for every image, and the link gate's empty image would no longer be one. `python3 link-harness/run.py` checks the entry; `std-smoke` runs it |
 
 Patches `0001`–`0004` touch disjoint upstream files. `0005` deliberately layers
 on the S0 `sys/alloc/reemplazo.rs` body introduced by `0001`; it changes no
@@ -152,7 +153,8 @@ commands, exit codes, and diagnostics.
 ## The link gate (issue #11)
 
 Nothing else in the workspace decides whether a linked `std` image is
-real. The `std-linked` example is rooted **only** by the overlay script
+real. The `std-linked` example (and `std-smoke`; `std-rt` has `std-rt.ld`, with
+`ENTRY(reemplazo_start)`, and the gate wants that one for it) is rooted **only** by the overlay script
 `examples/std-linked.ld` (its later `ENTRY(main)` overrides the package
 default `user.ld`'s `ENTRY(_start)`); a link *without* that overlay
 silently produces a **1 080-byte husk with `e_entry = 0`** plus rust-lld's
@@ -163,7 +165,7 @@ the xtask `smoke-user` std step through `run.py --emit`), and accepts an
 image only when **all three** hold:
 
 1. the link selected exactly `-C link-arg=-T<abs>/examples/std-linked.ld`
-   — that path is the only accepted selection;
+   — that path is the only accepted selection for this example;
 2. `e_entry != 0`;
 3. the image is at least 64 KiB (the real image is 125 560 B, the husk
    1 080 B, so neither side of the gap can cross the floor).

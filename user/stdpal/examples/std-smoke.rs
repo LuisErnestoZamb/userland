@@ -39,10 +39,15 @@
 //!     program starts itself again to overflow a thread's stack: the kernel must
 //!     end that process at the guard below the stack (patch `0016`), so the
 //!     serial port shows a `USER_FAULT` here;
-//! 12. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
-//!    and the process leaves through std's real exit path (patch `0008`'s
-//!    TLS-destructor walk, then kernel exit syscall 1), which the kernel
-//!    answers with `USER_RETURN_OK`.
+//! 12. `STD_RT_OK` — a program with an ordinary `fn main` (`std-rt.rs`) starts
+//!     through `lang_start` (patch `0017`): the exit status is what `main`
+//!     returned, 1 after an error or a panic, and a thread that sleeps does not
+//!     keep the process. That program prints the marker, without a line end, so
+//!     it only arrives if the runtime flushes stdout after `main`;
+//! 13. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
+//!     and the process leaves through std's real exit path (patch `0008`'s
+//!     TLS-destructor walk, then kernel exit syscall 1), which the kernel
+//!     answers with `USER_RETURN_OK`.
 //!
 //! Any failed check prints `STD_SMOKE_FAIL: <case>` and exits 1 — the
 //! lane treats that line as fatal, so a wrong-but-loud run can never be
@@ -288,8 +293,10 @@ const NR_SPAWN_PATH: u64 = 61;
 const EFAULT: i64 = -2;
 const EBUSY: i64 = -16;
 
-/// The kernel's name for the boot module `hello`, which is this program.
-const SELF_IMAGE: &[u8] = b"/GIT.ELF";
+/// The kernel's name for the boot module `init`, which is this program.
+const SELF_IMAGE: &str = "/INIT.ELF";
+/// The kernel's name for the boot module `hello`, which is `std-rt` here.
+const RT_IMAGE: &str = "/GIT.ELF";
 const ARGUMENTS: [&str; 3] = ["std-smoke", "--value", "forty two"];
 /// Neither success nor what `fail` gives, so only the comparison yields it.
 const ARGUMENTS_MATCH: i32 = 7;
@@ -321,6 +328,11 @@ unsafe fn syscall(nr: u64, args: [u64; 4]) -> i64 {
 
 /// Start this program again with `arguments` and return its exit status.
 fn run_self(arguments: &[&str]) -> i64 {
+    run(SELF_IMAGE, arguments)
+}
+
+/// Start the program `image` with `arguments` and return its exit status.
+fn run(image: &str, arguments: &[&str]) -> i64 {
     let mut argv = Vec::new();
     for argument in arguments {
         argv.extend_from_slice(argument.as_bytes());
@@ -332,8 +344,8 @@ fn run_self(arguments: &[&str]) -> i64 {
         syscall(
             NR_SPAWN_PATH,
             [
-                SELF_IMAGE.as_ptr() as u64,
-                SELF_IMAGE.len() as u64,
+                image.as_ptr() as u64,
+                image.len() as u64,
                 argv.as_ptr() as u64,
                 argv.len() as u64,
             ],
@@ -726,6 +738,29 @@ fn stack_overflow_ends_the_process() {
     }
 }
 
+/// The cases of `std-rt.rs` and the exit status of each. The last one prints the
+/// marker `STD_RT_OK`, so the others must have passed by then.
+const RT_CASES: [(&str, i64); 7] = [
+    ("ok", 0),
+    ("code", 9),
+    ("error", 1),
+    ("panic", FAULTED),
+    ("return-beside-a-sleeper", 10),
+    ("exit-beside-a-sleeper", 11),
+    ("flush", 12),
+];
+
+fn runtime() {
+    for (case, expected) in RT_CASES {
+        let status = run(RT_IMAGE, &[case]);
+        if status != expected {
+            fail(&format!("rt {case} status: {status}"));
+        }
+    }
+    // The end of the line that the last case left open.
+    println!();
+}
+
 /// Fail loud: the lane greps for this exact prefix and turns it red.
 fn fail(case: &str) -> ! {
     println!("STD_SMOKE_FAIL: {case}");
@@ -875,7 +910,10 @@ pub extern "C" fn main() -> ! {
         CHILDREN * INCREMENTS
     );
 
-    // 12. exit status — every check above passed, so the status is 0.
+    // 12. a program that starts through `lang_start`.
+    runtime();
+
+    // 13. exit status — every check above passed, so the status is 0.
     println!("STD_LINKED_EXIT_OK status=0");
     std::process::exit(0)
 }

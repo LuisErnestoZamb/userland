@@ -28,14 +28,15 @@ cargo -Zjson-target-spec build --release \
 | S1 (arena allocator) | 0 → **0** | patch `0011`; proved by `alloc-harness/` and in ring 3 | `5925069` |
 | S1 (error kinds, directories, `create_new`) | 0 → **0** | patches `0012` and `0013`; proved by `d5b-harness/`, and the directories and `create_new` in ring 3 | `17f032a` + `a58ecb3` |
 | S2 (futex timeout, detach, stack guard) | 0 → **0** | patches `0014`, `0015` and `0016`; proved by `thread-harness/` and in ring 3 | `038016d` + `21d6cba` + `731b0af` |
+| S3 (runtime start) | 0 → **0** | patch `0017`; linked by `link-harness/`, and run by `std-smoke` | — |
 
 The test counts in a row are those of its commit. Today's are in `README.md`,
 section 3: 25 tests and 14 mutations for `thread-harness/`, for example.
 
 **Current count: 0**, with `target_has_threads` present. A `std`-linked binary
 also runs in ring 3: `cargo xtask smoke-user` boots `examples/std-smoke.rs` in
-QEMU, up to `STD_LINKED_EXIT_OK`. Upstream's `rt` startup is still missing, so
-the examples enter at `main`. `README.md`, section 4, lists what else is not
+QEMU, up to `STD_LINKED_EXIT_OK`. `std-smoke` enters at `main`; `std-rt`
+has an ordinary `fn main` and enters through upstream's `rt` startup. `README.md`, section 4, lists what else is not
 proven.
 
 **Hash methods:** every digest quoted in the historical log is re-derivable
