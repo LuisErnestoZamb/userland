@@ -171,7 +171,7 @@ fn directories() -> io::Result<()> {
 }
 
 /// The kernel's limits for one process (`mmpolicy`): live mappings, and the
-/// address window, whose addresses are never handed out twice.
+/// address window.
 /// `alloc-harness/run.py` fails when they are not the kernel's.
 const MAX_LIVE_VMAS: usize = 38;
 const WINDOW_MIB: usize = 1006;
@@ -186,6 +186,8 @@ const CYCLE_LEN: usize = 96 * 1024;
 /// one would be refused.
 const CYCLES: usize = (WINDOW_MIB << 20) / CYCLE_LEN + 1;
 const _: () = assert!(CYCLES * CYCLE_LEN > WINDOW_MIB << 20);
+/// More than a process has mappings.
+const MAPPED_CYCLES: usize = 2 * MAX_LIVE_VMAS;
 
 /// A block of `len` bytes, all `fill`. A refused allocation is a failed case.
 fn block(len: usize, fill: u8) -> Vec<u8> {
@@ -243,6 +245,15 @@ fn arena() {
         black_box(&mut bytes);
     }
     must(intact(&live), "arena live blocks after the cycles");
+
+    // Above that size each block is a mapping, and what the kernel took back it
+    // gives out again: nothing else is mapped meanwhile.
+    let place = || block(CYCLE_LEN + 1, 0x5A).as_ptr().addr();
+    let first = place();
+    must(
+        (0..MAPPED_CYCLES).all(|_| place() == first),
+        "arena mapped block in a new place",
+    );
 }
 
 const MAP_ENTRIES: u64 = 200;
@@ -416,7 +427,7 @@ fn exit_status(case: &str, pid: i64) -> i64 {
     }
 }
 
-/// Half the default, so that three children fit well inside the process's pages.
+/// Half the default: the children need little.
 const CHILD_STACK: usize = 32 * 1024;
 
 fn child<T: Send + 'static>(case: &str, run: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
@@ -444,7 +455,8 @@ fn locked<G>(result: LockResult<G>) -> G {
     result.unwrap_or_else(|_| fail("sync poisoned lock"))
 }
 
-const CHILDREN: u32 = 3;
+/// At once, beside main. The kernel had room for three (issue #66).
+const CHILDREN: u32 = 8;
 const INCREMENTS: u32 = 500;
 
 fn mutex() {
@@ -690,7 +702,7 @@ fn tls_destructor() {
 
 /// Each stack is a mapping, and these are far more than a process may have, so a
 /// leak fails. They do not cross the address window: that would take over 25,000
-/// threads. `thread-harness` checks that ended threads' stacks are used again.
+/// threads. `thread-harness` does it with a smaller one.
 const DETACHED: usize = 256;
 const _: () = assert!(DETACHED > MAX_LIVE_VMAS);
 

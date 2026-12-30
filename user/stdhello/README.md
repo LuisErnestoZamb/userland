@@ -17,10 +17,11 @@ nonzero.
   pages. One mapping is at most 64 pages; a process has at most 64 live
   allocation pages and 16 live VMAs.
 - `munmap(address, len)` accepts only the exact base and originally requested
-  length of one live mapping. Partial unmap, splitting, hints, file mappings,
-  `mprotect`, and virtual-address reuse are intentionally absent.
-- Virtual addresses advance through a bounded 1 MiB window above the loader's
-  highest mapping. Physical data frames are released on unmap. Empty paging
+  length of one live mapping. Partial unmap, splitting, hints, file mappings and
+  `mprotect` are intentionally absent.
+- A mapping gets the lowest place in the window above the loader's highest
+  mapping that is large enough, with an unmapped page below it. Released
+  addresses are given out again. Physical data frames are released on unmap. Empty paging
   table frames stay allocated; process/address-space teardown retains the
   existing scheduler tombstone policy and is not solved by P0.
 - Allocations support alignments up to one page; over-aligned requests return
@@ -31,7 +32,7 @@ nonzero.
   left by unmap are not dereferenceable through syscall buffers.
 
 These limits make P0 a deliberate vertical slice, not a general-purpose memory
-manager. A production allocator should add VMA reuse/free ranges, demand
+manager. A production allocator should add demand
 paging, per-process resource teardown, and eventually `mprotect`/guard pages.
 
 ## Build the P0 ELF (installed stable toolchain)

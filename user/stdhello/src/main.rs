@@ -219,19 +219,19 @@ fn probe_pointer(address: u64) -> i64 {
 }
 
 /// The ALLOC_P0 policy proof: every hostile request must produce the
-/// documented errno, a freed address must never be handed out again, and
+/// documented errno, a freed address must be handed out again, and
 /// the kernel's per-page validation must refuse a hole.
 ///
 /// Returns the freed address and the address of the fresh mapping, so the
-/// report can show that the allocator moved forward.
+/// report can show that they are the same.
 fn alloc_p0_probes() -> (u64, u64) {
     // --- mmap(0): the length itself is invalid -> EINVAL ---------------
     probe_mmap_errno("mmap-zero-length", 0, userlib::EINVAL);
     // --- mmap above the documented per-mapping cap -> EINVAL ----------
     probe_mmap_errno("mmap-over-cap", MAX_MAPPING_BYTES + 1, userlib::EINVAL);
 
-    // Three live mappings. `a` is released again (its address must never
-    // come back), `b` is the neighbour that must survive every error
+    // Three live mappings. `a` is released again (its address must
+    // come back later), `b` is the neighbour that must survive every error
     // case, and `d` is the mapping the unmap error cases name.
     let a = expect_mmap("mmap-first", PAGE_SIZE);
     let b = expect_mmap("mmap-second", PAGE_SIZE);
@@ -289,12 +289,9 @@ fn alloc_p0_probes() -> (u64, u64) {
         0,
     );
 
-    // --- a fresh mapping never reuses the freed address --------------
+    // --- a fresh mapping gets the lowest free place, the freed one ----
     let c = expect_mmap("mmap-after-munmap", PAGE_SIZE);
-    probe(
-        "mmap-no-address-reuse",
-        c.as_ptr() as u64 != a.as_ptr() as u64,
-    );
+    probe("mmap-address-reuse", c.as_ptr() as u64 == a.as_ptr() as u64);
     probe("mmap-no-alias-live", c.as_ptr() as u64 != b.as_ptr() as u64);
 
     // --- the neighbour survived the free and the fresh mapping -------
@@ -419,7 +416,7 @@ pub extern "C" fn main() -> ! {
 
     let report = format!(
         "ALLOC_P0_OK vec_bytes=20000 string_bytes={} realloc={old_ptr:x}->{new_ptr:x} drop=ok \
-         probes={} errno=exact no_reuse={freed:x}->{fresh:x}\n",
+         probes={} errno=exact reuse={freed:x}->{fresh:x}\n",
         prefix_len + 2048 * TOKEN.len(),
         PROBES.load(Ordering::Relaxed),
     );
