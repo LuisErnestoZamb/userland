@@ -292,8 +292,8 @@ pub fn prove() {
 
 /// Build `"pipe\0<decimal fd>\0"` in a fixed stack buffer and return it with
 /// its **exact** length. The length matters: the kernel counts one argument
-/// per NUL byte, so a padded blob would report four arguments (the kernel caps
-/// the argv blob at 160 bytes; a u64 is at most 20 digits).
+/// per NUL byte, so a padded blob would report an argument for each byte of
+/// padding (a u64 is at most 20 digits).
 fn child_argv(fd: u64) -> ([u8; 32], usize) {
     let mut blob = [0u8; 32];
     blob[..5].copy_from_slice(b"pipe\0");

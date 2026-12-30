@@ -1,0 +1,114 @@
+diff --git a/library/std/src/sys/args/reemplazo.rs b/library/std/src/sys/args/reemplazo.rs
+--- a/library/std/src/sys/args/reemplazo.rs
++++ b/library/std/src/sys/args/reemplazo.rs
+@@ -1,7 +1,7 @@
+ //! Command line arguments for Reemplazo: the kernel's `proc_args` record (50).
+ //!
+-//! The record is `ARGV`, version 1, `argc`, `envc`, a reserved byte, one
+-//! little-endian `u16` per argument (the offset of its bytes from the start of
++//! The record is `ARGV`, version 1, the low byte of `argc`, `envc`, the high byte
++//! of `argc`, one little-endian `u16` per argument (the offset of its bytes from the start of
+ //! the record) and the NUL-terminated strings. A refused call or a record that
+ //! does not have this shape gives no arguments.
+ 
+@@ -12,17 +12,26 @@ use super::super::reemplazo::reemplazo_syscall;
+ use crate::ffi::OsString;
+ 
+ const NR_PROC_ARGS: u64 = 50;
+-/// The largest record the kernel writes.
+-const RECORD_CAP: usize = 256;
++/// From `proc_args`: the buffer is too small, or there is no valid record.
++const EINVAL: i64 = -1;
++/// The sizes of buffer to try. The first is enough for a few short arguments, and
++/// the last is the kernel's limit for a buffer, which holds any record.
++const RECORD_CAPS: [usize; 5] = [256, 1024, 4096, 16 * 1024, 64 * 1024];
+ const HEADER_LEN: usize = 8;
+ 
+ pub fn args() -> Args {
+-    let mut record = [0u8; RECORD_CAP];
+-    // SAFETY: `record` is a live, exclusively borrowed buffer of exactly the
+-    // length passed; the kernel writes at most that many bytes.
+-    let length = unsafe {
+-        reemplazo_syscall(NR_PROC_ARGS, record.as_mut_ptr() as u64, RECORD_CAP as u64)
+-    };
++    let mut record = Vec::new();
++    let mut length = EINVAL;
++    for cap in RECORD_CAPS {
++        record.resize(cap, 0u8);
++        // SAFETY: `record` is a live, exclusively borrowed buffer of exactly the
++        // length passed; the kernel writes at most that many bytes.
++        length =
++            unsafe { reemplazo_syscall(NR_PROC_ARGS, record.as_mut_ptr() as u64, cap as u64) };
++        if length != EINVAL {
++            break;
++        }
++    }
+     let parsed = usize::try_from(length)
+         .ok()
+         .and_then(|length| record.get(..length))
+@@ -34,7 +43,7 @@ fn parse(record: &[u8]) -> Option<Vec<OsString>> {
+     if record.get(..5)? != b"ARGV\x01" {
+         return None;
+     }
+-    let count = usize::from(*record.get(5)?);
++    let count = usize::from(u16::from_le_bytes([*record.get(5)?, *record.get(7)?]));
+     let mut arguments = Vec::with_capacity(count);
+     for index in 0..count {
+         let at = HEADER_LEN + 2 * index;
+diff --git a/library/std/src/sys/process/reemplazo.rs b/library/std/src/sys/process/reemplazo.rs
+--- a/library/std/src/sys/process/reemplazo.rs
++++ b/library/std/src/sys/process/reemplazo.rs
+@@ -3,9 +3,8 @@
+ //! What the kernel does not offer is an error, never something else done in
+ //! silence:
+ //!
+-//! - a program gets at most [`MAX_ARGS`] arguments, its own name included, and
+-//!   [`MAX_ARGV`] bytes with the NUL after each. The kernel drops the arguments
+-//!   that are too many, so they are counted here;
++//! - the kernel puts the arguments in the child's stack. When they do not fit it
++//!   starts nothing, and that is `ArgumentListTooLong`. There is no limit here;
+ //! - a standard stream is inherited, nothing, or a new pipe to this process. A
+ //!   file, a pipe that exists already and this process's own `Stdout` or `Stderr`
+ //!   cannot be one;
+@@ -49,11 +48,6 @@ const REQUEST_NULL: u64 = 1;
+ /// From `waitpid`: the child has not ended.
+ const EBUSY: i64 = -16;
+ 
+-/// The kernel's `MAX_ARGC`.
+-const MAX_ARGS: usize = 4;
+-/// The kernel's `ARGV_STRINGS_CAP`.
+-const MAX_ARGV: usize = 160;
+-
+ /// `waitpid` does not wait, so `wait` asks again: first after `POLL_MIN`, then
+ /// each time after twice as long, up to `POLL_MAX`.
+ const POLL_MIN: Duration = Duration::from_millis(1);
+@@ -213,12 +207,6 @@ impl Command {
+ 
+     /// The arguments as the kernel takes them, a NUL after each.
+     fn argv(&self) -> io::Result<Vec<u8>> {
+-        if self.args.len() > MAX_ARGS {
+-            return Err(io::const_error!(
+-                io::ErrorKind::ArgumentListTooLong,
+-                "a program gets at most 4 arguments, its name included",
+-            ));
+-        }
+         let mut argv = Vec::new();
+         for arg in &self.args {
+             let arg = arg.as_encoded_bytes();
+@@ -228,15 +216,10 @@ impl Command {
+                     "nul byte found in provided data",
+                 ));
+             }
++            argv.try_reserve(arg.len() + 1)?;
+             argv.extend_from_slice(arg);
+             argv.push(0);
+         }
+-        if argv.len() > MAX_ARGV {
+-            return Err(io::const_error!(
+-                io::ErrorKind::ArgumentListTooLong,
+-                "the arguments of a program take at most 160 bytes",
+-            ));
+-        }
+         Ok(argv)
+     }
+ }

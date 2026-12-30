@@ -1,5 +1,5 @@
 //! Host proof for the exact generated random, args and fs backends (patches
-//! `0009`, `0010` and `0013`) and the errno table (`0002`, `0012` and `0013`) over a fake kernel that models the live rules of
+//! `0009`, `0010`, `0013` and `0022`) and the errno table (`0002`, `0012` and `0013`) over a fake kernel that models the live rules of
 //! `kernel/src/userland/fs.rs`, `d5b.rs` and `spawn.rs` for those calls.
 
 #![feature(core_io_borrowed_buf)]
@@ -483,4 +483,36 @@ fn args_record_is_parsed_and_a_bad_one_gives_none() {
     record.pop();
     kernel(|k| k.record = record);
     assert!(args::args().0.is_empty());
+}
+
+/// The record of the kernel's `sys_proc_args`.
+fn args_record(strings: &[String]) -> Vec<u8> {
+    let [low, high] = (strings.len() as u16).to_le_bytes();
+    let mut record = [&b"ARGV\x01"[..], &[low, 0, high]].concat();
+    let mut at = 8 + 2 * strings.len();
+    for string in strings {
+        record.extend_from_slice(&(at as u16).to_le_bytes());
+        at += string.len() + 1;
+    }
+    for string in strings {
+        record.extend_from_slice(string.as_bytes());
+        record.push(0);
+    }
+    record
+}
+
+#[test]
+fn args_have_no_limit_but_the_kernels() {
+    let _serial = fresh();
+    // Few and long, more than one byte counts, and the largest record there is:
+    // 16 KiB of empty arguments.
+    let long = vec!["program".to_string(), "x".repeat(16_000)];
+    let many = (0..1000).map(|n| format!("argument {n}")).collect();
+    let empty = vec![String::new(); 16 * 1024];
+    for sent in [long, many, empty] {
+        kernel(|k| k.record = args_record(&sent));
+        let sent: Vec<std::ffi::OsString> = sent.into_iter().map(Into::into).collect();
+        let got = args::args().0;
+        assert!(got == sent, "{} of {}", got.len(), sent.len());
+    }
 }

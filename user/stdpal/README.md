@@ -83,7 +83,7 @@ directory or in the kernel constants that the harnesses read.
 | `alloc` | the allocator | `ALLOC_HARNESS_OK tests=26 mutations=15 survivors=0` |
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=14 mutations=9 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
-| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=17` |
+| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=18` |
 | `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=27 mutations=15 survivors=0` |
 | `process` | `Command`: arguments, exit status, `wait`, `kill`, piped and null streams, `output`, and what it refuses | `PROCESS_HARNESS_OK tests=21 mutations=11 survivors=0` |
 | `pipe` | `io::pipe`, and the standard streams over a pipe: order, waiting and its limit, two pipes read at once, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=18 mutations=12 survivors=0` |
@@ -103,8 +103,8 @@ STD_LINKED_THREAD_OK  STD_LINKED_TIME_OK   STD_ALLOC_ARENA_OK
 STD_STDERR_OK         STD_HASHMAP_OK       STD_STDIN_WAITING
 STD_STDIN_OK          STD_ARGS_OK          STD_SYNC_OK
 STD_RT_OK             STD_PROCESS_OK       STD_PIPE_OK
-STD_PIPE_FULL_OK      STD_OUTPUT_OK        STD_LINKED_EXIT_OK
-USER_RETURN_OK
+STD_PIPE_FULL_OK      STD_OUTPUT_OK        STD_ARGS_MANY_OK
+STD_LINKED_EXIT_OK    USER_RETURN_OK
 ```
 
 A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails. The
@@ -125,6 +125,10 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 - that the arena's cycles cross the whole address window in ring 3: `std-smoke`
   does it before `STD_ALLOC_ARENA_OK`, but the lane has not run since the cycles
   were raised for the window of 1006 MiB;
+- a program with more than four arguments in ring 3: `std-smoke` does it before
+  `STD_ARGS_MANY_OK`, but the lane has not run since that was added. The
+  arguments are in the child's stack and take at most a quarter of it, 16 KiB;
+  more is `ArgumentListTooLong`;
 - `Barrier` in ring 3;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
