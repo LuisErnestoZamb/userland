@@ -299,7 +299,7 @@ python3 thread-harness/run.py
 The runner prepares the source, writes current cap constants under `target/`,
 compiles the exact generated `sys/alloc/reemplazo.rs` with
 `--cfg reemplazo_harness`, `--check-cfg=cfg(reemplazo_harness)`, and
-`--check-cfg=cfg(test)`, runs 25 tests, and then proves that every PAL mutation
+`--check-cfg=cfg(test)`, runs 26 tests, and then proves that every PAL mutation
 fails. It restores the generated PAL after the sweep. The `std` build
 uses the same cfg declaration through command-line `RUSTFLAGS`, never through
 `.cargo/config.toml` or an upstream lint allowance.

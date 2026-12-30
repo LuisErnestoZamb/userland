@@ -38,19 +38,25 @@ const LOADER_VMAS: usize = 4; // three PT_LOADs + one stack VMA
 const SURFACE_VMAS: usize = 2; // D1's conservative live-surface allowance
 const STD_RESERVED_VMAS: usize = LOADER_VMAS + SURFACE_VMAS;
 
-// D4 review F3-3 / F3-N8: the fake's cumulative window models the kernel's
-// `min(brk_end + MAX_WINDOW_SPAN, stack_base, user_end)` limit
-// (`mmpolicy::mapping_window`, `kernel/src/userland/mm.rs:160-169`) only
-// while the precondition below holds. `BRK_END` is the measured loader brk
-// end for the D4 std-linked artifact; `USER_END`/`USER_STACK_SIZE` are
-// re-read from `kernel/src/memory.rs` by run.py, so a kernel-side change to
-// the user window fails this compile instead of silently shrinking the real
-// window under a green suite.
+/// The fake's cumulative window. It is smaller than the kernel's, which is
+/// nearly the whole user region, so that a test can use it up.
+const MAX_WINDOW_SPAN: usize = 1024 * PAGE_SIZE;
+
+// D4 review F3-3 / F3-N8: the fake is the stricter of the two only while its
+// window ends inside the kernel's. `BRK_END` is the measured loader brk end for
+// the D4 std-linked artifact; `USER_END`/`USER_STACK_SIZE` are re-read from
+// `kernel/src/memory.rs` by run.py, so a kernel-side change to the user window
+// fails this compile instead of silently shrinking the real window under a
+// green suite.
 const BRK_END: u64 = 0x0000_0080_0000_9000;
 const STACK_BASE: u64 = USER_END - USER_STACK_SIZE;
 const _: () = assert!(
     BRK_END >= USER_BASE,
     "window precondition: brk_end must lie inside the user window"
+);
+const _: () = assert!(
+    MAX_WINDOW_SPAN as u64 <= KERNEL_WINDOW_SPAN,
+    "window precondition: the fake's window must not be larger than the kernel's"
 );
 const _: () = assert!(
     BRK_END + MAX_WINDOW_SPAN as u64 <= STACK_BASE,
@@ -484,14 +490,14 @@ impl Random {
 #[test]
 fn length_classes_use_rounded_mmap_and_munmap() {
     let _serial = serial();
-    assert_eq!(MAX_MAPPING_BYTES, MAX_PAGES_PER_MAPPING * PAGE_SIZE);
     let first = pal::ARENA_MAX;
     for size in [
         first + 1,
         first + 4095,
         first + 4096,
         first + 4097,
-        MAX_MAPPING_BYTES,
+        // All that a process may have, in one mapping.
+        MAX_LIVE_PAGES * PAGE_SIZE,
     ] {
         reset();
         let layout = layout(size, 1);
@@ -867,12 +873,22 @@ fn realloc_zero_is_defensive_and_preserves_old() {
 }
 
 #[test]
-fn per_mapping_cap_is_einval_not_enomem() {
+fn longer_than_the_user_region_is_einval_not_enomem() {
     let _serial = serial();
     reset();
     let layout = layout(MAX_MAPPING_BYTES + 1, 1);
     assert!(alloc(layout).is_null());
     assert_eq!(snapshot().last_errno, -1);
+    assert_eq!(snapshot().live_pages, 0);
+}
+
+/// Reemplazo issue #90: no limit for one mapping but that of the process.
+#[test]
+fn one_mapping_over_the_process_limit_is_enomem() {
+    let _serial = serial();
+    reset();
+    assert!(alloc(mapping_layout(MAX_LIVE_PAGES + 1)).is_null());
+    assert_eq!(snapshot().last_errno, -12);
     assert_eq!(snapshot().live_pages, 0);
 }
 
@@ -883,7 +899,6 @@ fn live_page_cap_is_enomem_and_the_arena_uses_every_page() {
     let budget = MAX_LIVE_PAGES - LOADER_PAGES;
     let chunk_pages = pal::CHUNK_LEN / PAGE_SIZE;
     // Leave less than one chunk, so the arena has to ask for single pages.
-    // Two mappings, because one cannot be that long.
     let large = mapping_layout((budget - chunk_pages / 2) / 2);
     let mappings = [alloc(large), alloc(large)];
     assert!(mappings.iter().all(|mapping| !mapping.is_null()));
@@ -1082,7 +1097,7 @@ fn acceptance_fixture_accounting() {
         final_state.cumulative_bytes / PAGE_SIZE
     );
     println!(
-        "CAPS pages={MAX_LIVE_PAGES} mapping_bytes={MAX_MAPPING_BYTES} vmas={MAX_LIVE_VMAS} window_bytes={MAX_WINDOW_SPAN} table_frames={MAX_TABLE_FRAMES_PER_PROCESS} table_frames_required={MAX_TABLE_FRAMES_REQUIRED} table_frame_charge=not_modelled user_pages={MAX_USER_PAGES} user_tables={MAX_USER_TABLES}"
+        "CAPS pages={MAX_LIVE_PAGES} mapping_bytes={MAX_MAPPING_BYTES} vmas={MAX_LIVE_VMAS} window_bytes={MAX_WINDOW_SPAN} table_frames={MAX_TABLE_FRAMES_PER_PROCESS} table_frames_required={MAX_TABLE_FRAMES_REQUIRED} table_frame_charge=not_modelled"
     );
 }
 
