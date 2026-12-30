@@ -8,6 +8,7 @@
 //! fails the lane.
 #![feature(restricted_std)]
 
+use std::io::Read as _;
 use std::process::{ExitCode, exit};
 use std::thread;
 use std::time::Duration;
@@ -18,8 +19,8 @@ const LONG: Duration = Duration::from_secs(60);
 /// The case `arguments`, with those that `std-smoke` gives it (`RT_ARGUMENTS`).
 const ARGUMENTS: [&str; 4] = ["/GIT.ELF", "arguments", "", "forty two"];
 
-/// How many lines the case `print` gives, the same as `PRINTED_LINES` in
-/// `std-smoke`: more than a pipe holds.
+/// How many lines the cases `print` and `both` give, the same as `PRINTED_LINES`
+/// in `std-smoke`: more than a pipe holds.
 const PRINTED_LINES: usize = 1000;
 
 /// Start a thread that is asleep for longer than the process lives.
@@ -67,6 +68,26 @@ fn main() -> Result<ExitCode, String> {
                 println!("printed line {line}");
             }
             Ok(ExitCode::SUCCESS)
+        }
+        // First all of one stream and then all of the other, so whoever reads them
+        // one after the other never sees the end.
+        Some("both") => {
+            for line in 0..PRINTED_LINES {
+                eprintln!("error line {line}");
+            }
+            for line in 0..PRINTED_LINES {
+                println!("printed line {line}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        // Its input to its output, until the input ends.
+        Some("copy") => {
+            let mut input = String::new();
+            std::io::stdin()
+                .read_to_string(&mut input)
+                .map_err(|e| format!("copy: {e}"))?;
+            print!("{input}");
+            Ok(ExitCode::from(15))
         }
         case => {
             println!("STD_SMOKE_FAIL: rt case {case:?}");

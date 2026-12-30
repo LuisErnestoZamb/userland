@@ -48,7 +48,7 @@
 //!     program: `status`, `spawn`, `try_wait`, `wait` and `kill`. A killed child
 //!     did not succeed, a status is 0 to 255, and what is not supported is an
 //!     error: more arguments than the kernel takes, an environment, a directory,
-//!     and streams that are not inherited;
+//!     and this program's own `Stdout` as a stream;
 //! 14. `STD_PIPE_OK` — `std::io::pipe` (patch `0019`) between threads: more bytes
 //!     than the kernel keeps, in order, a read that waits for a late writer, the
 //!     end after the last writer, `BrokenPipe` without a reader, and more pipes
@@ -57,7 +57,12 @@
 //!     prints more than the pipe holds while nobody reads: `println!` waits
 //!     (patch `0020`), then every line arrives in order, and the child ends with
 //!     the status 0;
-//! 16. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
+//! 16. `STD_OUTPUT_OK` — `Command::output` (patch `0021`) of `std-rt`, which
+//!     prints more than a pipe holds to stderr and then to stdout: every line of
+//!     both arrives, with the status 0. Also an input that is null or a pipe,
+//!     streams that are null, and a `println!` that nobody can read any more: it
+//!     panics with the message of `BrokenPipe`;
+//! 17. `STD_LINKED_EXIT_OK` — every check passed, so the exit status is 0
 //!     and the process leaves through std's real exit path (patch `0008`'s
 //!     TLS-destructor walk, then kernel exit syscall 1), which the kernel
 //!     answers with `USER_RETURN_OK`.
@@ -74,7 +79,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::random::{Rng as _, SystemRng};
 use std::string::String;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -903,11 +908,10 @@ fn processes() {
     };
     refused("env", changed(|c| c.env("KEY", "value")), Unsupported);
     refused("cwd", changed(|c| c.current_dir("/")), Unsupported);
-    refused("null", changed(|c| c.stdin(Stdio::null())), Unsupported);
-    refused("piped", changed(|c| c.stdout(Stdio::piped())), Unsupported);
-    must(
-        matches!(rt_command(&["ok"]).output(), Err(e) if e.kind() == Unsupported),
-        "process output",
+    refused(
+        "own stdout",
+        changed(|c| c.stderr(io::stdout())),
+        Unsupported,
     );
 }
 
@@ -964,10 +968,9 @@ fn pipes() {
     }
 }
 
-/// Fail loud: the lane greps for this exact prefix and turns it red.
 /// What a pipe of the kernel holds (`PIPE_CAP` in `kernel/src/userland/pipe.rs`).
 const PIPE_CAP: usize = 4096;
-/// The lines of `std-rt`'s case `print`, the same number as there.
+/// The lines of `std-rt`'s cases `print` and `both`, the same number as there.
 const PRINTED_LINES: usize = 1000;
 /// Enough for the child to start and to fill the pipe. It would print all of it
 /// in this time if somebody read.
@@ -1050,21 +1053,7 @@ fn printing_into_a_full_pipe() -> usize {
     }
     close(reader, "full pipe: close the reading end");
 
-    let expected: String = (0..PRINTED_LINES)
-        .map(|line| format!("printed line {line}\n"))
-        .collect();
-    must(
-        expected.len() > 2 * PIPE_CAP,
-        "full pipe: too little to fill it",
-    );
-    if printed != expected.as_bytes() {
-        let same = printed.iter().zip(expected.as_bytes());
-        let same = same.take_while(|(got, want)| got == want).count();
-        let (got, want) = (printed.len(), expected.len());
-        fail(&format!(
-            "full pipe: {got} bytes of {want}, the first {same} right"
-        ));
-    }
+    all_lines("full pipe", &printed, "printed line");
     let status = exit_status("full pipe", pid);
     if status != 0 {
         fail(&format!("full pipe: exit status {status}"));
@@ -1072,6 +1061,86 @@ fn printing_into_a_full_pipe() -> usize {
     printed.len()
 }
 
+/// `std-rt` printed these lines, all of them and in order.
+fn all_lines(case: &str, printed: &[u8], line: &str) {
+    let expected: String = (0..PRINTED_LINES)
+        .map(|number| format!("{line} {number}\n"))
+        .collect();
+    if expected.len() <= 2 * PIPE_CAP {
+        fail(&format!("{case}: too little to fill a pipe"));
+    }
+    if printed != expected.as_bytes() {
+        let same = printed.iter().zip(expected.as_bytes());
+        let same = same.take_while(|(got, want)| got == want).count();
+        let (got, want) = (printed.len(), expected.len());
+        fail(&format!(
+            "{case}: {got} bytes of {want}, the first {same} right"
+        ));
+    }
+}
+
+/// The exit status that `std-rt` gives after its case `copy`.
+const COPIED: i32 = 15;
+
+/// It ended with this status and printed this, and nothing to stderr.
+fn copied(case: &str, output: io::Result<Output>, text: &str) {
+    match output {
+        Ok(output)
+            if output.status.code() == Some(COPIED)
+                && output.stdout == text.as_bytes()
+                && output.stderr.is_empty() => {}
+        other => fail(&format!("output {case}: {other:?}")),
+    }
+}
+
+/// Returns how many bytes came from the two full streams.
+fn output() -> usize {
+    let both = rt_command(&["both"])
+        .output()
+        .unwrap_or_else(|e| fail(&format!("output: {e}")));
+    all_lines("output stderr", &both.stderr, "error line");
+    all_lines("output stdout", &both.stdout, "printed line");
+    must(both.status.code() == Some(0), "output status");
+
+    // Without a word about it, the input of `output` is null: it ends at once.
+    copied("null input", rt_command(&["copy"]).output(), "");
+
+    let mut copy = rt_command(&["copy"]);
+    copy.stdin(Stdio::piped());
+    copy.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = started(copy);
+    let Some(mut input) = child.stdin.take() else {
+        fail("output: no input pipe");
+    };
+    if let Err(e) = input.write_all(b"through two pipes") {
+        fail(&format!("output: write to the child: {e}"));
+    }
+    drop(input);
+    copied("piped input", child.wait_with_output(), "through two pipes");
+
+    // More than a pipe holds, and nobody has to read it.
+    let mut silent = rt_command(&["both"]);
+    silent.stdout(Stdio::null()).stderr(Stdio::null());
+    let status = ended("null streams", &mut started(silent));
+    must(status.success(), "output to null streams");
+
+    // The child cannot print all of it before this end closes.
+    let mut unread = rt_command(&["print"]);
+    unread.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = started(unread);
+    drop(child.stdout.take());
+    let ended = child
+        .wait_with_output()
+        .unwrap_or_else(|e| fail(&format!("output without a reader: {e}")));
+    let message = String::from_utf8_lossy(&ended.stderr);
+    let expected = "failed printing to stdout: the reading end of the pipe is closed";
+    if ended.status.success() || !message.contains(expected) {
+        fail(&format!("output without a reader: {ended:?}"));
+    }
+    both.stdout.len() + both.stderr.len()
+}
+
+/// Fail loud: the lane greps for this exact prefix and turns it red.
 fn fail(case: &str) -> ! {
     println!("STD_SMOKE_FAIL: {case}");
     std::process::exit(1)
@@ -1235,7 +1304,11 @@ pub extern "C" fn main() -> ! {
     let bytes = printing_into_a_full_pipe();
     println!("STD_PIPE_FULL_OK bytes={bytes}");
 
-    // 16. exit status — every check above passed, so the status is 0.
+    // 16. what a child prints, taken by `Command::output`.
+    let bytes = output();
+    println!("STD_OUTPUT_OK bytes={bytes}");
+
+    // 17. exit status — every check above passed, so the status is 0.
     println!("STD_LINKED_EXIT_OK status=0");
     std::process::exit(0)
 }
