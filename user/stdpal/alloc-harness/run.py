@@ -166,7 +166,9 @@ def generate_caps(host: str) -> dict[str, int]:
     memory = KERNEL_MEMORY.read_text(encoding="utf-8")
     syscall = KERNEL_SYSCALL.read_text(encoding="utf-8")
     page_size, page_line = source_constant(policy, "PAGE_SIZE")
-    live_vmas, vma_line = source_constant(policy, "MAX_LIVE_VMAS")
+    # Issue #94: memory limits the mappings of a process, and no number does.
+    if "MAX_LIVE_VMAS" in policy:
+        raise RuntimeError("mmpolicy has a maximum of mappings again")
     user_base, user_end, user_stack = user_window(memory)
     nr_mmap, nr_mmap_line = source_constant(syscall, "NR_MMAP")
     nr_munmap, nr_munmap_line = source_constant(syscall, "NR_MUNMAP")
@@ -181,18 +183,15 @@ def generate_caps(host: str) -> dict[str, int]:
     # `std-smoke` cannot read the policy. With an old window its cycles no longer
     # cross the real one, and it would pass without proving that memory is reused.
     smoke = STD_SMOKE.read_text(encoding="utf-8")
-    smoke_vmas, _ = source_constant(smoke, "MAX_LIVE_VMAS")
     smoke_window = source_constant(smoke, "WINDOW_MIB")[0] << 20
-    if (smoke_vmas, smoke_window) != (live_vmas, window_bytes):
+    if smoke_window != window_bytes:
         raise RuntimeError(
-            f"{STD_SMOKE}: MAX_LIVE_VMAS={smoke_vmas} and a window of {smoke_window} bytes, "
-            f"but the kernel has {live_vmas} and {window_bytes}"
+            f"{STD_SMOKE}: a window of {smoke_window} bytes, but the kernel has {window_bytes}"
         )
 
     caps = {
         "PAGE_SIZE": page_size,
         "MAX_MAPPING_BYTES": mapping_bytes,
-        "MAX_LIVE_VMAS": live_vmas,
         "KERNEL_WINDOW_SPAN": window_bytes,
         "MAX_TABLE_FRAMES_PER_PROCESS": table_frames,
         "MAX_TABLE_FRAMES_REQUIRED": table_frames_required,
@@ -208,7 +207,6 @@ def generate_caps(host: str) -> dict[str, int]:
         "// Generated from the live tree by alloc-harness/run.py; do not edit.",
         f"const PAGE_SIZE: usize = {page_size}; // mmpolicy/src/lib.rs:{page_line}",
         f"const MAX_MAPPING_BYTES: usize = {mapping_bytes}; // compiled from mmpolicy",
-        f"const MAX_LIVE_VMAS: usize = {live_vmas}; // mmpolicy/src/lib.rs:{vma_line}",
         f"const KERNEL_WINDOW_SPAN: u64 = {window_bytes}; // mmpolicy::MAX_WINDOW_SPAN",
         f"const MAX_TABLE_FRAMES_PER_PROCESS: usize = {table_frames}; // compiled from mmpolicy",
         f"const MAX_TABLE_FRAMES_REQUIRED: usize = {table_frames_required}; // mmpolicy::max_table_frames_for_adjacent_spans",

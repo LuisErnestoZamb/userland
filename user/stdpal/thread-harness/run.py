@@ -127,9 +127,9 @@ def generate_caps() -> dict[str, int]:
     if "MAX_THREADS" in thread:
         raise RuntimeError("the kernel has a maximum of threads again")
     policy = MMPOLICY.read_text(encoding="utf-8")
-    value, line = source_int(policy, "MAX_LIVE_VMAS")
-    caps["MAX_LIVE_VMAS"] = value
-    lines.append(f"const MAX_LIVE_VMAS: usize = {value}; // mmpolicy/src/lib.rs:{line}")
+    # Nor of mappings (issue #94), which would limit the stacks.
+    if "MAX_LIVE_VMAS" in policy:
+        raise RuntimeError("mmpolicy has a maximum of mappings again")
     # The guard below each stack is the kernel's, and the fake has it too.
     if policy.count("pub const MAPPING_GUARD_BYTES: u64 = PAGE_SIZE;") != 1:
         raise RuntimeError("mmpolicy does not keep one page below each mapping")

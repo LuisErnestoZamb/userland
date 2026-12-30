@@ -21,7 +21,9 @@
 //!    reports (patch `0009`; a boot module has none);
 //! 6. `STD_ALLOC_ARENA_OK` — more live blocks than the kernel gives mappings,
 //!    and alloc/free cycles that add up to more than the address window: both
-//!    fail with one mapping per allocation;
+//!    fail with one mapping per allocation. Then `STD_ALLOC_PIECES_OK`: 4096
+//!    small blocks, 128 large ones and 64 aligned mappings at one time, and
+//!    hundreds of mappings released in another order (reemplazo issue #94);
 //! 7. `STD_STDERR_OK` — the marker itself is written through `io::stderr`,
 //!    and nowhere else, so its arrival is the proof;
 //! 8. `STD_HASHMAP_OK` — a `HashMap` with every key and value checked, seeded
@@ -77,7 +79,7 @@
 #![no_main]
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::hint::black_box;
@@ -173,14 +175,11 @@ fn directories() -> io::Result<()> {
     Ok(())
 }
 
-/// The kernel's limits for one process (`mmpolicy`): live mappings, and the
-/// address window.
-/// `alloc-harness/run.py` fails when they are not the kernel's.
-const MAX_LIVE_VMAS: usize = 38;
+/// The address window of a process (`mmpolicy`).
+/// `alloc-harness/run.py` fails when it is not the kernel's.
 const WINDOW_MIB: usize = 1006;
 
 const LIVE_BLOCKS: usize = 64;
-const _: () = assert!(LIVE_BLOCKS > MAX_LIVE_VMAS);
 
 /// The largest block that the allocator serves from its arena (`ARENA_MAX` in
 /// patch `0011`), so the window is crossed in the fewest cycles.
@@ -189,8 +188,7 @@ const CYCLE_LEN: usize = 96 * 1024;
 /// one would be refused.
 const CYCLES: usize = (WINDOW_MIB << 20) / CYCLE_LEN + 1;
 const _: () = assert!(CYCLES * CYCLE_LEN > WINDOW_MIB << 20);
-/// More than a process has mappings.
-const MAPPED_CYCLES: usize = 2 * MAX_LIVE_VMAS;
+const MAPPED_CYCLES: usize = 76;
 
 /// A block of `len` bytes, all `fill`. A refused allocation is a failed case.
 fn block(len: usize, fill: u8) -> Vec<u8> {
@@ -262,6 +260,113 @@ fn arena() {
     );
 }
 
+/// A 4 MiB program of small boxes: 128 chunks of the arena, each one a mapping.
+const BOXES: usize = 4096;
+/// Blocks above `ARENA_MAX`, so each one is a mapping.
+const LARGE_LEN: usize = 128 * 1024;
+const LARGE_BLOCKS: usize = 128;
+/// Mappings from `mem_map_aligned`.
+const ALIGNED: usize = 64;
+const ALIGN: usize = 64 * 1024;
+
+/// How many of `count` pieces of `len` bytes there can be at one time. Each has
+/// its own contents, which are looked at when all of them are there.
+fn pieces_at_once(case: &str, count: usize, len: usize) -> usize {
+    let mut live: Vec<Vec<u8>> = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut piece = Vec::new();
+        if piece.try_reserve_exact(len).is_err() {
+            break;
+        }
+        piece.resize(len, index as u8);
+        live.push(black_box(piece));
+    }
+    must(
+        live.iter()
+            .enumerate()
+            .all(|(index, piece)| holds(piece, len, index as u8)),
+        case,
+    );
+    live.len()
+}
+
+/// The same for mappings with an alignment above a page, which `std` never asks
+/// for.
+fn aligned_at_once() -> usize {
+    let mut live = Vec::with_capacity(ALIGNED);
+    for _ in 0..ALIGNED {
+        // SAFETY: no argument is an address.
+        let base = unsafe { syscall(NR_MEM_MAP_ALIGNED, [PAGE as u64, ALIGN as u64, 0]) };
+        if base <= 0 {
+            must(base == ENOMEM, "aligned mapping refused");
+            break;
+        }
+        must((base as usize).is_multiple_of(ALIGN), "aligned mapping");
+        live.push(base as u64);
+    }
+    for &base in &live {
+        unmap(base, PAGE);
+    }
+    live.len()
+}
+
+fn map(len: usize) -> u64 {
+    // SAFETY: no argument is an address.
+    let base = unsafe { syscall(NR_MMAP, [len as u64, 0]) };
+    if base <= 0 {
+        fail(&format!("mapping refused: {base}"));
+    }
+    base as u64
+}
+
+fn unmap(base: u64, len: usize) {
+    // SAFETY: a mapping of `map` or `mem_map_aligned` that nothing refers to.
+    let result = unsafe { syscall(NR_MUNMAP, [base, len as u64]) };
+    must(result == 0, "munmap of a live mapping");
+}
+
+const MAPPINGS: usize = 600;
+
+/// Many mappings released in another order than they were made: neighbours of the
+/// same length, which the kernel keeps together, and of two lengths, which it
+/// cannot. What is left keeps its contents, and all the addresses come back.
+fn mappings_in_any_order(len: impl Fn(usize) -> usize) {
+    let live: Vec<u64> = (0..MAPPINGS).map(|index| map(len(index))).collect();
+    // SAFETY: each one is a live mapping of at least 8 bytes, aligned to a page.
+    let word =
+        |base: u64| unsafe { &mut *std::ptr::with_exposed_provenance_mut::<u64>(base as usize) };
+    for &base in &live {
+        *word(base) = base;
+    }
+    for part in [1, 0, 2] {
+        for (index, &base) in live.iter().enumerate() {
+            if index % 3 == part {
+                must(*word(base) == base, "mapping changed by another one");
+                unmap(base, len(index));
+            }
+        }
+    }
+    let first = map(len(0));
+    must(first == live[0], "released addresses not used again");
+    unmap(first, len(0));
+}
+
+/// The kernel keeps no more than the memory allows, but it keeps all of that
+/// (reemplazo issue #94). Returns the numbers for the marker.
+fn many_pieces() -> String {
+    let boxes = pieces_at_once("small pieces changed", BOXES, 1024);
+    let large = pieces_at_once("large pieces changed", LARGE_BLOCKS, LARGE_LEN);
+    let aligned = aligned_at_once();
+    let report =
+        format!("boxes={boxes}/{BOXES} large={large}/{LARGE_BLOCKS} aligned={aligned}/{ALIGNED}");
+    if (boxes, large, aligned) != (BOXES, LARGE_BLOCKS, ALIGNED) {
+        fail(&format!("pieces at once: {report}"));
+    }
+    mappings_in_any_order(|_| PAGE);
+    mappings_in_any_order(|index| (1 + index % 2) * PAGE);
+    report
+}
+
 const MAP_ENTRIES: u64 = 200;
 
 fn hash_map() {
@@ -326,12 +431,16 @@ fn typed_line() -> String {
 const NR_CLOSE: u64 = 11;
 const NR_READ: u64 = 12;
 const NR_WAITPID: u64 = 23;
+const NR_MMAP: u64 = 31;
+const NR_MUNMAP: u64 = 32;
+const NR_MEM_MAP_ALIGNED: u64 = 51;
 const NR_FUTEX_WAKE: u64 = 57;
 const NR_PIPE_CREATE: u64 = 60;
 const NR_SPAWN_PATH: u64 = 61;
 const NR_SPAWN_STDIO: u64 = 94;
 const EFAULT: i64 = -2;
 const EAGAIN: i64 = -11;
+const ENOMEM: i64 = -12;
 const EBUSY: i64 = -16;
 
 /// The kernel's name for the boot module `init`, which is this program.
@@ -706,17 +815,21 @@ fn tls_destructor() {
     must(DROPS.load(Ordering::Relaxed) == 1, "tls destructor runs");
 }
 
-/// Each stack is a mapping, and these are far more than a process may have, so a
-/// leak fails. They do not cross the address window: that would take over 25,000
+/// Each stack is a mapping. One that is released is used again, so these many
+/// threads have few places for theirs, and with a leak each has its own. They do not cross the address window: that would take over 25,000
 /// threads. `thread-harness` does it with a smaller one.
 const DETACHED: usize = 256;
-const _: () = assert!(DETACHED > MAX_LIVE_VMAS);
 
 fn detached_threads() {
     let (sender, receiver) = mpsc::channel();
+    let mut stacks = BTreeSet::new();
     for index in 0..DETACHED {
         let sender = sender.clone();
-        let handle = child("detached", move || sender.send(index).is_ok());
+        let handle = child("detached", move || {
+            let on_stack = 0_u8;
+            let page = black_box(&raw const on_stack).addr() / 4096;
+            sender.send((index, page)).is_ok()
+        });
         // Some end before their handle is dropped, the others after it.
         let start = Instant::now();
         while index % 16 == 0 && !handle.is_finished() {
@@ -724,11 +837,13 @@ fn detached_threads() {
             thread::sleep(POLL);
         }
         drop(handle);
-        must(
-            receiver.recv_timeout(ANSWER_LIMIT) == Ok(index),
-            "detached child did not run",
-        );
+        let Ok((ran, page)) = receiver.recv_timeout(ANSWER_LIMIT) else {
+            fail("detached child did not run");
+        };
+        must(ran == index, "detached child did not run");
+        stacks.insert(page);
     }
+    must(stacks.len() < DETACHED / 2, "detached stacks were not released");
 }
 
 const SCOPES: u32 = 20;
@@ -1303,6 +1418,7 @@ pub extern "C" fn main() -> ! {
     // 6. the allocator's two limits.
     arena();
     println!("STD_ALLOC_ARENA_OK live={LIVE_BLOCKS} cycles={CYCLES}");
+    println!("STD_ALLOC_PIECES_OK {}", many_pieces());
 
     // 7. stderr. One write, so that the line arrives whole or not at all.
     if let Err(e) = io::stderr().write_all(b"STD_STDERR_OK\n") {

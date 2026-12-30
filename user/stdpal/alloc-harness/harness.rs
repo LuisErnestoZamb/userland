@@ -38,6 +38,9 @@ const LOADER_PAGES: usize = 24; // 8 PT_LOAD pages + 16 stack pages (64 KiB)
 const LOADER_VMAS: usize = 4; // three PT_LOADs + one stack VMA
 const SURFACE_VMAS: usize = 2; // D1's conservative live-surface allowance
 const STD_RESERVED_VMAS: usize = LOADER_VMAS + SURFACE_VMAS;
+/// The kernel has no maximum of mappings. A mapping has a page or more, so the
+/// pages always run out before these places.
+const REGIONS: usize = MAX_LIVE_PAGES + STD_RESERVED_VMAS;
 
 /// The pages that the fake's machine has free, the loader's included. The
 /// kernel has no limit for one process but the memory (reemplazo issue #90); so
@@ -128,7 +131,7 @@ struct Snapshot {
 }
 
 struct FakeKernel {
-    regions: [Mapping; MAX_LIVE_VMAS],
+    regions: [Mapping; REGIONS],
     highest: usize,
     live_pages: usize,
     live_vmas: usize,
@@ -147,7 +150,7 @@ struct FakeKernel {
 impl FakeKernel {
     const fn new() -> Self {
         Self {
-            regions: [Mapping::EMPTY; MAX_LIVE_VMAS],
+            regions: [Mapping::EMPTY; REGIONS],
             highest: 0,
             live_pages: 0,
             live_vmas: 0,
@@ -245,7 +248,7 @@ impl FakeKernel {
         (offset + len <= MAX_WINDOW_SPAN).then_some(offset)
     }
 
-    /// `VmaSet::plan` and `reserve` of mmpolicy: free VMA, free memory, then a place in the window.
+    /// `VmaSet::plan` and `reserve` of mmpolicy: free memory, then a place in the window.
     fn mmap(&mut self, requested: usize) -> i64 {
         self.mmap_calls += 1;
         self.last_mmap_request = requested;
@@ -256,9 +259,6 @@ impl FakeKernel {
             Ok(value) => value,
             Err(errno) => return self.refuse(errno),
         };
-        let Some(index) = self.regions.iter().position(|region| !region.live) else {
-            return self.refuse(-12);
-        };
         let Some(new_live_pages) = self.live_pages.checked_add(pages) else {
             return self.refuse(-12);
         };
@@ -268,6 +268,8 @@ impl FakeKernel {
         let Some(offset) = self.lowest_gap(mapped_len) else {
             return self.refuse(-12);
         };
+        let free = self.regions.iter().position(|region| !region.live);
+        let index = free.expect("there are more places than pages");
 
         // SAFETY: the gap is inside the arena; the aligned static arena makes
         // this a valid, page-aligned host pointer.
@@ -629,7 +631,6 @@ fn more_live_pieces_than_mappings() {
     let _serial = serial();
     reset_std();
     const PIECES: usize = 2000;
-    assert!(PIECES > MAX_LIVE_VMAS);
     let sizes = [24, 100, 1, 300, 64];
     let mut held = Vec::new();
     for index in 0..PIECES {
@@ -962,7 +963,7 @@ fn live_page_cap_is_enomem_and_the_arena_uses_every_page() {
 
 /// The arena alone cannot reach the kernel's limit of live mappings.
 #[test]
-fn pages_run_out_before_mappings() {
+fn the_arena_uses_every_page() {
     let _serial = serial();
     reset_std();
     let layout = layout(64, 8);
@@ -972,7 +973,6 @@ fn pages_run_out_before_mappings() {
     }
     let full = snapshot();
     assert_eq!(full.live_pages, MAX_LIVE_PAGES);
-    assert!(full.live_vmas < MAX_LIVE_VMAS);
     assert_eq!(pieces, (MAX_LIVE_PAGES - LOADER_PAGES) * PAGE_SIZE / 64);
     println!("ARENA_FULL pieces={pieces} vmas={}", full.live_vmas);
 }
@@ -1127,7 +1127,7 @@ fn acceptance_fixture_accounting() {
         final_state.cumulative_bytes / PAGE_SIZE
     );
     println!(
-        "CAPS pages={MAX_LIVE_PAGES} mapping_bytes={MAX_MAPPING_BYTES} vmas={MAX_LIVE_VMAS} window_bytes={MAX_WINDOW_SPAN} table_frames={MAX_TABLE_FRAMES_PER_PROCESS} table_frames_required={MAX_TABLE_FRAMES_REQUIRED} table_frame_charge=not_modelled"
+        "CAPS pages={MAX_LIVE_PAGES} mapping_bytes={MAX_MAPPING_BYTES} window_bytes={MAX_WINDOW_SPAN} table_frames={MAX_TABLE_FRAMES_PER_PROCESS} table_frames_required={MAX_TABLE_FRAMES_REQUIRED} table_frame_charge=not_modelled"
     );
 }
 

@@ -67,15 +67,13 @@ pub use std::io;
 /// adds, placed as `mmpolicy::VmaSet` does. No test leaves one behind. Taking the
 /// stack of a running thread is a failure.
 mod memory {
-    use super::{BTreeMap, LazyLock, MAX_LIVE_VMAS, Mutex, State, kernel};
+    use super::{BTreeMap, LazyLock, Mutex, State, kernel};
     use std::alloc::{Layout, alloc_zeroed};
     use std::ops::Range;
 
     pub const PAGE: usize = 4096;
     /// More than any test has mapped at one time, and less than they all map.
     const WINDOW: usize = 8 << 20;
-    /// The program and its first stack.
-    const FIXED_VMAS: usize = 4;
     /// `mmpolicy::MAPPING_GUARD_BYTES`.
     const GUARD: usize = PAGE;
 
@@ -102,9 +100,6 @@ mod memory {
                 return -1; // EINVAL
             }
             let len = (len as usize).next_multiple_of(PAGE);
-            if self.live.len() == MAX_LIVE_VMAS - FIXED_VMAS {
-                return -12; // ENOMEM
-            }
             let mut base = self.start + GUARD;
             for (&other, &other_len) in &self.live {
                 if base + len + GUARD <= other {
@@ -1159,7 +1154,8 @@ fn nothing_is_mapped_below_a_stack() {
     assert_eq!(memory::mappings(), 0, "a stack leaked");
 }
 
-/// Map single pages until `left` mappings are left, and give their addresses.
+/// Map single pages until there are addresses for `left` stacks of `spawn_pal`
+/// only, and give those of the pages.
 fn map_all_but(left: usize) -> Vec<u64> {
     let mut pages = Vec::new();
     loop {
@@ -1168,7 +1164,10 @@ fn map_all_but(left: usize) -> Vec<u64> {
             page => pages.push(page as u64),
         }
     }
-    let kept = pages.len() - left;
+    // A stack has a page for the TLS block and a guard. The last pages, with the
+    // guard of each, give their addresses.
+    let addresses = left * (64 * 1024 + 2 * 4096);
+    let kept = pages.len() - addresses.div_ceil(2 * 4096);
     unmap_pages(&pages.split_off(kept));
     pages
 }
@@ -1342,7 +1341,7 @@ fn a_running_detached_thread_keeps_its_stack_and_its_place() {
     detached_threads_until(-11); // EAGAIN: no memory for a kernel stack
     no_stack_is_left();
     let pages = map_all_but(FEW);
-    detached_threads_until(-12); // ENOMEM: no mapping for the stack
+    detached_threads_until(-12); // ENOMEM: no addresses for the stack
     unmap_pages(&pages);
     no_stack_is_left();
 }

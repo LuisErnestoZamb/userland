@@ -1016,16 +1016,17 @@ pub fn mmap(len: usize) -> Result<core::ptr::NonNull<u8>, i64> {
 
 /// Unmap one complete mapping returned by [`mmap`]. `len` must be the exact
 /// requested length; partial unmapping, splitting, and arbitrary addresses
-/// are rejected. Returns `0` on success or a negative errno.
+/// are rejected. Returns `0` on success or a negative errno; after an error, also
+/// `ENOMEM`, the mapping is still there.
 #[inline]
 pub fn munmap(ptr: core::ptr::NonNull<u8>, len: usize) -> i64 {
     arch::syscall2(NR_MUNMAP, ptr.as_ptr() as u64, len as u64)
 }
 
 /// Map zero-filled anonymous user-RW memory at a power-of-two alignment.
-/// `flags` must be [`MEM_MAP_DEFAULT`]. Alignments above 4096 use a private
-/// padded backing mapping; calling [`munmap`] with the returned pointer and
-/// the original `len` releases the whole backing extent. Errors match `mmap`.
+/// `flags` must be [`MEM_MAP_DEFAULT`]. The mapping is like those of [`mmap`]:
+/// [`munmap`] with the returned pointer and the original `len` releases it.
+/// Errors match `mmap`.
 #[inline]
 pub fn mem_map_aligned(len: usize, align: u64, flags: u64) -> Result<core::ptr::NonNull<u8>, i64> {
     let ret = arch::syscall3(NR_MEM_MAP_ALIGNED, len as u64, align, flags);
