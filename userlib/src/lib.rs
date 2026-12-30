@@ -990,7 +990,7 @@ pub fn tls_upgrade(handle: i64, host: &[u8]) -> i64 {
 /// Map `len` bytes of zeroed, anonymous, user-RW memory. The kernel rounds
 /// the length up to whole pages and chooses a page-aligned address in the
 /// current process's allocation window. `len == 0` is invalid, and more than the
-/// process may still have is `ENOMEM`.
+/// memory that is free for programs is `ENOMEM`.
 ///
 /// This is intentionally not a Linux-compatible `mmap`: there are no hints,
 /// protection flags, file descriptors, or shared mappings yet.
