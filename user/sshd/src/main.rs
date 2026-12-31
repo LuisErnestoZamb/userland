@@ -535,14 +535,17 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
         return Err("exec output exceeds the client's window");
     }
 
+    let encode = if is_failed_read(&command[..command_len], status) {
+        ssh_wire::channel_stderr_payload
+    } else {
+        ssh_wire::channel_data_payload
+    };
     let mut sent = 0usize;
     while sent < out_len {
         let chunk = (out_len - sent)
             .min(client_max_packet as usize)
             .min(DATA_CHUNK);
-        let Some(n) =
-            ssh_wire::channel_data_payload(client_channel, &out[sent..sent + chunk], &mut buf)
-        else {
+        let Some(n) = encode(client_channel, &out[sent..sent + chunk], &mut buf) else {
             return Err("exec output does not fit the channel data packet");
         };
         wire.send(&buf[..n])?;
@@ -589,6 +592,13 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
             _ => return Err("expected CHANNEL_CLOSE"),
         }
     }
+}
+
+/// Is the output the message of an `ls` or a `cat` that failed? That goes to the
+/// client's stderr; the kernel gives no names or bytes with it.
+fn is_failed_read(command: &[u8], status: u32) -> bool {
+    let name = command.trim_ascii().split(|byte| *byte == b' ').next();
+    status != 0 && matches!(name, Some(b"ls" | b"cat"))
 }
 
 /// Run one command. `echo` is answered here; the rest of the list lives in the
