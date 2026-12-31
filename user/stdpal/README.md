@@ -133,7 +133,7 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
 - `Command` with an environment, a working directory, or a stream that is a
-  `File` or an existing pipe, and this program's own `Stdout` or `Stderr` in
+  `File`, and this program's own `Stdout` or `Stderr` in
   another place than its own (`Stdout` is place 1, `Stderr` place 2): these are
   `Unsupported`. `process::id` panics, because no system call gives it;
 - a read or a write that waits for a pipe for more than 60 s: it is `TimedOut`,

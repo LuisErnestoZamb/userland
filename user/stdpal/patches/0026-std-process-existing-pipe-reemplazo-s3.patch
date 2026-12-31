@@ -1,0 +1,22 @@
+diff --git a/library/std/src/sys/process/reemplazo.rs b/library/std/src/sys/process/reemplazo.rs
+--- a/library/std/src/sys/process/reemplazo.rs
++++ b/library/std/src/sys/process/reemplazo.rs
+@@ -73,7 +73,6 @@
+     ParentStderr,
+     #[allow(dead_code)] // The next two are only for the Debug impl: spawn refuses them
+     InheritFile(File),
+-    #[allow(dead_code)]
+     InheritPipe(ChildPipe),
+ }
+ 
+@@ -98,6 +97,10 @@
+             Stdio::ParentStdout if place == 1 => REQUEST_INHERIT,
+             Stdio::ParentStderr if place == 2 => REQUEST_INHERIT,
+             Stdio::Null => REQUEST_NULL,
++            // A pipe that this process already has (issue #78, S3): the child gets
++            // its own end, and this process keeps the one it has, so nothing here
++            // is closed. The kernel refuses an end that is not the child's kind.
++            Stdio::InheritPipe(pipe) => pipe.fd(),
+             Stdio::MakePipe => {
+                 let (reader, writer) = pipe()?;
+                 let (ours, theirs) = if is_input { (writer, reader) } else { (reader, writer) };

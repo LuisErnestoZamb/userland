@@ -1350,6 +1350,22 @@ fn output() -> usize {
     both.stdout.len() + both.stderr.len()
 }
 
+/// A pipe that the parent already has is a child's stdin (issue #78, S3): the
+/// child reads what the parent wrote into it, and ends when the parent closes it.
+fn existing_pipe() {
+    let (reader, mut writer) =
+        std::io::pipe().unwrap_or_else(|e| fail(&format!("existing pipe: {e}")));
+    let mut copy = rt_command(&["copy"]);
+    copy.stdin(reader);
+    copy.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = started(copy);
+    if let Err(e) = writer.write_all(b"through a pipe the parent has") {
+        fail(&format!("existing pipe: write: {e}"));
+    }
+    drop(writer);
+    copied("existing pipe", child.wait_with_output(), "through a pipe the parent has");
+}
+
 /// The short arguments of `std-rt`'s case `many`, the same number as there.
 const MANY: usize = 500;
 /// The bytes of arguments that the kernel takes for that case, with the NUL after
@@ -1561,6 +1577,10 @@ pub extern "C" fn main() -> ! {
     // 16. what a child prints, taken by `Command::output`.
     let bytes = output();
     println!("STD_OUTPUT_OK bytes={bytes}");
+
+    // 16b. a pipe the parent already has, as the child's stdin.
+    existing_pipe();
+    println!("STD_EXISTING_PIPE_OK");
 
     // 17. as many arguments as fit.
     let count = many_arguments();

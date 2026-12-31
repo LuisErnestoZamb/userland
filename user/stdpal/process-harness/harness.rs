@@ -523,13 +523,7 @@ fn other_streams_are_unsupported() {
     let _guard = fresh();
     let set: [fn(&mut Command, Stdio); 3] = [Command::stdin, Command::stdout, Command::stderr];
     for (place, last) in set.into_iter().enumerate() {
-        let (reader, _writer) = sys::pipe::pipe().unwrap();
-        for stream in [
-            Stdio::ParentStdout,
-            Stdio::ParentStderr,
-            Stdio::InheritFile(sys::fs::File),
-            Stdio::InheritPipe(reader),
-        ] {
+        for stream in [Stdio::ParentStdout, Stdio::ParentStderr, Stdio::InheritFile(sys::fs::File)] {
             // Its own output and error go to the same place of the child.
             if matches!((place, &stream), (1, Stdio::ParentStdout) | (2, Stdio::ParentStderr)) {
                 continue;
@@ -546,6 +540,19 @@ fn other_streams_are_unsupported() {
     }
     assert!(kernel(|k| k.spawned.is_empty()), "the kernel was asked");
     assert_eq!(kernel(|k| k.open_ends()), 0);
+}
+
+#[test]
+fn an_existing_pipe_is_the_childs_end_in_its_place() {
+    let _guard = fresh();
+    prepare(0, 0, []);
+    let (reader, _writer) = sys::pipe::pipe().unwrap();
+    let value = reader.fd();
+    let mut command = command(&[]);
+    command.stdin(Stdio::InheritPipe(reader));
+    let (_process, _pipes) = command.spawn(Stdio::Inherit, true).unwrap();
+    thread::yield_now();
+    assert_eq!(kernel(|k| *k.maps.last().unwrap()), [value, 0, 0]);
 }
 
 #[test]
