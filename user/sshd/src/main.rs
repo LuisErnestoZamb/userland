@@ -920,9 +920,9 @@ fn serve(
     session(&tcp, host_seed, client_key, last_failure)
 }
 
-/// Open, bind and listen on this process's one server socket. Every
-/// failure is fatal for the service: a listener that half-came-up cannot
-/// serve, and a silent retry would hide the broken syscall.
+/// Open the service's listener. Every failure is fatal for the service: a
+/// listener that half-came-up cannot serve, and a silent retry would hide the
+/// broken syscall.
 fn listen_once() -> i64 {
     let handle = sys::sock_open();
     if handle < 0 {
@@ -964,45 +964,36 @@ pub extern "C" fn main() -> ! {
         announce_host_key(&host_seed);
     }
 
-    // One listener lifetime per connection. `sock_accept` hands back the
-    // listener handle and `sock_close2` retires that handle's slot (it
-    // clears `used` and bumps the generation), so the handle is dead after
-    // a session: re-arming it would fail and exit. Re-opening instead gives
-    // the next connection a fresh, owned listener.
-    let mut announced = false;
+    // One listener for as long as the service runs: each accepted connection has
+    // a handle of its own, and the next ones wait while it is served.
+    let listener = listen_once();
+    say(b"SSHD_LISTEN_OK\n");
     // Told to the next client before it authenticates.
     let mut last_failure = None;
+    let mut told_no_memory = false;
     loop {
-        let handle = listen_once();
-        if !announced {
-            say(b"SSHD_LISTEN_OK\n");
-            announced = true;
-        }
         let conn = loop {
-            let conn = sys::sock_accept(handle);
-            if conn >= 0 {
-                break Some(conn);
-            }
-            // The peer reset or timed out before the accept: this listener is
-            // dead, a new one is not.
-            if conn == sys::EINVAL {
-                break None;
-            }
-            // Only EAGAIN is "no connection yet". Anything else means the
-            // handle is no longer valid, and spinning on it would serve
-            // nobody while reporting healthy.
-            if conn != sys::EAGAIN {
-                say(b"SSHD_ACCEPT_FAIL\n");
-                sys::exit(8);
+            let conn = sys::sock_accept(listener);
+            match conn {
+                0.. => break conn,
+                sys::EAGAIN => {}
+                // The connection waits until other programs give memory back.
+                sys::ENOMEM => {
+                    if !told_no_memory {
+                        say(b"sshd: no memory to accept a connection, trying again\n");
+                        told_no_memory = true;
+                    }
+                }
+                // Anything else means the handle is no longer valid, and
+                // spinning on it would serve nobody while reporting healthy.
+                _ => {
+                    say(b"SSHD_ACCEPT_FAIL\n");
+                    sys::exit(8);
+                }
             }
             sys::yield_now();
         };
-        let Some(conn) = conn else {
-            say(b"sshd: peer gone before accept, listening again\n");
-            sys::sock_close2(handle);
-            sys::yield_now();
-            continue;
-        };
+        told_no_memory = false;
         say(b"SSHD_ACCEPT_OK\n");
         if !have_keys {
             // Fail closed: the listener and the accept are proven, but a

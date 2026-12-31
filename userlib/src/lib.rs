@@ -102,12 +102,12 @@ pub const NR_WAIT_ANY: u64 = 59;
 pub const NR_PIPE_CREATE: u64 = 60;
 /// Fixed size of one ring-3 keyboard/mouse event record.
 pub const EVENT_RECORD_LEN: usize = 16;
-// Socket syscalls for server mode (ABI 67–72, renumbered to avoid spawn_path 61) — one handle per process.
-/// `sock_bind(handle, ip, port) -> 0 | EAGAIN` (67).
+// Socket syscalls for server mode (ABI 67–73, renumbered to avoid spawn_path 61).
+/// `sock_bind(handle, ip, port) -> 0` (67).
 pub const NR_SOCK_BIND: u64 = 67;
 /// `sock_listen(handle, backlog) -> 0` (68).
 pub const NR_SOCK_LISTEN: u64 = 68;
-/// `sock_accept(handle) -> fd` (69).
+/// `sock_accept(handle) -> fd` (69) — a new handle for each connection.
 pub const NR_SOCK_ACCEPT: u64 = 69;
 /// `sock_send2(fd, buf, len) -> bytes` (70) — server-mode send.
 pub const NR_SOCK_SEND2: u64 = 70;
@@ -115,8 +115,8 @@ pub const NR_SOCK_SEND2: u64 = 70;
 pub const NR_SOCK_RECV2: u64 = 71;
 /// `sock_close2(fd) -> 0` (72) — server-mode close.
 pub const NR_SOCK_CLOSE2: u64 = 72;
-/// `sock_open() -> fd` (73) — allocate this process's server-mode listening
-/// socket (the handle to pass to `sock_bind`). One listener per process.
+/// `sock_open() -> fd` (73) — make a listener (the handle to pass to
+/// `sock_bind`). A process can have several.
 pub const NR_SOCK_OPEN: u64 = 73;
 /// `clip_set(buf, len) -> 0` (74) — replace the global clipboard selection.
 /// Any process may call it (operator decision, issue #14): no owner, no EPERM.
@@ -705,16 +705,17 @@ pub fn sock_close(handle: i64) -> i64 {
     arch::syscall1(NR_SOCK_CLOSE, handle as u64)
 }
 
-/// Allocate this process's server-mode listening socket (`73`) and return its
-/// opaque handle, without binding. Pass it to [`sock_bind`], then
-/// [`sock_listen`]. One listener per process; negative errno on refusal.
+/// Make a listener (`73`) and return its opaque handle, without binding. Pass it
+/// to [`sock_bind`], then [`sock_listen`]. A process can have as many as there is
+/// memory for (`-12` `ENOMEM`); `-13` `EPERM` when this boot has no server sockets.
 #[inline]
 pub fn sock_open() -> i64 {
     arch::syscall0(NR_SOCK_OPEN)
 }
 
-/// Bind a server-mode socket to an IP and port. `0` on success, negative errno.
-/// Returns `-11` `EAGAIN` if the socket is in use.
+/// Bind a listener to an IP and port. `0` on success, negative errno: `-1`
+/// `EINVAL` if somebody listens on the port or the listener has one, `-12`
+/// `ENOMEM`, `-13` `EPERM` for a bad handle or a port of the SSH service.
 #[inline]
 pub fn sock_bind(handle: i64, ip: &[u8], port: u16) -> i64 {
     arch::syscall4(
@@ -726,16 +727,17 @@ pub fn sock_bind(handle: i64, ip: &[u8], port: u16) -> i64 {
     )
 }
 
-/// Mark a bound socket as listening for connections. `0` on success, negative errno.
+/// Let `backlog` connections wait besides the next one that is accepted. `0` on
+/// success, negative errno (`-12` `ENOMEM`: there is no memory for so many).
 #[inline]
 pub fn sock_listen(handle: i64, backlog: u64) -> i64 {
     arch::syscall2(NR_SOCK_LISTEN, handle as u64, backlog)
 }
 
-/// Accept ONE pending connection on a listening socket. Returns a new socket handle on
-/// success, or negative errno (`-11` `EAGAIN` if no connection pending, `-1` `EINVAL` if the
-/// peer reset or timed out first: close the handle and open another, `-13` `EPERM` if the
-/// handle is invalid).
+/// Accept ONE pending connection of a listener, which goes on listening. Returns a new
+/// socket handle on success, or negative errno (`-11` `EAGAIN` if no connection pending,
+/// `-12` `ENOMEM` if there is no memory to accept it now: it goes on waiting, `-13` `EPERM`
+/// if the handle is no listener with a port).
 #[inline]
 pub fn sock_accept(handle: i64) -> i64 {
     arch::syscall1(NR_SOCK_ACCEPT, handle as u64)
@@ -765,7 +767,8 @@ pub fn sock_recv2(handle: i64, buf: &mut [u8]) -> i64 {
     )
 }
 
-/// Close a server-mode socket handle. `0` on success, `-1` `EINVAL` if handle invalid.
+/// Close an accepted connection, or a listener; what that one accepted goes on. `0` on
+/// success, `-1` `EINVAL` if handle invalid.
 #[inline]
 pub fn sock_close2(handle: i64) -> i64 {
     arch::syscall1(NR_SOCK_CLOSE2, handle as u64)
