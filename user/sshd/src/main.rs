@@ -35,7 +35,7 @@ core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 mod crypto;
 
 /// The port the server listens on.
-const LISTEN_PORT: u16 = 2222;
+const LISTEN_PORT: u16 = 22;
 /// Per-receive budget inside a session: a person may be typing a passphrase.
 const STEP_DEADLINE_MS: i64 = 10_000;
 /// Absolute budget for a whole session (banner → close).
