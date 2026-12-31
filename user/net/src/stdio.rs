@@ -166,8 +166,13 @@ fn finish(pid: i64, output: u64, head: &[u8]) {
         b"stdio: the child's output differs",
     );
     close(output, b"stdio: close the output");
+    reap(pid as u32);
+}
+
+/// Wait for the child to end, and check its exit code.
+fn reap(pid: u32) {
     for _ in 0..MAX_POLLS {
-        match sys::waitpid(pid as u32, 0) {
+        match sys::waitpid(pid, 0) {
             sys::EBUSY => {
                 let _ = sys::yield_now();
             }
@@ -175,6 +180,22 @@ fn finish(pid: i64, output: u64, head: &[u8]) {
         }
     }
     die(b"stdio: the child did not end");
+}
+
+/// One end with three owners: the parent and two children that get it as their
+/// input. Its writer is closed, so each child reads nothing and ends (the kernel
+/// gives an end to as many owners as memory allows, issue #78).
+fn three_owners(argv: &[u8]) {
+    let quiet = Pipe::new();
+    close(quiet.write, b"stdio: close the quiet writer");
+    let stdio = [Stdio::Pipe(quiet.read), Stdio::Null, Stdio::Null];
+    let first = sys::spawn_with_stdio(IMAGE_PATH, argv, stdio);
+    expect(first > 0, b"stdio: the first child of an end");
+    let second = sys::spawn_with_stdio(IMAGE_PATH, argv, stdio);
+    expect(second > 0, b"stdio: a third owner of an end");
+    close(quiet.read, b"stdio: close the quiet reader");
+    reap(first as u32);
+    reap(second as u32);
 }
 
 /// Maps that make no process.
@@ -231,10 +252,6 @@ pub fn prove() {
     ];
     let pid = sys::spawn_with_stdio(IMAGE_PATH, &argv, stdio);
     expect(pid > 0, b"stdio: spawn");
-    expect(
-        sys::spawn_with_stdio(IMAGE_PATH, &argv, stdio) == sys::EBUSY,
-        b"stdio: an end with three owners",
-    );
     close(input.read, b"stdio: close the child's input");
     close(output.write, b"stdio: close the child's output");
     // Nobody else writes to it, although the child lives.
@@ -246,6 +263,7 @@ pub fn prove() {
     write_all(INPUT, |bytes| sys::fs_write(input.write as i64, bytes));
     close(input.write, b"stdio: end the input");
     finish(pid, output.read, INPUT);
+    three_owners(&argv);
 
     // Without an input, and with the error thrown away.
     let output = Pipe::new();
