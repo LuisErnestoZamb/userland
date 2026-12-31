@@ -1,0 +1,32 @@
+diff --git a/library/std/src/sys/process/reemplazo.rs b/library/std/src/sys/process/reemplazo.rs
+--- a/library/std/src/sys/process/reemplazo.rs
++++ b/library/std/src/sys/process/reemplazo.rs
+@@ -89,9 +89,14 @@
+ }
+ 
+ impl Stream {
+-    fn new(asked: &Stdio, is_input: bool) -> io::Result<Stream> {
++    /// `place` is the child's descriptor for it: 0, 1 or 2.
++    fn new(asked: &Stdio, is_input: bool, place: usize) -> io::Result<Stream> {
+         let value = match asked {
+             Stdio::Inherit => REQUEST_INHERIT,
++            // This program's own output, or error output, in the same place: the
++            // kernel gives the child what the caller has there (`REQUEST_INHERIT`).
++            Stdio::ParentStdout if place == 1 => REQUEST_INHERIT,
++            Stdio::ParentStderr if place == 2 => REQUEST_INHERIT,
+             Stdio::Null => REQUEST_NULL,
+             Stdio::MakePipe => {
+                 let (reader, writer) = pipe()?;
+@@ -177,9 +182,9 @@
+         }
+         let argv = self.argv()?;
+         let default_stdin = if needs_stdin { &default } else { &Stdio::Null };
+-        let stdin = Stream::new(self.stdin.as_ref().unwrap_or(default_stdin), true)?;
+-        let stdout = Stream::new(self.stdout.as_ref().unwrap_or(&default), false)?;
+-        let stderr = Stream::new(self.stderr.as_ref().unwrap_or(&default), false)?;
++        let stdin = Stream::new(self.stdin.as_ref().unwrap_or(default_stdin), true, 0)?;
++        let stdout = Stream::new(self.stdout.as_ref().unwrap_or(&default), false, 1)?;
++        let stderr = Stream::new(self.stderr.as_ref().unwrap_or(&default), false, 2)?;
+         let map = [stdin.value, stdout.value, stderr.value];
+         let path = self.program.as_encoded_bytes();
+         // SAFETY: three live buffers with their exact lengths, which the kernel

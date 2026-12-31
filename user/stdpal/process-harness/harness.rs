@@ -530,6 +530,10 @@ fn other_streams_are_unsupported() {
             Stdio::InheritFile(sys::fs::File),
             Stdio::InheritPipe(reader),
         ] {
+            // Its own output and error go to the same place of the child.
+            if matches!((place, &stream), (1, Stdio::ParentStdout) | (2, Stdio::ParentStderr)) {
+                continue;
+            }
             let mut command = command(&[]);
             // The pipes that were made for the streams before it are closed.
             for before in &set[..place] {
@@ -542,6 +546,18 @@ fn other_streams_are_unsupported() {
     }
     assert!(kernel(|k| k.spawned.is_empty()), "the kernel was asked");
     assert_eq!(kernel(|k| k.open_ends()), 0);
+}
+
+#[test]
+fn a_program_gives_its_own_output_to_the_child_in_the_same_place() {
+    let _guard = fresh();
+    prepare(0, 0, []);
+    let mut command = command(&[]);
+    command.stdout(Stdio::ParentStdout);
+    command.stderr(Stdio::ParentStderr);
+    let (_process, _pipes) = command.spawn(Stdio::Inherit, true).unwrap();
+    thread::yield_now();
+    assert_eq!(kernel(|k| *k.maps.last().unwrap()), [0, 0, 0]);
 }
 
 #[test]

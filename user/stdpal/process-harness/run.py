@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile and prove the exact generated process backend (patches 0018,
-0021, 0023 and 0024).
+0021, 0023, 0024 and 0025).
 
 Run from user/stdpal/ with:
 
@@ -28,7 +28,7 @@ OUT = STDPAL / "target" / "process-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 BACKEND = SYS / "process/reemplazo.rs"
 TOOLCHAIN = "nightly-2026-11-20"
-TESTS = 21
+TESTS = 22
 
 # Name, text of the backend, its replacement, and the test that must fail.
 MUTATIONS = [

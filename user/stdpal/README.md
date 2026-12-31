@@ -133,10 +133,9 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
 - `Command` with an environment, a working directory, or a stream that is a
-  `File`, an existing pipe or this program's own `Stdout`: all are
+  `File` or an existing pipe, and this program's own `Stdout` or `Stderr` in
+  another place than its own (`Stdout` is place 1, `Stderr` place 2): these are
   `Unsupported`. `process::id` panics, because no system call gives it;
-- two children at once that inherit the same pipe from this program: the kernel
-  refuses the second with `EBUSY`;
 - a read or a write that waits for a pipe for more than 60 s: it is `TimedOut`,
   also when the other end is only slow. So `output` of a child that
   prints nothing for that long is an error, and the child is killed (`0022`);
