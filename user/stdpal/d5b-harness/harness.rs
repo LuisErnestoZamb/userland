@@ -63,11 +63,22 @@ fn fresh() -> MutexGuard<'static, ()> {
     guard
 }
 
+/// # Safety
+///
+/// `address` and `length` name a live buffer of the harness, which holds
+/// the whole of it for `'a`.
 unsafe fn bytes<'a>(address: u64, length: u64) -> &'a [u8] {
+    // SAFETY: the caller's contract above: the range is a live buffer of this
+    // harness for `'a`, and nothing else writes it meanwhile.
     unsafe { std::slice::from_raw_parts(address as *const u8, length as usize) }
 }
 
+/// # Safety
+///
+/// As `bytes`, and nothing else reads or writes the range for `'a`.
 unsafe fn bytes_mut<'a>(address: u64, length: u64) -> &'a mut [u8] {
+    // SAFETY: the caller's contract above: an exclusive live buffer of this
+    // harness for `'a`.
     unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length as usize) }
 }
 

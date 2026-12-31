@@ -461,6 +461,8 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
                     stack_top: a3,
                 },
             );
+            // SAFETY: `a1` is the entry the test passed to `thread_create`, a
+            // function of exactly this signature; a `usize` has its size.
             let entry: extern "C" fn(usize) = unsafe { std::mem::transmute(a1 as usize) };
             let arg = a2;
             let spawned = std::thread::Builder::new().spawn(move || {
@@ -559,6 +561,7 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
             let deadline = if a3 == 0 { None } else { Some(fake.now_ns().saturating_add(a3)) };
             // Read-then-park under the same lock `futex_wake` takes, so a
             // wake can never slip between the value check and the park.
+            // SAFETY: `a1` is the address of a live futex word the test owns.
             if unsafe { word_at(a1) }.load(Ordering::Relaxed) != expected {
                 return 0; // the fast path: the value already changed
             }
@@ -571,6 +574,7 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, 
             let flag = Arc::new(AtomicBool::new(false));
             fake.waiters.push((a1, flag.clone()));
             let result = loop {
+                // SAFETY: as above: the word is live while the wait lasts.
                 if flag.load(Ordering::Relaxed)
                     || unsafe { word_at(a1) }.load(Ordering::Relaxed) != expected
                 {
@@ -817,6 +821,8 @@ fn thread_create_contract_rejects_malformed_arguments_and_is_eagain_without_memo
         )
     };
     assert_eq!(zero_tls, -1, "a zero tls must be EINVAL");
+    // SAFETY: the kernel checks the stack before it touches memory and refuses
+    // a misaligned one with an errno; the test expects that refusal.
     let misaligned_stack = unsafe {
         reemplazo_syscall4(
             NR_THREAD_CREATE,

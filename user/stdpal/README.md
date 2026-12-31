@@ -140,6 +140,12 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   also when the other end is only slow. So `output` of a child that
   prints nothing for that long is an error, and the child is killed (`0022`);
 - `try_clone` of an end of a pipe;
+- at most 256 thread-local keys (`MAX_KEYS`, the table in each thread's TLS
+  block, fixed by the kernel's TLS address). The first use of the 257th key
+  aborts the process with `out of TLS keys`; keys are never reused. Lifting it
+  needs a bigger table at the address the kernel publishes (S4 audit, issue #78);
+- a thread's destructors run in at most 5 rounds (`MAX_DTOR_ROUNDS`): a value a
+  destructor sets again after the last round is not destroyed;
 - `std::net`, which has no backend here;
 - many allocations over 96 KiB, or threads, at one time: each takes a mapping of
   its own, and a process has 38. For threads there is no other number, only the

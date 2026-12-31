@@ -1,0 +1,13 @@
+diff --git a/library/std/src/sys/exit.rs b/library/std/src/sys/exit.rs
+--- a/library/std/src/sys/exit.rs
++++ b/library/std/src/sys/exit.rs
+@@ -150,6 +150,9 @@
+             // registered `thread_local!` destructors (the guard's CLEANUP
+             // key fires `rt::thread_cleanup` after them) before the kernel
+             // tears the address space down.
++            // SAFETY: the walk reads only this thread's table, which only this
++            // thread reaches through its own `FS` base, so no other thread reads
++            // it while the walk runs (`run_dtors`'s `# Safety` contract).
+             unsafe { crate::sys::thread_local::key::run_dtors() };
+             // Exit through the kernel (`docs/syscall-abi.md` row 1): the
+             // status rides in rdi and the kernel never returns. `NR_EXIT`
