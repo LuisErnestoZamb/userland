@@ -135,7 +135,7 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   refuses the second with `EBUSY`;
 - a read or a write that waits for a pipe for more than 60 s: it is `TimedOut`,
   also when the other end is only slow. So `output` of a child that
-  prints nothing for that long is an error, and the child goes on;
+  prints nothing for that long is an error, and the child is killed (`0022`);
 - `try_clone` of an end of a pipe;
 - `std::net`, which has no backend here;
 - many allocations over 96 KiB: each takes a mapping of its own, and the

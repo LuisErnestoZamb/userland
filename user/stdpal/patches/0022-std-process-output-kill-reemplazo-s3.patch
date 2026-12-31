@@ -1,0 +1,25 @@
+diff --git a/library/std/src/sys/process/reemplazo.rs b/library/std/src/sys/process/reemplazo.rs
+--- a/library/std/src/sys/process/reemplazo.rs
++++ b/library/std/src/sys/process/reemplazo.rs
+@@ -242,13 +242,18 @@
+ }
+ 
+ /// Start it, take all that it prints, and wait for its end. If it prints nothing
+-/// for the limit of `until_ready`, that is `TimedOut`: the child goes on, as after
+-/// any other error of a read, and what it prints later has no reader.
++/// for the limit of `until_ready`, that is `TimedOut`, and the child is killed:
++/// nothing would read what it prints later, and it must not outlive the caller.
+ pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+     let (mut process, pipes) = cmd.spawn(Stdio::MakePipe, false)?;
+     drop(pipes.stdin);
+     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+-    read_both((pipes.stdout, &mut stdout), (pipes.stderr, &mut stderr))?;
++    if let Err(error) = read_both((pipes.stdout, &mut stdout), (pipes.stderr, &mut stderr)) {
++        // The error is the one to report: a failed kill or wait is not a second one.
++        let _ = process.kill();
++        let _ = process.wait();
++        return Err(error);
++    }
+     Ok((process.wait()?, stdout, stderr))
+ }
+ 
