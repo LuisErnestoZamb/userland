@@ -169,6 +169,35 @@ fn finish(pid: i64, output: u64, head: &[u8]) {
     reap(pid as u32);
 }
 
+/// Two children write to the same pipe, and the parent reads both answers
+/// (issue #78): each child's output is `EMPTY` then `LAST`, in whatever order
+/// the scheduler gives them, so the proof counts them rather than order them.
+fn two_children_one_pipe(argv: &[u8]) {
+    let output = Pipe::new();
+    let stdio = [Stdio::Null, Stdio::Pipe(output.write), Stdio::Null];
+    let first = sys::spawn_with_stdio(IMAGE_PATH, argv, stdio);
+    expect(first > 0, b"stdio: the first child of a shared pipe");
+    let second = sys::spawn_with_stdio(IMAGE_PATH, argv, stdio);
+    expect(second > 0, b"stdio: the second child of a shared pipe");
+    close(output.write, b"stdio: close the shared writer");
+
+    let mut buf = [0u8; CAP];
+    let len = read_all(&mut buf, |buf| sys::fs_read(output.read as i64, buf));
+    close(output.read, b"stdio: close the shared reader");
+    let count = |part: &[u8]| {
+        buf[..len]
+            .windows(part.len())
+            .filter(|w| *w == part)
+            .count()
+    };
+    expect(
+        count(EMPTY) == 2 && count(LAST) == 2 && len == 2 * (EMPTY.len() + LAST.len()),
+        b"stdio: the children's answers differ",
+    );
+    reap(first as u32);
+    reap(second as u32);
+}
+
 /// Wait for the child to end, and check its exit code.
 fn reap(pid: u32) {
     for _ in 0..MAX_POLLS {
@@ -264,6 +293,7 @@ pub fn prove() {
     close(input.write, b"stdio: end the input");
     finish(pid, output.read, INPUT);
     three_owners(&argv);
+    two_children_one_pipe(&argv);
 
     // Without an input, and with the error thrown away.
     let output = Pipe::new();
