@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile and prove the exact generated process backend (patches 0018,
-0021 and 0023).
+0021, 0023 and 0024).
 
 Run from user/stdpal/ with:
 
@@ -59,6 +59,9 @@ MUTATIONS = [
      "    read_both((pipes.stdout, &mut stdout), (None, &mut Vec::new()))?;\n"
      "    read_both((None, &mut Vec::new()), (pipes.stderr, &mut stderr))?;",
      "output_takes_both_streams_in_any_order"),
+    ("a_silent_child_is_not_killed",
+     "        let _ = process.kill();\n", "",
+     "a_slow_child_has_time_and_a_silent_one_is_an_error"),
     ("kill_is_forgotten",
      "            self.killed = true;\n", "",
      "a_killed_child_did_not_succeed"),

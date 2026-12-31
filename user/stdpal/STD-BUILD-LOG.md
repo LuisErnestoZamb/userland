@@ -32,6 +32,7 @@ cargo -Zjson-target-spec build --release \
 | S3 (processes) | 0 → **0** | patch `0018`; proved by `process-harness/`, and run by `std-smoke` | — |
 | S3 (pipes) | 0 → **0** | patch `0019`; proved by `pipe-harness/`, and run by `std-smoke` | — |
 | S3 (streams over a pipe) | 0 → **0** | patch `0020`; proved by `pipe-harness/`, and run by `std-smoke` | — |
+| S3 (`output` kills a silent child) | 0 → **0** | patch `0022`; proved by `process-harness/`, `a_silent_child_is_not_killed` mutation |
 | S3 (`output` and piped streams) | 0 → **0** | patch `0021`; proved by `process-harness/`, `pipe-harness/` and `stdio-harness/`, and run by `std-smoke` | — |
 | Arguments without a count (issue #91) | 0 → **0** | patch `0022`; proved by `process-harness/` and `d5b-harness/`, and run by `std-smoke` | — |
 

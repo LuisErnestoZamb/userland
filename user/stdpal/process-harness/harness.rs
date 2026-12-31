@@ -385,8 +385,9 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, _a4:
                 return errno;
             }
             match k.children.get_mut(&(a1 as u32)) {
-                // It ends a little later, with the status 0.
-                Some(child) if child.left > 0 => {
+                // A live child (`spawn.rs`'s `terminate`) ends a little later, with
+                // the status 0, whatever it was waiting for.
+                Some(child) if child.left > 0 || !child.steps.is_empty() => {
                     child.steps.clear();
                     (child.left, child.code) = (1, 0);
                     0
@@ -696,8 +697,10 @@ fn a_slow_child_has_time_and_a_silent_one_is_an_error() {
     prepare(0, 0, [until(10_000)]);
     let error = output(&mut command(&[])).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert_eq!(kernel(|k| k.clock) - start, Duration::from_secs(60));
-    assert_eq!(kernel(|k| (k.open_ends(), k.kills)), (0, 0));
+    // The limit is 60 s; the kill then waits for the end in polls of a second or two.
+    let spent = kernel(|k| k.clock) - start;
+    assert!((Duration::from_secs(60)..=Duration::from_secs(62)).contains(&spent), "{spent:?}");
+    assert_eq!(kernel(|k| (k.open_ends(), k.kills)), (0, 1));
 }
 
 #[test]
