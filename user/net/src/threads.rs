@@ -328,6 +328,66 @@ fn prove_two_threads_share_a_table() {
     sys::write_str("USER_THREADS_TALLY_OK\n");
     prove_two_threads_share_a_file();
     sys::write_str("USER_THREADS_FILE_OK\n");
+    prove_a_disk_wait_lets_a_sibling_run();
+    sys::write_str("USER_THREADS_DISK_OK\n");
+}
+
+/// Issue #88, disk: a file that is not in memory is loaded from the disk by the
+/// first read. While that read waits, a sibling thread keeps counting, so the
+/// count must move during the read.
+const COLD_PATH: &[u8] = b"/COLD.DAT";
+const COLD_BYTES: usize = 16 * 1024;
+static SPIN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPIN_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn spinner(_: u64) -> ! {
+    while !SPIN_STOP.load(core::sync::atomic::Ordering::SeqCst) {
+        SPIN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+fn prove_a_disk_wait_lets_a_sibling_run() {
+    let made = sys::fs_open(COLD_PATH, sys::O_RDWR | sys::O_CREAT | sys::O_TRUNC);
+    expect(made > 0, b"cold file create");
+    let block = [0x5au8; RECORD_BYTES * 16];
+    for _ in 0..(COLD_BYTES / block.len()) {
+        expect(
+            sys::fs_write(made, &block) == block.len() as i64,
+            b"cold file write",
+        );
+    }
+    expect(sys::fs_close(made) == 0, b"cold file close");
+
+    let stack = new_stack();
+    let tid = stack.start(spinner, 0);
+    expect(tid > 0, b"spinner refused");
+
+    let fd = sys::fs_open(COLD_PATH, sys::O_RDONLY);
+    expect(fd > 0, b"cold file reopen");
+    let before = SPIN.load(core::sync::atomic::Ordering::SeqCst);
+    let mut back = [0u8; RECORD_BYTES * 16];
+    let mut total = 0usize;
+    while total < COLD_BYTES {
+        let n = sys::fs_read(fd, &mut back);
+        expect(n > 0, b"cold file read");
+        total += n as usize;
+    }
+    let after = SPIN.load(core::sync::atomic::Ordering::SeqCst);
+    expect(
+        after > before,
+        b"the sibling did not run during the disk read",
+    );
+    expect(sys::fs_close(fd) == 0, b"cold file close after read");
+
+    SPIN_STOP.store(true, core::sync::atomic::Ordering::SeqCst);
+    let mut code = -1i64;
+    expect(
+        sys::thread_join(tid as u32, &mut code) == 0 && code == 0,
+        b"spinner join",
+    );
+    expect(stack.release() == 0, b"spinner stack unmap");
+    expect(sys::fs_unlink(COLD_PATH) == 0, b"cold file unlink");
 }
 
 /// Issue #88, files: two threads of one program write their own records into
