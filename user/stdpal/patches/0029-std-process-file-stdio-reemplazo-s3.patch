@@ -1,0 +1,54 @@
+diff --git a/library/std/src/sys/fs/reemplazo.rs b/library/std/src/sys/fs/reemplazo.rs
+--- a/library/std/src/sys/fs/reemplazo.rs
++++ b/library/std/src/sys/fs/reemplazo.rs
+@@ -235,6 +235,11 @@
+ }
+ 
+ impl File {
++    /// The descriptor, for the map of `spawn_stdio`. It stays this value's.
++    pub(crate) fn fd(&self) -> u64 {
++        self.fd
++    }
++
+     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
+         File::open_flags(path, opts.flags()?)
+     }
+diff --git a/library/std/src/sys/process/reemplazo.rs b/library/std/src/sys/process/reemplazo.rs
+--- a/library/std/src/sys/process/reemplazo.rs
++++ b/library/std/src/sys/process/reemplazo.rs
+@@ -5,11 +5,11 @@
+ //!
+ //! - the kernel puts the arguments in the child's stack. When they do not fit it
+ //!   starts nothing, and that is `ArgumentListTooLong`. There is no limit here;
+-//! - a standard stream is inherited, nothing, or a new pipe to this process. A
+-//!   file, a pipe that exists already and this process's own `Stdout` or `Stderr`
+-//!   cannot be one;
+-//! - an inherited stream that is a pipe has room for one child at a time: while
+-//!   that one runs, the kernel refuses the next with `EBUSY`;
++//! - a standard stream is inherited, nothing, a pipe or a file. This process's own
++//!   `Stdout` and `Stderr` can only be the same stream of the child;
++//! - a file is shared with the child and not opened again: both have one position,
++//!   as on Unix. One that is not open for what the stream does is
++//!   `PermissionDenied`;
+ //! - there is no environment and no working directory to change.
+ //!
+ //! The exit status and the errno come back in the same register. A program made
+@@ -71,7 +71,6 @@
+     MakePipe,
+     ParentStdout,
+     ParentStderr,
+-    #[allow(dead_code)] // The next two are only for the Debug impl: spawn refuses them
+     InheritFile(File),
+     InheritPipe(ChildPipe),
+ }
+@@ -101,6 +100,10 @@
+             // its own end, and this process keeps the one it has, so nothing here
+             // is closed. The kernel refuses an end that is not the child's kind.
+             Stdio::InheritPipe(pipe) => pipe.fd(),
++            // The child shares this open file, with its position (issue #78, S3).
++            // Its descriptor is its own, so this one stays open until `Command` is
++            // dropped, and the next child of the same `Command` goes on after it.
++            Stdio::InheritFile(file) => file.fd(),
+             Stdio::MakePipe => {
+                 let (reader, writer) = pipe()?;
+                 let (ours, theirs) = if is_input { (writer, reader) } else { (reader, writer) };

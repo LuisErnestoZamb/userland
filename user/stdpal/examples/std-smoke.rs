@@ -428,12 +428,14 @@ fn typed_line() -> String {
     line
 }
 
+const NR_OPEN: u64 = 10;
 const NR_CLOSE: u64 = 11;
 const NR_READ: u64 = 12;
 const NR_WRITE: u64 = 13;
 const NR_WAITPID: u64 = 23;
 const NR_MMAP: u64 = 31;
 const NR_MUNMAP: u64 = 32;
+const NR_SEEK: u64 = 46;
 const NR_MEM_MAP_ALIGNED: u64 = 51;
 const NR_FUTEX_WAKE: u64 = 57;
 const NR_PIPE_CREATE: u64 = 60;
@@ -1366,6 +1368,109 @@ fn existing_pipe() {
     copied("existing pipe", child.wait_with_output(), "through a pipe the parent has");
 }
 
+const SHARED_PATH: &str = "/STDSHARE.TXT";
+/// What `std-rt` prints in its case `shared`, and the exit status it gives then.
+const SHARED_TEXT: &str = "through a shared file";
+const SHARED_STATUS: i32 = 17;
+/// What this process writes before the child does.
+const BEFORE: &str = "parent ";
+
+/// A file is a child's stream (issue #78, S3), and both have one position. `std`
+/// cannot keep a `File` that it gave away, so the first half uses the raw calls: the
+/// position that the child moved is asked for on this process's own descriptor.
+fn file_as_stream() {
+    // Reading and writing, a new file, and empty.
+    const FLAGS: u64 = 2 | 0x40 | 0x200;
+    const FROM_HERE: u64 = 1;
+    let write = |fd: u64, text: &str| {
+        // SAFETY: `write` reads this live text, passed with its length.
+        let count = unsafe { syscall(NR_WRITE, [fd, text.as_ptr() as u64, text.len() as u64]) };
+        must(count == text.len() as i64, "file stream: write");
+    };
+    // SAFETY: `open` reads the path, a live buffer passed with its length.
+    let opened = unsafe {
+        let path = SHARED_PATH;
+        syscall(NR_OPEN, [path.as_ptr() as u64, path.len() as u64, FLAGS])
+    };
+    let Ok(fd) = u64::try_from(opened) else {
+        fail(&format!("file stream: open: {opened}"));
+    };
+    write(fd, BEFORE);
+    let argv = argument_block(&[RT_IMAGE, "shared"]);
+    let streams = [0, fd, 0];
+    // SAFETY: `spawn_stdio` reads the path, the argument block and the map of
+    // three `u64`: live buffers passed with their exact lengths.
+    let pid = unsafe {
+        syscall(
+            NR_SPAWN_STDIO,
+            [
+                RT_IMAGE.as_ptr() as u64,
+                RT_IMAGE.len() as u64,
+                argv.as_ptr() as u64,
+                argv.len() as u64,
+                streams.as_ptr() as u64,
+                size_of_val(&streams) as u64,
+            ],
+        )
+    };
+    if pid <= 0 {
+        fail(&format!("file stream: spawn: {pid}"));
+    }
+    let status = exit_status("file stream", pid);
+    must(status == i64::from(SHARED_STATUS), "file stream: status");
+    // SAFETY: `fs_seek` takes three numbers, and no address.
+    let position = unsafe { syscall(NR_SEEK, [fd, 0, FROM_HERE]) };
+    if position != (BEFORE.len() + SHARED_TEXT.len()) as i64 {
+        fail(&format!("file stream: position {position}"));
+    }
+    // The child has ended and closed its own; this one is still good.
+    write(fd, " and back");
+    // SAFETY: `close` takes a descriptor, and no address.
+    must(unsafe { syscall(NR_CLOSE, [fd]) } == 0, "file stream: close");
+    let text = format!("{BEFORE}{SHARED_TEXT} and back");
+    shared_file_has("raw", &text);
+
+    if let Err(e) = file_as_stream_of_command() {
+        fail(&format!("file stream: {e}"));
+    }
+}
+
+fn shared_file_has(case: &str, text: &str) {
+    match fs::read_to_string(SHARED_PATH) {
+        Ok(got) if got == text => {}
+        other => fail(&format!("file stream {case}: {other:?}")),
+    }
+}
+
+/// The same through `Command`: two children write one after the other, and a third
+/// one reads from where this process stopped.
+fn file_as_stream_of_command() -> io::Result<()> {
+    let mut output = File::create(SHARED_PATH)?;
+    output.write_all(BEFORE.as_bytes())?;
+    let mut shared = rt_command(&["shared"]);
+    shared.stdout(output);
+    for _ in 0..2 {
+        let status = ended("file stream", &mut shared.spawn()?);
+        must(status.code() == Some(SHARED_STATUS), "file stream: status");
+    }
+    drop(shared);
+    shared_file_has("twice", &format!("{BEFORE}{SHARED_TEXT}{SHARED_TEXT}"));
+
+    let mut input = File::open(SHARED_PATH)?;
+    input.seek(SeekFrom::Start((BEFORE.len() + SHARED_TEXT.len()) as u64))?;
+    let mut copy = rt_command(&["copy"]);
+    copy.stdin(input);
+    copied("from a file", copy.output(), SHARED_TEXT);
+    drop(copy);
+
+    let mut wrong = rt_command(&["shared"]);
+    wrong.stdout(File::open(SHARED_PATH)?);
+    let kind = io::ErrorKind::PermissionDenied;
+    refused("a file that is open for reading as stdout", wrong, kind);
+    // The kernel refuses this while any process has the file open.
+    fs::remove_file(SHARED_PATH)
+}
+
 /// The short arguments of `std-rt`'s case `many`, the same number as there.
 const MANY: usize = 500;
 /// The bytes of arguments that the kernel takes for that case, with the NUL after
@@ -1581,6 +1686,10 @@ pub extern "C" fn main() -> ! {
     // 16b. a pipe the parent already has, as the child's stdin.
     existing_pipe();
     println!("STD_EXISTING_PIPE_OK");
+
+    // 16c. a file as a child's stream, with one position for both.
+    file_as_stream();
+    println!("STD_FILE_STDIO_OK");
 
     // 17. as many arguments as fit.
     let count = many_arguments();

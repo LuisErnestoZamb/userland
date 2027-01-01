@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile and prove the exact generated process backend (patches 0018,
-0021, 0023, 0024 and 0025).
+0021, 0023 to 0026 and 0029).
 
 Run from user/stdpal/ with:
 
@@ -28,7 +28,7 @@ OUT = STDPAL / "target" / "process-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 BACKEND = SYS / "process/reemplazo.rs"
 TOOLCHAIN = "nightly-2026-11-20"
-TESTS = 23
+TESTS = 25
 
 # Name, text of the backend, its replacement, and the test that must fail.
 MUTATIONS = [
@@ -44,6 +44,13 @@ MUTATIONS = [
     ("other_streams_are_inherited",
      "            _ => return unsupported(),", "            _ => REQUEST_INHERIT,",
      "other_streams_are_unsupported"),
+    ("a_file_is_the_parents_stream",
+     "Stdio::InheritFile(file) => file.fd(),", "Stdio::InheritFile(_) => REQUEST_INHERIT,",
+     "a_file_is_shared_with_the_children_and_keeps_its_position"),
+    ("a_file_loses_its_tag",
+     "Stdio::InheritFile(file) => file.fd(),",
+     "Stdio::InheritFile(file) => file.fd() & 0xfff_ffff,",
+     "a_file_that_is_not_open_for_the_stream_is_refused"),
     ("the_childs_ends_stay_open",
      "        drop([stdin.theirs, stdout.theirs, stderr.theirs]);",
      "        std::mem::forget([stdin.theirs, stdout.theirs, stderr.theirs]);",
@@ -116,6 +123,13 @@ def pin_constants(backend: str) -> None:
     for name in ("REQUEST_INHERIT", "REQUEST_NULL"):
         if constant(requests, name) != constant(backend, name):
             raise RuntimeError(f"{name} differs from the kernel's")
+    for line in ("pub const FILE_FD_TAG: u64 = 0x4000_0000;", "pub const FILE_FD_BITS: u32 = 28;"):
+        if line not in requests:
+            raise RuntimeError(f"the kernel's `{line}` changed")
+    # The harness has a file of its own, with the same accessor.
+    files = (SYS / "fs/reemplazo.rs").read_text(encoding="utf-8")
+    if "pub(crate) fn fd(&self) -> u64 {\n        self.fd\n    }" not in files:
+        raise RuntimeError("File::fd does not give the descriptor")
     # Upstream's `wait_with_output` panics when a read fails, and a child that is
     # silent for a minute is such a failure here. It is not compiled here either.
     shared = (SYS.parent / "process.rs").read_text(encoding="utf-8")

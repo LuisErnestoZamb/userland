@@ -236,6 +236,8 @@ pub const PROC_ARGS_RECORD_CAP: usize = 256;
 pub const PIPE_FDS_LEN: usize = 16;
 /// Every pipe descriptor has this bit.
 pub const PIPE_FD_TAG: u64 = 0x8000_0000;
+/// Every descriptor of [`open`] is this and a number below `1 << 28`.
+pub const FILE_FD_TAG: u64 = 0x4000_0000;
 /// Size of the map that `spawn_stdio` (94) takes: one `u64` for 0, 1 and 2.
 pub const STDIO_MAP_LEN: usize = 24;
 
@@ -1320,6 +1322,10 @@ pub enum Stdio {
     /// An end of [`pipe_create`]: the read end for 0, the write end for 1 and 2,
     /// which may be the same one.
     Pipe(u64),
+    /// A file of [`open`], open for reading for 0, and for writing for 1 and 2. The
+    /// child shares it: what one of the two reads or writes moves the position of
+    /// the other. Each closes its own descriptor.
+    File(u64),
 }
 
 impl Stdio {
@@ -1330,7 +1336,8 @@ impl Stdio {
             Stdio::Pipe(fd) if fd & PIPE_FD_TAG != 0 => fd,
             // The kernel refuses it, instead of reading a small number as one
             // of the others.
-            Stdio::Pipe(_) => u64::MAX,
+            Stdio::File(fd) if fd >> 28 == FILE_FD_TAG >> 28 => fd,
+            Stdio::Pipe(_) | Stdio::File(_) => u64::MAX,
         }
     }
 }
@@ -1344,7 +1351,8 @@ fn stdio_map(stdio: [Stdio; 3]) -> [u8; STDIO_MAP_LEN] {
 }
 
 /// [`spawn_path`] with what the child has as its input, output and error
-/// (syscall 94, `spawn_stdio`). The child gets no other pipe end of this process.
+/// (syscall 94, `spawn_stdio`). The child gets no other pipe end or file of this
+/// process.
 ///
 /// This process keeps its own ends: close the ones that the child got, or the
 /// pipe never ends. The child uses 0, 1 and 2 with [`fs_read`], [`fs_write`] and
@@ -1352,8 +1360,9 @@ fn stdio_map(stdio: [Stdio; 3]) -> [u8; STDIO_MAP_LEN] {
 /// pipe: a short count, and [`EAGAIN`] while it is full or empty.
 ///
 /// Returns the child pid, an errno of [`spawn_path`], or for the map: [`EINVAL`]
-/// (not an open pipe end of this process), [`EPERM`] (the wrong end of the pipe)
-/// or [`EBUSY`] (another process already has that end from this one).
+/// (not an open pipe end or file of this process), [`EPERM`] (the wrong end of the
+/// pipe, or a file that is not open for that) or [`ENOMEM`] (no memory for one more
+/// owner).
 #[inline]
 pub fn spawn_with_stdio(path: &[u8], argv: &[u8], stdio: [Stdio; 3]) -> i64 {
     let map = stdio_map(stdio);
@@ -1629,7 +1638,7 @@ mod arch {
 #[cfg(test)]
 mod tests {
     use super::{EVENT_RECORD_LEN, EventRecord, IPC_TAG, PID_SLOT_BITS, ipc_handle};
-    use super::{PIPE_FD_TAG, Stdio, stdio_map};
+    use super::{FILE_FD_TAG, PIPE_FD_TAG, Stdio, stdio_map};
 
     #[test]
     fn the_stdio_map_has_the_three_values_in_order() {
@@ -1641,7 +1650,14 @@ mod tests {
         // A small number is refused by the kernel, and not another request.
         for fd in [0, 1, 2] {
             assert_eq!(Stdio::Pipe(fd).value(), u64::MAX);
+            assert_eq!(Stdio::File(fd).value(), u64::MAX);
         }
+        let file = FILE_FD_TAG | 7;
+        assert_eq!(Stdio::File(file).value(), file);
+        // Neither stands in for the other, nor an IPC handle for a file.
+        assert_eq!(Stdio::Pipe(file).value(), u64::MAX);
+        assert_eq!(Stdio::File(fd).value(), u64::MAX);
+        assert_eq!(Stdio::File(0x5000_0000).value(), u64::MAX);
     }
 
     fn record(kind: u8, flags: u8, a: i32, b: i32, c: u32) -> [u8; EVENT_RECORD_LEN] {

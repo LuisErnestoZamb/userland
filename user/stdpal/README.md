@@ -132,10 +132,13 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 - `Barrier` in ring 3;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
-- `Command` with an environment, a working directory, or a stream that is a
-  `File`, and this program's own `Stdout` or `Stderr` in
-  another place than its own (`Stdout` is place 1, `Stderr` place 2): these are
-  `Unsupported`. `process::id` panics, because no system call gives it;
+- a `File` as a child's stream in ring 3: `std-smoke` does it before
+  `STD_FILE_STDIO_OK`, but the lane has not run since that was added. `println!`
+  into a file that can hold no more is `BrokenPipe`, because the kernel answers
+  `EPERM` as for a pipe without a reader;
+- `Command` with an environment or a working directory, and this program's own
+  `Stdout` or `Stderr` in another place than its own (`Stdout` is place 1,
+  `Stderr` place 2): these are `Unsupported`. `process::id` panics, because no system call gives it;
 - a read or a write that waits for a pipe for more than 60 s: it is `TimedOut`,
   also when the other end is only slow. So `output` of a child that
   prints nothing for that long is an error, and the child is killed (`0022`);

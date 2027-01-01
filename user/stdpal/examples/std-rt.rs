@@ -105,6 +105,11 @@ fn main() -> Result<ExitCode, String> {
             print!("{input}");
             Ok(ExitCode::from(15))
         }
+        // Its stdout is a file that `std-smoke` has open too.
+        Some("shared") => {
+            print!("through a shared file");
+            Ok(ExitCode::from(17))
+        }
         case => {
             println!("STD_SMOKE_FAIL: rt case {case:?}");
             Ok(ExitCode::FAILURE)

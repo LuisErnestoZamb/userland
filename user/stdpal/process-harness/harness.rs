@@ -95,6 +95,7 @@ const EPERM: i64 = -13;
 const EBUSY: i64 = -16;
 
 const PIPE_FD_TAG: u64 = 0x8000_0000;
+const FILE_FD_TAG: u64 = 0x4000_0000;
 /// What a pipe of the kernel holds: from the least to the most, by the memory that
 /// is free when it is made.
 const MIN_CAPACITY: usize = 4096;
@@ -139,6 +140,22 @@ impl Ring {
     }
 }
 
+/// An open file, which the parent and its children share.
+#[derive(Default)]
+struct OpenFile {
+    bytes: Vec<u8>,
+    position: usize,
+    /// Whether it is open for reading and for writing.
+    access: [bool; 2],
+    /// How many descriptors name it.
+    descriptors: usize,
+}
+
+/// The number of the open file that a descriptor names.
+fn file(fd: u64) -> Option<usize> {
+    (fd >> 28 == FILE_FD_TAG >> 28).then(|| (fd - FILE_FD_TAG) as usize)
+}
+
 /// The ring and the end that a descriptor names.
 fn place(fd: u64) -> Option<(usize, usize)> {
     let body = usize::try_from(fd.checked_sub(PIPE_FD_TAG)?).ok()?;
@@ -154,6 +171,7 @@ struct Kernel {
     maps: Vec<[u64; 3]>,
     /// By number. The place of a closed one is used again.
     rings: Vec<Ring>,
+    files: Vec<OpenFile>,
     /// How many pipes there is memory for; `None` for as many as asked.
     room: Option<usize>,
     /// The new pipes are of the largest capacity, and not of the least.
@@ -175,6 +193,7 @@ impl Kernel {
         let Kernel {
             children,
             rings,
+            files,
             clock,
             ..
         } = self;
@@ -189,6 +208,12 @@ impl Kernel {
                             let room = ring.capacity - ring.bytes.len();
                             ring.bytes.extend(bytes.drain(..room.min(bytes.len())));
                             bytes.is_empty()
+                        } else if let Some(number) = file(child.map[*stream]) {
+                            let file = &mut files[number];
+                            file.bytes.truncate(file.position);
+                            file.bytes.append(bytes);
+                            file.position = file.bytes.len();
+                            true
                         } else {
                             true
                         }
@@ -214,9 +239,27 @@ impl Kernel {
                     if let Some((ring, end)) = place(fd) {
                         rings[ring].theirs[end] -= 1;
                     }
+                    if let Some(number) = file(fd) {
+                        files[number].descriptors -= 1;
+                    }
                 }
             }
         }
+    }
+
+    /// The parent opens a file with `bytes` in it, at their end.
+    fn open_file(&mut self, bytes: &[u8], access: [bool; 2]) -> sys::fs::File {
+        self.files.push(OpenFile {
+            bytes: bytes.into(),
+            position: bytes.len(),
+            access,
+            descriptors: 1,
+        });
+        sys::fs::File(FILE_FD_TAG | (self.files.len() - 1) as u64)
+    }
+
+    fn close_file(&mut self, fd: u64) {
+        self.files[file(fd).expect("no file")].descriptors -= 1;
     }
 
     fn open_ends(&self) -> usize {
@@ -292,6 +335,13 @@ impl Kernel {
             if value <= 1 {
                 continue;
             }
+            if let Some(number) = file(value) {
+                let file = self.files.get(number).filter(|file| file.descriptors > 0);
+                if !file.ok_or(EINVAL)?.access[usize::from(stream != 0)] {
+                    return Err(EPERM);
+                }
+                continue;
+            }
             let (index, end) = place(value).ok_or(EINVAL)?;
             if !self.rings.get(index).is_some_and(|ring| ring.ours[end]) {
                 return Err(EINVAL);
@@ -302,6 +352,9 @@ impl Kernel {
         }
         for (index, end) in map.into_iter().filter_map(place) {
             self.rings[index].theirs[end] += 1;
+        }
+        for number in map.into_iter().filter_map(file) {
+            self.files[number].descriptors += 1;
         }
         Ok(())
     }
@@ -523,7 +576,7 @@ fn other_streams_are_unsupported() {
     let _guard = fresh();
     let set: [fn(&mut Command, Stdio); 3] = [Command::stdin, Command::stdout, Command::stderr];
     for (place, last) in set.into_iter().enumerate() {
-        for stream in [Stdio::ParentStdout, Stdio::ParentStderr, Stdio::InheritFile(sys::fs::File)] {
+        for stream in [Stdio::ParentStdout, Stdio::ParentStderr] {
             // Its own output and error go to the same place of the child.
             if matches!((place, &stream), (1, Stdio::ParentStdout) | (2, Stdio::ParentStderr)) {
                 continue;
@@ -553,6 +606,50 @@ fn an_existing_pipe_is_the_childs_end_in_its_place() {
     let (_process, _pipes) = command.spawn(Stdio::Inherit, true).unwrap();
     thread::yield_now();
     assert_eq!(kernel(|k| *k.maps.last().unwrap()), [value, 0, 0]);
+}
+
+#[test]
+fn a_file_is_shared_with_the_children_and_keeps_its_position() {
+    let _guard = fresh();
+    let shared = kernel(|k| k.open_file(b"parent ", [false, true]));
+    let value = shared.fd();
+    assert_eq!(value, FILE_FD_TAG);
+    let mut command = command(&[]);
+    command.stdout(Stdio::InheritFile(shared));
+    for text in ["one ", "two"] {
+        prepare(0, 0, [Step::Write(1, text.into())]);
+        let (mut process, pipes) = command.spawn(Stdio::Inherit, true).unwrap();
+        assert!(pipes.stdout.is_none());
+        assert_eq!(kernel(|k| *k.maps.last().unwrap()), [0, value, 0]);
+        // The child's own, and that of this process, which spawn did not close.
+        assert_eq!(kernel(|k| k.files[0].descriptors), 2);
+        thread::yield_now();
+        assert_eq!(process.wait().unwrap(), ExitStatus::Exited(0));
+        assert_eq!(kernel(|k| k.files[0].descriptors), 1);
+    }
+    // The second one went on where the first one stopped.
+    assert_eq!(kernel(|k| k.files[0].bytes.clone()), b"parent one two");
+    assert_eq!(kernel(|k| k.files[0].position), 14);
+    drop(command);
+    assert_eq!(kernel(|k| k.files[0].descriptors), 0);
+}
+
+#[test]
+fn a_file_that_is_not_open_for_the_stream_is_refused() {
+    let _guard = fresh();
+    let set: [fn(&mut Command, Stdio); 3] = [Command::stdin, Command::stdout, Command::stderr];
+    for (place, set) in set.into_iter().enumerate() {
+        // Open only for what this stream does not do.
+        let wrong = kernel(|k| k.open_file(b"", [place != 0, place == 0]));
+        prepare(0, 0, []);
+        let mut command = command(&[]);
+        set(&mut command, Stdio::InheritFile(wrong));
+        let error = command.spawn(Stdio::MakePipe, true).err().unwrap();
+        let raw = error.raw_os_error().unwrap();
+        assert_eq!(decode_error_kind(raw), ErrorKind::PermissionDenied);
+        assert_eq!(kernel(|k| (k.open_ends(), k.children.len())), (0, 0));
+        assert_eq!(kernel(|k| k.files[place].descriptors), 1);
+    }
 }
 
 #[test]
