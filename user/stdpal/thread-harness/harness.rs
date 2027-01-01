@@ -1389,3 +1389,74 @@ fn thread_detach_contract() {
     assert_eq!(detach(detached), -1, "once it is gone it is EINVAL");
     no_stack_is_left();
 }
+
+/// Keys past the fixed table keep one value per thread, as the fixed ones do,
+/// and a destructor past it runs at its thread's exit (operator decision,
+/// 2026-12-31: keys are dynamic, not capped at 256).
+#[test]
+fn keys_past_the_fixed_table_keep_their_values_per_thread() {
+    reset();
+    // 300 claims put at least 44 keys past the fixed 256, whatever was claimed
+    // before this test.
+    let keys: Vec<LazyKey> = (0..300).map(|_| LazyKey::new(None)).collect();
+    let slots: Vec<_> = keys.iter().map(|key| key.force()).collect();
+    for (index, slot) in slots.iter().enumerate() {
+        // SAFETY: `slot` came from `LazyKey::force` on this test's own keys.
+        unsafe { set(*slot, (0x1000 + index) as *mut u8) };
+    }
+
+    let observed = Arc::new(AtomicUsize::new(0));
+    let observed2 = observed.clone();
+    let child_slots = slots.clone();
+    let init = Box::new(thread::ThreadInit {
+        rust_start: Box::new(move || {
+            let mut ok = true;
+            for (index, slot) in child_slots.iter().enumerate() {
+                // SAFETY: as above; this thread's table starts empty.
+                ok &= unsafe { get(*slot) }.is_null();
+                unsafe { set(*slot, (0x2000 + index) as *mut u8) };
+            }
+            for (index, slot) in child_slots.iter().enumerate() {
+                // SAFETY: as above.
+                ok &= unsafe { get(*slot) } == (0x2000 + index) as *mut u8;
+            }
+            observed2.store(usize::from(ok), Ordering::SeqCst);
+        }),
+    });
+    // SAFETY: the closure satisfies upstream's spawn contract for this test.
+    let thread =
+        unsafe { thread_pal::Thread::new(64 * 1024, init) }.expect("thread_create must succeed");
+    thread.join();
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        1,
+        "the child must start with no value past the fixed table and keep its own"
+    );
+    for (index, slot) in slots.iter().enumerate() {
+        // SAFETY: as above; main's table is not the child's.
+        assert_eq!(
+            unsafe { get(*slot) },
+            (0x1000 + index) as *mut u8,
+            "main's value under key {index} must survive the child's writes"
+        );
+    }
+
+    // A destructor past the fixed table runs when its thread ends.
+    DTOR_RAN.store(false, Ordering::SeqCst);
+    let dtor_key = LazyKey::new(Some(mark_dtor));
+    let dtor_slot = dtor_key.force();
+    let init = Box::new(thread::ThreadInit {
+        rust_start: Box::new(move || {
+            // SAFETY: `dtor_slot` came from `LazyKey::force` above.
+            unsafe { set(dtor_slot, 0x3000 as *mut u8) };
+        }),
+    });
+    // SAFETY: as above.
+    let thread =
+        unsafe { thread_pal::Thread::new(64 * 1024, init) }.expect("thread_create must succeed");
+    thread.join();
+    assert!(
+        DTOR_RAN.load(Ordering::SeqCst),
+        "a destructor past the fixed table must run at its thread's exit"
+    );
+}
