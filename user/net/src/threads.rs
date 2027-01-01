@@ -326,4 +326,76 @@ fn prove_two_threads_share_a_table() {
     expect(first.release() == 0, b"tally stack unmap");
     expect(second.release() == 0, b"tally stack unmap");
     sys::write_str("USER_THREADS_TALLY_OK\n");
+    prove_two_threads_share_a_file();
+    sys::write_str("USER_THREADS_FILE_OK\n");
+}
+
+/// Issue #88, files: two threads of one program write their own records into
+/// one file, each with its own descriptor, at different offsets. Every record
+/// must come back exactly, so neither thread's writes land in the other's part.
+const FILE_PATH: &[u8] = b"/TALLY.DAT";
+const RECORDS: u64 = 16;
+const RECORD_BYTES: usize = 256;
+const REGION_BYTES: u64 = 4096;
+
+extern "C" fn file_worker(region: u64) -> ! {
+    let fill = (region as u8).wrapping_add(1);
+    let fd = sys::fs_open(FILE_PATH, sys::O_RDWR);
+    if fd <= 0 {
+        sys::thread_exit(93);
+    }
+    let record = [fill; RECORD_BYTES];
+    for index in 0..RECORDS {
+        let at = region * REGION_BYTES + index * RECORD_BYTES as u64;
+        if sys::fs_seek(fd, at as i64, sys::SEEK_SET) != at as i64
+            || sys::fs_write(fd, &record) != RECORD_BYTES as i64
+        {
+            sys::thread_exit(94);
+        }
+    }
+    sys::thread_exit(if sys::fs_close(fd) == 0 { 0 } else { 95 })
+}
+
+fn prove_two_threads_share_a_file() {
+    let made = sys::fs_open(FILE_PATH, sys::O_RDWR | sys::O_CREAT | sys::O_TRUNC);
+    expect(made > 0, b"tally file create");
+    expect(sys::fs_close(made) == 0, b"tally file close");
+
+    let first = new_stack();
+    let second = new_stack();
+    let a = first.start(file_worker, 0);
+    let b = second.start(file_worker, 1);
+    expect(a > 0 && b > 0, b"file thread refused");
+    let mut code = -1i64;
+    expect(
+        sys::thread_join(a as u32, &mut code) == 0 && code == 0,
+        b"file join first",
+    );
+    expect(
+        sys::thread_join(b as u32, &mut code) == 0 && code == 0,
+        b"file join second",
+    );
+    expect(first.release() == 0, b"file stack unmap");
+    expect(second.release() == 0, b"file stack unmap");
+
+    let fd = sys::fs_open(FILE_PATH, sys::O_RDONLY);
+    expect(fd > 0, b"tally file reopen");
+    let mut back = [0u8; RECORD_BYTES];
+    for region in 0..2u64 {
+        let fill = (region as u8).wrapping_add(1);
+        for index in 0..RECORDS {
+            let at = region * REGION_BYTES + index * RECORD_BYTES as u64;
+            expect(
+                sys::fs_seek(fd, at as i64, sys::SEEK_SET) == at as i64
+                    && sys::fs_read(fd, &mut back) == RECORD_BYTES as i64,
+                b"tally record read",
+            );
+            expect(
+                back.iter().all(|b| *b == fill),
+                b"record bytes from the other thread",
+            );
+        }
+    }
+    expect(sys::fs_close(fd) == 0, b"tally file close after read");
+    expect(sys::fs_unlink(FILE_PATH) == 0, b"tally file unlink");
 }
