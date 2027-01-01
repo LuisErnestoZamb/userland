@@ -1559,8 +1559,9 @@ fn full_file() -> io::Result<()> {
     fs::remove_file(FULL_PATH)
 }
 
-/// Files and directories together (`SLOTS` of the kernel's `filestore`).
-const VOLUME_SLOTS: usize = 32;
+/// Not how many files there can be: the disk or the memory decides that, and no call
+/// tells it. Only so that a volume that is never full ends the check.
+const TOO_MANY_FILES: usize = 1 << 16;
 const MANY_DIR: &str = "/STDMANY";
 
 /// One more file than the volume has places for is `StorageFull`, and so is a
@@ -1580,7 +1581,7 @@ fn full_volume() -> io::Result<usize> {
             Ok(_) => count += 1,
             Err(e) => break e,
         }
-        must(count < VOLUME_SLOTS, "full volume: it never was");
+        must(count < TOO_MANY_FILES, "full volume: it never was");
     };
     is_full(Err(refused), "new file");
     must(count > 0, "full volume: no place for the first file");
