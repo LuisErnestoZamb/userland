@@ -17,7 +17,7 @@ use std::time::Duration;
 const LONG: Duration = Duration::from_secs(60);
 
 /// The case `arguments`, with those that `std-smoke` gives it (`RT_ARGUMENTS`).
-const ARGUMENTS: [&str; 4] = ["/GIT.ELF", "arguments", "", "forty two"];
+const ARGUMENTS: [&str; 4] = ["/CHILD.ELF", "arguments", "", "forty two"];
 
 /// How many lines the cases `print` and `both` give, the same as `PRINTED_LINES`
 /// in `std-smoke`: more than twice what the largest pipe holds.

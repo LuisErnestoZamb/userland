@@ -13,7 +13,7 @@
 //!   1. `pipe_create` mints (read_fd, write_fd). Reading the write end and
 //!      writing the read end are refused (`EPERM`); a tagged-but-unminted fd
 //!      is refused (`EINVAL`). Those are the negative cases.
-//!   2. `spawn("/GIT.ELF", "pipe\0<write_fd>\0")` stages a second ring-3
+//!   2. `spawn("/CHILD.ELF", "pipe\0<write_fd>\0")` stages a second ring-3
 //!      process from the same `hello` module (the only image the smoke volume
 //!      registers). The kernel makes the child a second owner of both ends;
 //!      the fd number is process-independent, so the child writes to the same
@@ -49,10 +49,10 @@ const FOREIGN_FD: i64 = (PIPE_FD_TAG | 0x7fff_fffe) as i64;
 
 /// The child's argv[0]; any other spawn into this module is a programming bug.
 const CHILD_TAG: &[u8] = b"pipe";
-/// The spawnable module name (`kernel/src/userland/spawn.rs::GIT_IMAGE`); the
+/// The spawnable module name (`kernel/src/userland/spawn.rs::CHILD_IMAGE`); the
 /// smoke-user ISO stages this process as the `hello` module, so the child is
 /// the same code base under a second PCB.
-const IMAGE_PATH: &[u8] = b"/GIT.ELF";
+const IMAGE_PATH: &[u8] = b"/CHILD.ELF";
 
 /// Byte-for-byte payload the child writes and the parent re-reads. It fits in
 /// the smallest ring of a pipe (4 KiB) with room to spare.

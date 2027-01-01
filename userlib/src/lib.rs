@@ -1262,7 +1262,7 @@ pub fn ipc_handle(pid: u32) -> u64 {
 /// Spawn a child process from the kernel's one registered user executable.
 ///
 /// The kernel only accepts the image staged for this boot (the smoke volume
-/// carries `/GIT.ELF`, kernel `spawn::GIT_IMAGE`); any other path is a
+/// carries `/CHILD.ELF`, kernel `spawn::CHILD_IMAGE`); any other path is a
 /// lookup failure, never a silent fallback. `argv` is a flat, NUL-separated
 /// and NUL-terminated blob, with as many arguments as fit in a quarter of the
 /// child's stack and in the largest record of [`proc_args`] (kernel

@@ -449,7 +449,7 @@ const EBUSY: i64 = -16;
 /// The kernel's name for the boot module `init`, which is this program.
 const SELF_IMAGE: &str = "/INIT.ELF";
 /// The kernel's name for the boot module `hello`, which is `std-rt` here.
-const RT_IMAGE: &str = "/GIT.ELF";
+const RT_IMAGE: &str = "/CHILD.ELF";
 const ARGUMENTS: [&str; 3] = ["std-smoke", "--value", "forty two"];
 /// Neither success nor what `fail` gives, so only the comparison yields it.
 const ARGUMENTS_MATCH: i32 = 7;

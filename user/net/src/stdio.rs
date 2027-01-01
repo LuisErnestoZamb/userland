@@ -13,8 +13,8 @@ use sys::Stdio;
 
 use super::{die, expect};
 
-/// This program again (`kernel/src/userland/spawn.rs::GIT_IMAGE`).
-const IMAGE_PATH: &[u8] = b"/GIT.ELF";
+/// This program again (`kernel/src/userland/spawn.rs::CHILD_IMAGE`).
+const IMAGE_PATH: &[u8] = b"/CHILD.ELF";
 const CHILD_TAG: &[u8] = b"stdio";
 const INPUT: &[u8] = b"stdin of the child, until it ends\n";
 /// What the child writes when its input is empty.
