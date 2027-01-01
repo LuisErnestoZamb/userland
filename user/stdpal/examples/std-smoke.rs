@@ -40,7 +40,8 @@
 //!     nobody joins, also those of `thread::scope` (patch `0015`). Last, this
 //!     program starts itself again to overflow a thread's stack: the kernel must
 //!     end that process at the guard below the stack (patch `0016`), so the
-//!     serial port shows a `USER_FAULT` here;
+//!     serial port shows a `USER_FAULT` here. Then `STD_BARRIER_OK`: nobody leaves
+//!     a `Barrier` before the last thread comes, then all do, with one leader;
 //! 12. `STD_RT_OK` — a program with an ordinary `fn main` (`std-rt.rs`) starts
 //!     through `lang_start` (patch `0017`): the exit status is what `main`
 //!     returned, 1 after an error or a panic, and a thread that sleeps does not
@@ -68,7 +69,8 @@
 //!     this program has open as a child's stream (patches `0026` and `0029`). Then
 //!     `STD_FULL_FILE_OK`: a write into a file that can hold no more is
 //!     `StorageFull` (patch `0030`), also for a child that prints into it, whose
-//!     `println!` panics with that message;
+//!     `println!` panics with that message. Then `STD_FULL_OPEN_OK`: so is a new
+//!     file or directory when the volume has no place for one more;
 //! 17. `STD_ARGS_MANY_OK` — `std-rt` gets as many bytes of arguments as the
 //!     kernel takes, in hundreds of them and a large one, and finds them all with
 //!     `std::env::args` (patch `0022`). One byte more is `ArgumentListTooLong`
@@ -95,7 +97,7 @@ use std::random::{Rng as _, SystemRng};
 use std::string::String;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Condvar, LockResult, Mutex, Once, OnceLock, RwLock, TryLockError};
+use std::sync::{Barrier, Condvar, LockResult, Mutex, Once, OnceLock, RwLock, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 use std::vec::Vec;
@@ -735,6 +737,55 @@ fn once() {
         "once lock value",
     );
     must(INITS.load(Ordering::Relaxed) == 1, "once lock runs");
+}
+
+/// The threads of each round, and the rounds of the one `Barrier`.
+const WAITERS: u32 = 4;
+const ROUNDS: u32 = 3;
+
+/// Nobody leaves `wait` before the last one comes. Then all do, once each, and one
+/// of them is the leader.
+fn barrier() {
+    static BARRIER: Barrier = Barrier::new(WAITERS as usize);
+    static CAME: AtomicU32 = AtomicU32::new(0);
+    static LEFT: AtomicU32 = AtomicU32::new(0);
+    let waiter = || {
+        child("barrier", || {
+            CAME.fetch_add(1, Ordering::SeqCst);
+            let is_leader = BARRIER.wait().is_leader();
+            LEFT.fetch_add(1, Ordering::SeqCst);
+            is_leader
+        })
+    };
+    for round in 0..ROUNDS {
+        let left_before = round * WAITERS;
+        let mut waiters: Vec<_> = (1..WAITERS).map(|_| waiter()).collect();
+        let start = Instant::now();
+        while CAME.load(Ordering::SeqCst) != left_before + WAITERS - 1 {
+            must(
+                start.elapsed() < ANSWER_LIMIT,
+                "barrier: a child never came",
+            );
+            thread::sleep(POLL);
+        }
+        // Time for one that does not wait to leave.
+        thread::sleep(POLL);
+        must(
+            LEFT.load(Ordering::SeqCst) == left_before,
+            "barrier did not wait for the last one",
+        );
+        waiters.push(waiter());
+        let leaders = waiters
+            .into_iter()
+            .map(|handle| finish("barrier", handle))
+            .filter(|is_leader| *is_leader)
+            .count();
+        must(leaders == 1, "barrier leaders");
+        must(
+            LEFT.load(Ordering::SeqCst) == left_before + WAITERS,
+            "barrier: not all left once",
+        );
+    }
 }
 
 const MESSAGES: u32 = 100;
@@ -1508,6 +1559,48 @@ fn full_file() -> io::Result<()> {
     fs::remove_file(FULL_PATH)
 }
 
+/// Files and directories together (`SLOTS` of the kernel's `filestore`).
+const VOLUME_SLOTS: usize = 32;
+const MANY_DIR: &str = "/STDMANY";
+
+/// One more file than the volume has places for is `StorageFull`, and so is a
+/// directory. Nothing is made then, what is there still opens, and a place that is
+/// given back can be used. Returns how many files there was room for.
+fn full_volume() -> io::Result<usize> {
+    let path = |index: usize| format!("{MANY_DIR}/{index}.TXT");
+    let is_full = |result: io::Result<()>, case: &str| {
+        if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::StorageFull) {
+            fail(&format!("full volume: {case}: {result:?}"));
+        }
+    };
+    fs::create_dir(MANY_DIR)?;
+    let mut count = 0;
+    let refused = loop {
+        match File::create_new(path(count)) {
+            Ok(_) => count += 1,
+            Err(e) => break e,
+        }
+        must(count < VOLUME_SLOTS, "full volume: it never was");
+    };
+    is_full(Err(refused), "new file");
+    must(count > 0, "full volume: no place for the first file");
+    is_full(File::create(path(count)).map(drop), "create");
+    is_full(fs::create_dir("/STDMORE"), "new directory");
+    let missing = File::open(path(count));
+    must(
+        matches!(&missing, Err(e) if e.kind() == io::ErrorKind::NotFound),
+        "full volume: the refused file is there",
+    );
+    drop(File::create(path(0))?);
+    fs::remove_file(path(0))?;
+    drop(File::create_new(path(0))?);
+    for index in 0..count {
+        fs::remove_file(path(index))?;
+    }
+    fs::remove_dir(MANY_DIR)?;
+    Ok(count)
+}
+
 /// The short arguments of `std-rt`'s case `many`, the same number as there.
 const MANY: usize = 500;
 /// The bytes of arguments that the kernel takes for that case, with the NUL after
@@ -1700,6 +1793,8 @@ pub extern "C" fn main() -> ! {
         "STD_SYNC_OK increments={} messages={MESSAGES}",
         CHILDREN * INCREMENTS
     );
+    barrier();
+    println!("STD_BARRIER_OK waiters={WAITERS} rounds={ROUNDS}");
 
     // 12. a program that starts through `lang_start`.
     runtime();
@@ -1731,6 +1826,10 @@ pub extern "C" fn main() -> ! {
     // 16d. a file that can hold no more, written and printed into.
     full_file().unwrap_or_else(|e| fail(&format!("full file: {e}")));
     println!("STD_FULL_FILE_OK");
+
+    // 16e. a volume that has no place for one more file.
+    let count = full_volume().unwrap_or_else(|e| fail(&format!("full volume: {e}")));
+    println!("STD_FULL_OPEN_OK files={count}");
 
     // 17. as many arguments as fit.
     let count = many_arguments();

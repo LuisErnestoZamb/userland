@@ -102,10 +102,11 @@ STD_LINKED_FORMAT_OK  STD_LINKED_ALLOC_OK   STD_LINKED_FS_OK
 STD_LINKED_THREAD_OK  STD_LINKED_TIME_OK    STD_ALLOC_ARENA_OK
 STD_ALLOC_PIECES_OK   STD_STDERR_OK         STD_HASHMAP_OK
 STD_STDIN_WAITING     STD_STDIN_OK          STD_ARGS_OK
-STD_SYNC_OK           STD_RT_OK             STD_PROCESS_OK
-STD_PIPE_OK           STD_PIPE_FULL_OK      STD_OUTPUT_OK
-STD_EXISTING_PIPE_OK  STD_FILE_STDIO_OK     STD_FULL_FILE_OK
-STD_ARGS_MANY_OK      STD_LINKED_EXIT_OK    USER_RETURN_OK
+STD_SYNC_OK           STD_BARRIER_OK        STD_RT_OK
+STD_PROCESS_OK        STD_PIPE_OK           STD_PIPE_FULL_OK
+STD_OUTPUT_OK         STD_EXISTING_PIPE_OK  STD_FILE_STDIO_OK
+STD_FULL_FILE_OK      STD_FULL_OPEN_OK      STD_ARGS_MANY_OK
+STD_LINKED_EXIT_OK    USER_RETURN_OK
 ```
 
 A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails. The
@@ -133,13 +134,15 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   more is `ArgumentListTooLong`;
 - `std::env::args` asks for a record of at most 64 KiB (`RECORD_CAPS`); with a
   larger one it gives no arguments (accepted by the operator, 2026-12-31);
-- `Barrier` in ring 3;
+- `Barrier` in ring 3: `std-smoke` does it before `STD_BARRIER_OK`, but the lane
+  has not run since that was added;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
 - a `File` as a child's stream in ring 3: `std-smoke` does it before
   `STD_FILE_STDIO_OK`, but the lane has not run since that was added. The same for
   a write and a `println!` into a file that can hold no more, which is
-  `StorageFull` (`0030`, `STD_FULL_FILE_OK`);
+  `StorageFull` (`0030`, `STD_FULL_FILE_OK`), and for a new file in a volume that
+  has no place for it, which is `StorageFull` too (`STD_FULL_OPEN_OK`);
 - `Command` with an environment or a working directory, and this program's own
   `Stdout` or `Stderr` in another place than its own (`Stdout` is place 1,
   `Stderr` place 2): these are `Unsupported`. `process::id` panics, because no system call gives it;
@@ -157,8 +160,8 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   that the thread ends, not a capacity (accepted by the operator, 2026-12-31);
 - `std::net`, which has no backend here;
 - many allocations over 96 KiB, or threads, at one time: each takes a mapping of
-  its own, and a process has 38. For threads there is no other number, only the
-  memory that is free. In ring 3 the eight threads at once of `std-smoke` and its
+  its own. No number limits the mappings of a process or its threads, only the
+  memory that is free and the window of addresses (reemplazo issue #94). In ring 3 the eight threads at once of `std-smoke` and its
   mapped blocks in the same place have not run yet.
 
 The open work is in issue #78.
