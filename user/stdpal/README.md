@@ -84,7 +84,7 @@ directory or in the kernel constants that the harnesses read.
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=14 mutations=9 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
 | `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=18` |
-| `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=27 mutations=15 survivors=0` |
+| `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=28 mutations=16 survivors=0` |
 | `process` | `Command`: arguments, exit status, `wait`, `kill`, piped and null streams, `output`, and what it refuses | `PROCESS_HARNESS_OK tests=21 mutations=11 survivors=0` |
 | `pipe` | `io::pipe`, and the standard streams over a pipe: order, waiting and its limit, two pipes read at once, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=18 mutations=12 survivors=0` |
 
@@ -140,10 +140,11 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   also when the other end is only slow. So `output` of a child that
   prints nothing for that long is an error, and the child is killed (`0022`);
 - `try_clone` of an end of a pipe;
-- at most 256 thread-local keys (`MAX_KEYS`, the table in each thread's TLS
-  block, fixed by the kernel's TLS address). The first use of the 257th key
-  aborts the process with `out of TLS keys`; keys are never reused. Lifting it
-  needs a bigger table at the address the kernel publishes (S4 audit, issue #78);
+- thread-local keys grow without a fixed cap (operator decision, 2026-12-31):
+  the first 256 keep their values in each thread's TLS block, the rest in pages
+  mapped on demand, linked from the block's last word. A thread frees its pages
+  after its destructors run; keys are never reused. A key whose page cannot be
+  mapped aborts the process with `out of memory for TLS keys` (`0028`);
 - a thread's destructors run in at most 5 rounds (`MAX_DTOR_ROUNDS`): a value a
   destructor sets again after the last round is not destroyed;
 - `std::net`, which has no backend here;

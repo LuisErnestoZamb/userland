@@ -1,0 +1,527 @@
+diff --git a/library/std/src/sys/thread_local/key/reemplazo.rs b/library/std/src/sys/thread_local/key/reemplazo.rs
+--- a/library/std/src/sys/thread_local/key/reemplazo.rs
++++ b/library/std/src/sys/thread_local/key/reemplazo.rs
+@@ -1,45 +1,67 @@
+-//! Per-thread TLS keys for Reemplazo (D3 + D6, issue #2 option (a)).
++//! Per-thread TLS keys for Reemplazo (D3 + D6, issue #2 option (a)), with keys
++//! that grow without a fixed cap (operator decision, 2026-12-31).
+ //!
+-//! Keys are process-global: `LazyKey::force` claims one of [`MAX_KEYS`] slot
+-//! indices exactly once and never reclaims it, so two live keys can never
+-//! alias. The **values** are per-thread. Each thread owns a table of
+-//! [`MAX_KEYS`] pointers ([`KEY_TABLE_BYTES`] bytes) at the address the kernel
+-//! publishes as `IA32_FS_BASE`: `tls_set` (55) for the main thread,
+-//! `thread_create`'s `tls` register for a spawned one. `get`/`set` address the
+-//! calling thread's table through `%fs:`, so a spawned thread can hold its own
+-//! value under a key the main thread already used — exactly what std's
+-//! `ThreadInit::init`/`set_current` needs. Before this change the table was
+-//! process-local, so the second thread's identity was refused and
+-//! `std::thread::spawn` aborted.
++//! Keys are process-global: `LazyKey::force` claims one slot index exactly once
++//! and never reclaims it, so two live keys can never alias. The **values** are
++//! per-thread. A thread's TLS block (the kernel publishes its address as
++//! `IA32_FS_BASE`: `tls_set` (55) for the main thread, `thread_create`'s `tls`
++//! register for a spawned one) holds:
+ //!
+-//! The main thread's table is a 16-byte-aligned `.bss` static published lazily
+-//! on the first key access, or by [`thread_create_begin`] before
+-//! `thread_create`; [`thread_create_begin`] also records that a spawn has
+-//! happened, so a child (whose FS base the kernel already set) never mistakes
+-//! itself for main and republishes the main table.
++//! - the first [`FIXED_KEYS`] values, at `%fs:` offsets `0..KEY_TABLE_BYTES`
++//!   (the fast path);
++//! - at [`EXT_HEAD_OFFSET`], the head of the thread's list of [`Chunk`]s, which
++//!   hold the values of the keys from [`FIXED_KEYS`] on. A chunk is a page: a
++//!   link, then [`CHUNK_VALUES`] values. The list is made on the first store
++//!   beyond the fixed table and given back when the thread's destructors ran.
+ //!
+-//! [`run_dtors`] is the thread-exit walk UAL-8 needs: registration (D3,
+-//! patch `0003`) stored the destructor, the walk runs it against the exiting
+-//! thread's own table, and the guard's CLEANUP key — the `os` backend's
+-//! `super::guard` dance — runs `rt::thread_cleanup` after the value
+-//! destructors, exactly as upstream's key-based targets do. This module
+-//! allocates nothing; its only syscall is the one-time main-table `tls_set`.
++//! The destructors of the keys follow the same layout, in a process-wide list of
++//! chunks that is never freed: a slot is claimed by `LazyKey::force`, whose
++//! chunk exists before the token is published, so a racing claimer only ever
++//! adds chunks at the end.
++//!
++//! [`run_dtors`] is the thread-exit walk UAL-8 needs: registration (D3, patch
++//! `0003`) stored the destructor, the walk runs it against the exiting thread's
++//! own values, and the guard's CLEANUP key — the `os` backend's `super::guard`
++//! dance — runs `rt::thread_cleanup` after the value destructors, exactly as
++//! upstream's key-based targets do.
+ 
+ use core::cell::UnsafeCell;
+ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
+-/// Maximum number of simultaneously live TLS keys per process.
+-const MAX_KEYS: usize = 256;
++/// Keys below this index keep their value in the fixed table of the thread.
++const FIXED_KEYS: usize = 256;
+ /// `LazyKey`'s unclaimed sentinel; a valid token is `slot + 1`.
+ const UNCLAIMED: usize = 0;
+-/// The size of one per-thread table entry.
++/// The size of one value in a table or a chunk.
+ #[cfg_attr(reemplazo_harness, allow(dead_code))]
+ const SLOT_BYTES: usize = core::mem::size_of::<usize>();
+ 
+-/// The per-thread table's size. The thread backend's `TLS_BLOCK` must be at
+-/// least this large; its compile-time assertion pins the two constants.
++/// The fixed table's size. The thread backend's `TLS_BLOCK` must be at least
++/// this large; its compile-time assertion pins the two constants.
++#[cfg_attr(reemplazo_harness, allow(dead_code))]
++pub(crate) const KEY_TABLE_BYTES: usize = FIXED_KEYS * SLOT_BYTES;
++
++/// A thread's TLS block (the thread backend's `TLS_BLOCK`).
++#[cfg_attr(reemplazo_harness, allow(dead_code))]
++const TLS_BYTES: usize = 4096;
++/// Where a thread keeps the head of its chunk list: the block's last word,
++/// clear of the fixed table and of the detached-thread note.
+ #[cfg_attr(reemplazo_harness, allow(dead_code))]
+-pub(crate) const KEY_TABLE_BYTES: usize = MAX_KEYS * SLOT_BYTES;
++const EXT_HEAD_OFFSET: usize = TLS_BYTES - SLOT_BYTES;
++const _: () = assert!(KEY_TABLE_BYTES + 64 <= EXT_HEAD_OFFSET);
++
++/// The values of the keys from [`FIXED_KEYS`] on, a page at a time.
++const CHUNK_VALUES: usize = 511;
++const CHUNK_BYTES: usize = 4096;
++
++/// A page of keys: the link to the next chunk, then the values.
++#[repr(C)]
++struct Chunk {
++    next: AtomicUsize,
++    values: [AtomicUsize; CHUNK_VALUES],
++}
++
++const _: () = assert!(core::mem::size_of::<Chunk>() == CHUNK_BYTES);
+ 
+ /// An opaque process-global key. Its fields are private to this backend.
+ #[derive(Clone, Copy)]
+@@ -54,15 +76,18 @@
+     dtor: Option<unsafe extern "C" fn(*mut u8)>,
+ }
+ 
+-/// One key's process-global metadata: the destructor the later walk runs.
+-static DTORS: [AtomicUsize; MAX_KEYS] = [const { AtomicUsize::new(0) }; MAX_KEYS];
++/// The destructors of the fixed keys. The others are in [`DTOR_CHUNKS`].
++static DTORS: [AtomicUsize; FIXED_KEYS] = [const { AtomicUsize::new(0) }; FIXED_KEYS];
++/// The head of the list of chunks with the destructors of the keys from
++/// [`FIXED_KEYS`] on. A chunk is never freed.
++static DTOR_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+ static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+ 
+-/// The main thread's table. The kernel publishes its address via `tls_set`;
++/// The main thread's TLS block. The kernel publishes its address via `tls_set`;
+ /// `%fs:` addresses it afterwards. 16-byte alignment is `tls_set`'s floor.
+ #[cfg(not(reemplazo_harness))]
+ #[repr(align(16))]
+-struct MainTable(UnsafeCell<[usize; MAX_KEYS]>);
++struct MainTable(UnsafeCell<[usize; TLS_BYTES / SLOT_BYTES]>);
+ 
+ // SAFETY: the main thread is the only context that reads or writes its table;
+ // `UnsafeCell` supplies the interior mutability that `Sync` requires of a
+@@ -71,7 +96,7 @@
+ unsafe impl Sync for MainTable {}
+ 
+ #[cfg(not(reemplazo_harness))]
+-static MAIN_TABLE: MainTable = MainTable(UnsafeCell::new([0; MAX_KEYS]));
++static MAIN_TABLE: MainTable = MainTable(UnsafeCell::new([0; TLS_BYTES / SLOT_BYTES]));
+ 
+ /// Set once `MAIN_TABLE` is the live FS base.
+ #[cfg(not(reemplazo_harness))]
+@@ -84,13 +109,20 @@
+ /// The kernel's `tls_set` (row 55).
+ #[cfg(not(reemplazo_harness))]
+ const NR_TLS_SET: u64 = 55;
++/// The memory calls that make and release a chunk (rows 31 and 32, as the
++/// allocator uses them).
++#[cfg(not(reemplazo_harness))]
++const NR_MMAP: u64 = 31;
++#[cfg(not(reemplazo_harness))]
++const NR_MUNMAP: u64 = 32;
+ 
+ #[cfg(not(reemplazo_harness))]
+ #[inline]
+ unsafe fn slot_load(index: usize) -> *mut u8 {
+     let value: usize;
+-    // SAFETY: `index` was checked against `MAX_KEYS` by `slot_of`, and the
+-    // kernel's FS base names this thread's live `KEY_TABLE_BYTES` block.
++    // SAFETY: `index` is below `FIXED_KEYS` (the caller checks), so the offset
++    // lies in the fixed table, and the kernel's FS base names this thread's live
++    // `TLS_BYTES` block.
+     unsafe {
+         core::arch::asm!(
+             "mov {value}, qword ptr fs:[{offset}]",
+@@ -105,8 +137,7 @@
+ #[cfg(not(reemplazo_harness))]
+ #[inline]
+ unsafe fn slot_store(index: usize, value: *mut u8) {
+-    // SAFETY: `index` was checked against `MAX_KEYS` by `slot_of`, and the
+-    // kernel's FS base names this thread's live `KEY_TABLE_BYTES` block.
++    // SAFETY: as `slot_load`.
+     unsafe {
+         core::arch::asm!(
+             "mov qword ptr fs:[{offset}], {value}",
+@@ -117,20 +148,52 @@
+     }
+ }
+ 
++/// The head of the calling thread's chunk list.
++#[cfg(not(reemplazo_harness))]
++#[inline]
++unsafe fn ext_load() -> usize {
++    let value: usize;
++    // SAFETY: `EXT_HEAD_OFFSET` is the last word of the thread's live TLS block.
++    unsafe {
++        core::arch::asm!(
++            "mov {value}, qword ptr fs:[{offset}]",
++            value = out(reg) value,
++            offset = const EXT_HEAD_OFFSET,
++            options(nostack, readonly, preserves_flags),
++        );
++    }
++    value
++}
++
++#[cfg(not(reemplazo_harness))]
++#[inline]
++unsafe fn ext_store(value: usize) {
++    // SAFETY: as `ext_load`.
++    unsafe {
++        core::arch::asm!(
++            "mov qword ptr fs:[{offset}], {value}",
++            offset = const EXT_HEAD_OFFSET,
++            value = in(reg) value,
++            options(nostack, preserves_flags),
++        );
++    }
++}
++
+ #[cfg(reemplazo_harness)]
+ std::thread_local! {
+-    /// The host harness has no FS base; a real host thread-local stands in for
+-    /// the per-thread table, so the same `get`/`set` logic is exercised on
+-    /// genuinely distinct threads.
+-    static HARNESS_TABLE: UnsafeCell<[usize; MAX_KEYS]> =
+-        const { UnsafeCell::new([0; MAX_KEYS]) };
++    /// The host harness has no FS base; host thread-locals stand in for the
++    /// per-thread block, so the same `get`/`set` logic is exercised on genuinely
++    /// distinct threads.
++    static HARNESS_TABLE: UnsafeCell<[usize; FIXED_KEYS]> =
++        const { UnsafeCell::new([0; FIXED_KEYS]) };
++    static HARNESS_EXT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+ }
+ 
+ #[cfg(reemplazo_harness)]
+ #[inline]
+ unsafe fn slot_load(index: usize) -> *mut u8 {
+     HARNESS_TABLE.with(|table| {
+-        // SAFETY: `index` was checked against `MAX_KEYS` by `slot_of`; only the
++        // SAFETY: `index` is below `FIXED_KEYS` (the caller checks); only the
+         // owning host thread touches its table.
+         unsafe { *table.get().cast::<usize>().add(index) as *mut u8 }
+     })
+@@ -145,6 +208,125 @@
+     })
+ }
+ 
++#[cfg(reemplazo_harness)]
++#[inline]
++unsafe fn ext_load() -> usize {
++    HARNESS_EXT.with(|head| head.get())
++}
++
++#[cfg(reemplazo_harness)]
++#[inline]
++unsafe fn ext_store(value: usize) {
++    HARNESS_EXT.with(|head| head.set(value));
++}
++
++/// A new chunk of zeroed values, which stays until [`free_chunk`].
++#[cfg(not(reemplazo_harness))]
++fn new_chunk() -> *mut Chunk {
++    // SAFETY: the seam receives the live mmap number and the chunk's length; no
++    // pointer argument crosses the privilege boundary.
++    let result = unsafe { crate::sys::reemplazo::reemplazo_syscall(NR_MMAP, CHUNK_BYTES as u64, 0) };
++    if result <= 0 {
++        rtabort!("out of memory for TLS keys");
++    }
++    let chunk = result as usize as *mut Chunk;
++    // SAFETY: the mapping is `CHUNK_BYTES` long, writable and ours alone, so
++    // every value starts null (the kernel zeroes its pages; this makes it plain).
++    unsafe { core::ptr::write_bytes(chunk.cast::<u8>(), 0, CHUNK_BYTES) };
++    chunk
++}
++
++/// Gives a chunk back. The caller has unlinked it.
++#[cfg(not(reemplazo_harness))]
++fn free_chunk(chunk: *mut Chunk) {
++    // SAFETY: `chunk` is a mapping of `CHUNK_BYTES` made by `new_chunk`, and it
++    // is released once.
++    let result = unsafe { crate::sys::reemplazo::reemplazo_syscall(NR_MUNMAP, chunk as u64, CHUNK_BYTES as u64) };
++    if result != 0 {
++        rtabort!("a TLS key chunk was refused its release");
++    }
++}
++
++#[cfg(reemplazo_harness)]
++fn new_chunk() -> *mut Chunk {
++    std::boxed::Box::into_raw(std::boxed::Box::new(Chunk {
++        next: AtomicUsize::new(0),
++        values: [const { AtomicUsize::new(0) }; CHUNK_VALUES],
++    }))
++}
++
++#[cfg(reemplazo_harness)]
++fn free_chunk(chunk: *mut Chunk) {
++    // SAFETY: `chunk` came from `new_chunk` (a `Box`) and is released once.
++    drop(unsafe { std::boxed::Box::from_raw(chunk) });
++}
++
++/// Chunk number `n` of the calling thread's list, or null when it has none. With
++/// `create`, the missing chunks up to `n` are made and linked first.
++///
++/// # Safety
++///
++/// Only the calling thread uses its own list, so no other thread reads or
++/// writes the links while this walks them.
++unsafe fn thread_chunk(n: usize, create: bool) -> *mut Chunk {
++    let mut before: Option<*mut Chunk> = None;
++    let mut chunk = unsafe { ext_load() } as *mut Chunk;
++    for depth in 0..=n {
++        if chunk.is_null() {
++            if !create {
++                return core::ptr::null_mut();
++            }
++            let fresh = new_chunk();
++            match before {
++                // SAFETY: `before` is a live chunk of this list (see above).
++                Some(previous) => unsafe { (*previous).next.store(fresh as usize, Ordering::Relaxed) },
++                None => unsafe { ext_store(fresh as usize) },
++            }
++            chunk = fresh;
++        }
++        if depth == n {
++            break;
++        }
++        before = Some(chunk);
++        // SAFETY: a non-null link of this list is a live chunk (see above).
++        chunk = unsafe { (*chunk).next.load(Ordering::Relaxed) } as *mut Chunk;
++    }
++    chunk
++}
++
++/// Chunk number `n` of the destructors' list, made when `create` is set. Chunks
++/// are never freed, so the returned reference is valid for the whole process.
++fn global_chunk(n: usize, create: bool) -> *mut Chunk {
++    let mut link: &AtomicUsize = &DTOR_CHUNKS;
++    let mut chunk: *mut Chunk = core::ptr::null_mut();
++    for _ in 0..=n {
++        chunk = link.load(Ordering::Acquire) as *mut Chunk;
++        if chunk.is_null() {
++            if !create {
++                return core::ptr::null_mut();
++            }
++            let fresh = new_chunk();
++            match link.compare_exchange(0, fresh as usize, Ordering::AcqRel, Ordering::Acquire) {
++                Ok(_) => chunk = fresh,
++                Err(winner) => {
++                    free_chunk(fresh);
++                    chunk = winner as *mut Chunk;
++                }
++            }
++        }
++        // SAFETY: `chunk` is a live chunk of the list, never freed, so its link
++        // lives for the whole process.
++        link = unsafe { &(*chunk).next };
++    }
++    chunk
++}
++
++/// The chunk and the offset of key `index` (which is at least `FIXED_KEYS`).
++fn chunk_and_offset(index: usize) -> (usize, usize) {
++    let beyond = index - FIXED_KEYS;
++    (beyond / CHUNK_VALUES, beyond % CHUNK_VALUES)
++}
++
+ /// Publishes the calling thread's table when it is the main thread, and does
+ /// nothing in a spawned thread (the kernel already set its FS base).
+ #[cfg(not(reemplazo_harness))]
+@@ -204,11 +386,8 @@
+         // Relaxed is enough for uniqueness; the atomic also prevents duplicate
+         // claims if two threads force the same `LazyKey` concurrently.
+         let index = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+-        if index >= MAX_KEYS {
+-            rtabort!("out of TLS keys");
+-        }
+-        let Some(dtor) = DTORS.get(index) else {
+-            rtabort!("invalid TLS key");
++        let Some(dtor) = dtor_slot(index, true) else {
++            rtabort!("out of memory for TLS keys");
+         };
+         let token = match index.checked_add(1) {
+             Some(token) => token,
+@@ -231,11 +410,64 @@
+     }
+ }
+ 
++/// The destructor slot of key `index`: a static for the fixed keys, a slot of a
++/// chunk beyond them (made when `create` is set).
++fn dtor_slot(index: usize, create: bool) -> Option<&'static AtomicUsize> {
++    if index < FIXED_KEYS {
++        return Some(&DTORS[index]);
++    }
++    let (n, at) = chunk_and_offset(index);
++    let chunk = global_chunk(n, create);
++    if chunk.is_null() {
++        return None;
++    }
++    // SAFETY: a chunk of the destructors' list is never freed.
++    Some(unsafe { &(*chunk).values[at] })
++}
++
++/// Loads the value of key `index` in the calling thread's table.
++///
++/// # Safety
++///
++/// `index` must be a key claimed by `LazyKey::force`; the thread's table is live.
++unsafe fn slot_value(index: usize) -> *mut u8 {
++    if index < FIXED_KEYS {
++        // SAFETY: the index is in the fixed table, as the caller's contract says.
++        return unsafe { slot_load(index) };
++    }
++    let (n, at) = chunk_and_offset(index);
++    // SAFETY: the list is this thread's own (see `thread_chunk`).
++    let chunk = unsafe { thread_chunk(n, false) };
++    if chunk.is_null() {
++        return core::ptr::null_mut();
++    }
++    // SAFETY: `chunk` is live and `at` is below `CHUNK_VALUES`.
++    unsafe { (*chunk).values[at].load(Ordering::Relaxed) as *mut u8 }
++}
++
++/// Stores `value` under key `index` in the calling thread's table.
++///
++/// # Safety
++///
++/// As [`slot_value`].
++unsafe fn store_slot_value(index: usize, value: *mut u8) {
++    if index < FIXED_KEYS {
++        // SAFETY: as `slot_value`.
++        unsafe { slot_store(index, value) };
++        return;
++    }
++    let (n, at) = chunk_and_offset(index);
++    // SAFETY: as `slot_value`; the chunk is made when it is missing.
++    let chunk = unsafe { thread_chunk(n, true) };
++    // SAFETY: `chunk` is live and `at` is below `CHUNK_VALUES`.
++    unsafe { (*chunk).values[at].store(value as usize, Ordering::Relaxed) };
++}
++
+ fn slot_of(key: Key) -> usize {
+     let Some(expected) = key.slot.checked_add(1) else {
+         rtabort!("invalid TLS key");
+     };
+-    if key.slot >= MAX_KEYS || expected != key.generation {
++    if expected != key.generation {
+         rtabort!("stale TLS key");
+     }
+     key.slot
+@@ -255,9 +487,9 @@
+ pub unsafe fn get(key: Key) -> *mut u8 {
+     ensure_thread_local();
+     let slot = slot_of(key);
+-    // SAFETY: `slot_of` checked the slot index; the table belongs to this
+-    // thread and is live for as long as the thread (or the process) runs.
+-    unsafe { slot_load(slot) }
++    // SAFETY: `slot_of` checked the key; the table belongs to this thread and is
++    // live for as long as the thread (or the process) runs.
++    unsafe { slot_value(slot) }
+ }
+ 
+ /// Stores `value` under `key` in the calling thread's table without inspecting
+@@ -275,7 +507,7 @@
+     ensure_thread_local();
+     let slot = slot_of(key);
+     // SAFETY: as `get`.
+-    unsafe { slot_store(slot, value) }
++    unsafe { store_slot_value(slot, value) }
+ }
+ 
+ /// The hard cap on destructor rounds — the upstream key-based precedent
+@@ -285,9 +517,10 @@
+ const MAX_DTOR_ROUNDS: usize = 5;
+ 
+ /// Runs every registered TLS destructor **of the calling thread** — UAL-8's
+-/// thread-exit walk over that thread's own table.
++/// thread-exit walk over that thread's own values — and then gives back the
++/// chunks of those values.
+ ///
+-/// One round visits every claimed slot that has a registered destructor and a
++/// One round visits every claimed key that has a registered destructor and a
+ /// non-null value on this thread, calls it, and records whether the stored
+ /// value changed; rounds repeat while something changed, up to
+ /// [`MAX_DTOR_ROUNDS`]. Two passes are the common case: the first runs the
+@@ -296,10 +529,6 @@
+ /// `rt::thread_cleanup` after them. A pass that changes nothing stops the
+ /// walk — the documented upstream trade-off is a leak, never a hang.
+ ///
+-/// The values live in the per-thread table, so a thread's exit only tears down
+-/// that thread's values; every other thread's table (the main thread's
+-/// included) is untouched beside it.
+-///
+ /// # Safety
+ ///
+ /// May only run at thread exit (the trampoline for a spawned thread,
+@@ -312,16 +541,16 @@
+         let count = NEXT_SLOT.load(Ordering::Acquire);
+         let mut changed = false;
+         for index in 0..count {
+-            let Some(dtor) = DTORS.get(index) else {
+-                break;
++            let Some(dtor) = dtor_slot(index, false) else {
++                continue;
+             };
+             let dtor = dtor.load(Ordering::Relaxed);
+             if dtor == 0 {
+                 continue;
+             }
+-            // SAFETY: `index < count <= MAX_KEYS`, and the slot belongs to
+-            // this thread's live table.
+-            let value = unsafe { slot_load(index) };
++            // SAFETY: `index` is a claimed key, and the walk reads this thread's
++            // own values only.
++            let value = unsafe { slot_value(index) };
+             if value.is_null() {
+                 continue;
+             }
+@@ -335,7 +564,7 @@
+             unsafe { dtor(value) };
+             // SAFETY: as above; re-read to see whether the destructor changed
+             // this thread's value (the rounds' termination condition).
+-            if unsafe { slot_load(index) } != value {
++            if unsafe { slot_value(index) } != value {
+                 changed = true;
+             }
+         }
+@@ -343,4 +572,19 @@
+             break;
+         }
+     }
++    release_thread_chunks();
++}
++
++/// Gives back the chunks of the calling thread's values, after its destructors
++/// ran. The list is unlinked from the thread first, so nothing reaches it again.
++fn release_thread_chunks() {
++    // SAFETY: the calling thread owns its list; it is detached here.
++    let mut chunk = unsafe { ext_load() } as *mut Chunk;
++    unsafe { ext_store(0) };
++    while !chunk.is_null() {
++        // SAFETY: a link of the detached list is a live chunk made by `new_chunk`.
++        let next = unsafe { (*chunk).next.load(Ordering::Relaxed) } as *mut Chunk;
++        free_chunk(chunk);
++        chunk = next;
++    }
+ }

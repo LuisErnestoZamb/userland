@@ -12,7 +12,7 @@ temporarily and restore it — same restore-and-verify discipline, one extra
 restored path.
 
 Gates: the patch series prepares, the harness compiles with
-`-D warnings`, 27 tests pass, and each of the fifteen required mutations turns
+`-D warnings`, 28 tests pass, and each of the sixteen required mutations turns
 the suite red for its named witness. The thread/futex/yield/clock numbers
 and the per-process mapping cap are re-read from the live kernel sources on
 every run and pinned against the backends' own constants, and the seam's
@@ -47,7 +47,7 @@ SEAM = TREE / "std/src/sys/reemplazo.rs"
 KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 HARNESS = STDPAL / "thread-harness/harness.rs"
 
-EXPECTED_TESTS = "test result: ok. 27 passed;"
+EXPECTED_TESTS = "test result: ok. 28 passed;"
 
 
 def run(
@@ -198,8 +198,8 @@ def assert_pal_constants(caps: dict[str, int]) -> None:
             key_source,
             [
                 f"const NR_TLS_SET: u64 = {caps['NR_TLS_SET']};",
-                "const MAX_KEYS: usize = 256;",
-                "pub(crate) const KEY_TABLE_BYTES: usize = MAX_KEYS * SLOT_BYTES;",
+                "const FIXED_KEYS: usize = 256;",
+                "pub(crate) const KEY_TABLE_BYTES: usize = FIXED_KEYS * SLOT_BYTES;",
             ],
         ],
         FUTEX_PAL: [
@@ -287,15 +287,26 @@ JOIN_WAIT_BLOCK = """            if fake.threads.get(&tid).is_some_and(|t| t.sta
 
 
 def mutations(
-    thread_source: str, futex_source: str, harness_source: str, nr_clock_monotonic: int
+    thread_source: str,
+    futex_source: str,
+    harness_source: str,
+    key_source: str,
+    nr_clock_monotonic: int,
 ) -> list[tuple[str, Path, str, str]]:
-    """The fifteen mutations, each with its named witness test.
+    """The sixteen mutations, each with its named witness test.
 
-    Ten mutate the generated backends (the `std` side), five mutate the
+    Eleven mutate the generated backends (the `std` side), five mutate the
     fake kernel in `harness.rs` (the kernel-model side — in a host harness
     the model *is* the kernel, so packet 41's kernel-layer mutations land
     there).
     """
+    # The defect the dynamic keys would bring: a value past the fixed table
+    # is not stored where the thread reads it.
+    chunk_value_is_lost = replace_once(
+        key_source,
+        "    unsafe { (*chunk).values[at].store(value as usize, Ordering::Relaxed) };",
+        "    let _ = (chunk, at, value);",
+    )
     skip_dtors = replace_once(
         thread_source,
         "    unsafe { crate::sys::thread_local::key::run_dtors() };\n",
@@ -364,6 +375,8 @@ def mutations(
     return [
         ("trampoline_skips_tls_dtors", THREAD_PAL, skip_dtors,
          "thread_exit_runs_registered_tls_dtors_and_thread_cleanup"),
+        ("key_past_the_table_loses_its_value", KEY_PAL, chunk_value_is_lost,
+         "keys_past_the_fixed_table_keep_their_values_per_thread"),
         ("futex_wake_skips_the_syscall", FUTEX_PAL, wake_skips_syscall,
          "futex_wake_wakes_one_waiter"),
         ("futex_wait_ignores_expected", FUTEX_PAL, wait_ignores_expected,
@@ -411,8 +424,13 @@ def main() -> int:
     original_thread = THREAD_PAL.read_text(encoding="utf-8")
     original_futex = FUTEX_PAL.read_text(encoding="utf-8")
     original_harness = HARNESS.read_text(encoding="utf-8")
+    original_key = KEY_PAL.read_text(encoding="utf-8")
     mutation_cases = mutations(
-        original_thread, original_futex, original_harness, caps["NR_CLOCK_MONOTONIC"]
+        original_thread,
+        original_futex,
+        original_harness,
+        original_key,
+        caps["NR_CLOCK_MONOTONIC"],
     )
     try:
         binary = OUT / "thread-harness"
@@ -428,7 +446,7 @@ def main() -> int:
         print(main_result.stdout, end="", flush=True)
         if EXPECTED_TESTS not in main_result.stdout:
             raise RuntimeError(
-                f"main harness did not run exactly 27 passing tests; see {LOGS / 'tests.log'}"
+                f"main harness did not run exactly 28 passing tests; see {LOGS / 'tests.log'}"
             )
 
         for name, path, mutated, test_name in mutation_cases:
@@ -460,6 +478,7 @@ def main() -> int:
         THREAD_PAL.write_text(original_thread, encoding="utf-8")
         FUTEX_PAL.write_text(original_futex, encoding="utf-8")
         HARNESS.write_text(original_harness, encoding="utf-8")
+        KEY_PAL.write_text(original_key, encoding="utf-8")
 
     if THREAD_PAL.read_text(encoding="utf-8") != original_thread:
         raise RuntimeError("thread PAL was not restored after the mutation sweep")
@@ -467,8 +486,10 @@ def main() -> int:
         raise RuntimeError("futex PAL was not restored after the mutation sweep")
     if HARNESS.read_text(encoding="utf-8") != original_harness:
         raise RuntimeError("harness was not restored after the mutation sweep")
+    if KEY_PAL.read_text(encoding="utf-8") != original_key:
+        raise RuntimeError("key PAL was not restored after the mutation sweep")
     print(
-        f"THREAD_HARNESS_OK tests=27 mutations={len(mutation_cases)} survivors=0"
+        f"THREAD_HARNESS_OK tests=28 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 
