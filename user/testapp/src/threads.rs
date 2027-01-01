@@ -32,26 +32,24 @@ pub extern "C" fn computes(me: u64) -> ! {
     sys::thread_exit(14)
 }
 
-/// A thread and its memory: a page for TLS, and the stack.
+/// A thread and its memory.
 pub struct Worker {
     tid: u32,
-    memory: core::ptr::NonNull<u8>,
+    stack: sys::ThreadStack,
 }
 
 impl Worker {
     pub fn start(entry: extern "C" fn(u64) -> !) -> Result<Self, i64> {
-        let memory = sys::mmap(PAGE + STACK)?;
-        let base = memory.as_ptr() as u64;
-        let top = base + (PAGE + STACK) as u64;
+        let stack = sys::ThreadStack::new(STACK)?;
         // 8 past a multiple of 16 is what a function expects at its entry; the
         // kernel wants a multiple, and these entries never return.
-        match sys::thread_create(entry as *const () as u64, 0, top, base) {
+        match stack.start(entry, 0) {
             tid @ 1.. => Ok(Worker {
                 tid: tid as u32,
-                memory,
+                stack,
             }),
             errno => {
-                let _ = sys::munmap(memory, PAGE + STACK);
+                let _ = stack.release();
                 Err(errno)
             }
         }
@@ -61,7 +59,7 @@ impl Worker {
     pub fn join(self) -> i64 {
         let mut code = 0;
         let joined = sys::thread_join(self.tid, &mut code);
-        let _ = sys::munmap(self.memory, PAGE + STACK);
+        let _ = self.stack.release();
         if joined < 0 { joined } else { code }
     }
 }

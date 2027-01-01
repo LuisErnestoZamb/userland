@@ -273,7 +273,8 @@ pub const ENOENT: i64 = -14;
 pub const EEXIST: i64 = -17;
 /// A file is where a directory must be ([`fs_mkdir`], [`fs_rmdir`]).
 pub const ENOTDIR: i64 = -20;
-/// The file cannot hold what [`fs_write`] has; nothing was written.
+/// The file cannot hold what [`fs_write`] has, or the volume a new file or
+/// directory ([`fs_open`], [`fs_mkdir`]); nothing was written or made.
 pub const ENOSPC: i64 = -28;
 /// The directory has something in it ([`fs_rmdir`]).
 pub const ENOTEMPTY: i64 = -39;
@@ -507,7 +508,8 @@ pub fn log_read(seq: u32, buf: &mut [u8; 512]) -> i64 {
 // --- Hito 4: filesystem syscalls -----------------------------------------
 
 /// Open a volume path. `path` must be absolute, ≤256 bytes and free of
-/// `.`/`..`; the kernel returns an opaque fd (negative = errno).
+/// `.`/`..`; the kernel returns an opaque fd (negative = errno). With [`O_CREAT`],
+/// [`ENOSPC`] when the volume has no place for a new file.
 #[inline]
 pub fn fs_open(path: &[u8], flags: u64) -> i64 {
     arch::syscall3(NR_OPEN, path.as_ptr() as u64, path.len() as u64, flags)
@@ -590,8 +592,8 @@ pub fn fs_unlink(path: &[u8]) -> i64 {
 }
 
 /// Create an empty directory. Its parent must exist ([`ENOENT`]) and the name be
-/// free ([`EEXIST`]). [`EPERM`] when the volume is full or the program may not
-/// use the path.
+/// free ([`EEXIST`]). [`ENOSPC`] when the volume is full, [`EPERM`] when the program
+/// may not use the path.
 #[inline]
 pub fn fs_mkdir(path: &[u8]) -> i64 {
     arch::syscall2(NR_FS_MKDIR, path.as_ptr() as u64, path.len() as u64)
@@ -1487,10 +1489,92 @@ pub fn ipc_close() -> i64 {
 /// Create a thread in the calling process. `stack_top` is the aligned
 /// one-past-end of a caller-owned user stack and `tls` its nonzero aligned FS
 /// base. The new thread starts with `arg` in `rdi`, shares the process CR3,
-/// and first runs at a yield, park, or PIT preemption point.
+/// and first runs at a yield, park, or PIT preemption point. [`ThreadStack`] is
+/// memory for both, with a guard below the stack.
 #[inline]
 pub fn thread_create(entry: u64, arg: u64, stack_top: u64, tls: u64) -> i64 {
     arch::syscall4(NR_THREAD_CREATE, entry, arg, stack_top, tls)
+}
+
+/// Where things are in the mapping of a [`ThreadStack`]: the stack from its start,
+/// and the TLS block above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadLayout {
+    /// Bytes of stack, in whole pages. The TLS block starts there.
+    stack: usize,
+    /// Bytes of the mapping.
+    len: usize,
+}
+
+impl ThreadLayout {
+    /// At least `stack` bytes of stack. `None` for none at all, or for more than
+    /// can be counted.
+    fn of(stack: usize) -> Option<Self> {
+        if stack == 0 {
+            return None;
+        }
+        let stack = stack.checked_next_multiple_of(ThreadStack::PAGE)?;
+        let len = stack.checked_add(ThreadStack::TLS_BYTES)?;
+        Some(Self { stack, len })
+    }
+}
+
+/// The memory of one thread: a stack, and a zeroed page for its TLS above it.
+///
+/// The stack is at the start of a mapping, and the kernel keeps the page below
+/// every mapping unmapped while the mapping lives ([`mmap`]). So a stack that
+/// overflows is a page fault, which ends the process, and not a write into the
+/// TLS or the memory of another thread. `std` does the same for its threads.
+///
+/// Dropping it does not release it, because a thread may still be on it: that is
+/// [`release`](Self::release), after [`thread_join`].
+#[derive(Debug)]
+pub struct ThreadStack {
+    base: core::ptr::NonNull<u8>,
+    layout: ThreadLayout,
+}
+
+impl ThreadStack {
+    const PAGE: usize = 4096;
+    /// Bytes of the TLS block.
+    pub const TLS_BYTES: usize = Self::PAGE;
+
+    /// Map at least `stack` bytes of stack, in whole pages. [`EINVAL`] for zero or
+    /// more than an address can say, and the errnos of [`mmap`].
+    pub fn new(stack: usize) -> Result<Self, i64> {
+        let layout = ThreadLayout::of(stack).ok_or(EINVAL)?;
+        let base = mmap(layout.len)?;
+        Ok(Self { base, layout })
+    }
+
+    /// The lowest byte of the stack. The page below it is not mapped.
+    pub fn base(&self) -> u64 {
+        self.base.as_ptr() as u64
+    }
+
+    /// Where the stack starts to grow down from, and the TLS block starts.
+    pub fn top(&self) -> u64 {
+        self.base() + self.layout.stack as u64
+    }
+
+    /// The TLS block, which is the FS base of a thread that [`start`](Self::start)
+    /// makes.
+    pub fn tls(&self) -> *mut u8 {
+        self.base.as_ptr().wrapping_add(self.layout.stack)
+    }
+
+    /// [`thread_create`] on this stack: a tid, or a negative errno. At most one
+    /// thread may be on it at one time.
+    pub fn start(&self, entry: extern "C" fn(u64) -> !, arg: u64) -> i64 {
+        let entry = entry as *const () as u64;
+        thread_create(entry, arg, self.top(), self.tls() as u64)
+    }
+
+    /// Give the memory back, when no thread is on it any more. `0` or the errno of
+    /// [`munmap`].
+    pub fn release(self) -> i64 {
+        munmap(self.base, self.layout.len)
+    }
 }
 
 /// Wait for one process-local tid and write its exit code exactly once.
@@ -1641,6 +1725,31 @@ mod arch {
 mod tests {
     use super::{EVENT_RECORD_LEN, EventRecord, IPC_TAG, PID_SLOT_BITS, ipc_handle};
     use super::{FILE_FD_TAG, PIPE_FD_TAG, Stdio, stdio_map};
+    use super::{ThreadLayout, ThreadStack};
+
+    /// The TLS block above the stack, so that the stack is at the start of the
+    /// mapping, where the kernel's guard is.
+    #[test]
+    fn a_thread_stack_is_at_the_start_of_its_mapping() {
+        let stack = ThreadStack {
+            base: core::ptr::NonNull::dangling(),
+            layout: ThreadLayout::of(64 * 1024).expect("a layout"),
+        };
+        assert_eq!(stack.top() - stack.base(), 64 * 1024);
+        assert_eq!(stack.tls() as u64, stack.top());
+        assert_eq!(stack.layout.len, 64 * 1024 + ThreadStack::TLS_BYTES);
+    }
+
+    #[test]
+    fn a_thread_stack_has_whole_pages() {
+        let sizes = |stack| ThreadLayout::of(stack).map(|it| (it.stack, it.len));
+        assert_eq!(sizes(1), Some((4096, 8192)));
+        assert_eq!(sizes(4096), Some((4096, 8192)));
+        assert_eq!(sizes(4097), Some((8192, 12288)));
+        for refused in [0, usize::MAX, usize::MAX - 4095] {
+            assert_eq!(sizes(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn the_stdio_map_has_the_three_values_in_order() {

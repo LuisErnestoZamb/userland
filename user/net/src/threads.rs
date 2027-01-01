@@ -4,7 +4,8 @@
 //! switch can let the worker publish STAGE and then let main observe it. The
 //! second half uses a futex handoff, join-once, and the finite/no-progress
 //! timeout paths. Every spin is bounded so a broken scheduler fails the lane
-//! instead of hanging it.
+//! instead of hanging it. Before that, the kernel is asked about the guard below
+//! the stacks of `userlib::ThreadStack` (issue #78).
 
 use userlib as sys;
 
@@ -12,6 +13,7 @@ use super::{die, expect};
 
 const STACK_BYTES: usize = 64 * 1024;
 const TLS_BYTES: usize = 4096;
+const PAGE: u64 = 4096;
 const MAX_SPINS: u32 = 50_000_000;
 const MAIN_MARK: u64 = 0x4d41_494e_5f54_4c53;
 const WORKER_MARK: u64 = 0x574f_524b_4552_4c53;
@@ -117,21 +119,16 @@ extern "C" fn joins_and_wakes(tid: u64) -> ! {
 /// them. The end of the other wakes both, main first, which slept first: the one
 /// that joined can go on then, so main must sleep again and not give up.
 fn prove_an_end_wakes_who_can_go_on() {
-    const ROOM: usize = TLS_BYTES + STACK_BYTES;
     let start = |entry: extern "C" fn(u64) -> !, arg: u64| {
-        let Ok(room) = sys::mmap(ROOM) else {
-            die(b"waiter mapping refused")
-        };
-        let base = room.as_ptr() as u64;
-        let entry = entry as *const () as usize as u64;
-        let tid = sys::thread_create(entry, arg, base + ROOM as u64, base);
+        let stack = new_stack();
+        let tid = stack.start(entry, arg);
         expect(tid > 0, b"waiter thread refused");
-        (tid as u32, room)
+        (tid as u32, stack)
     };
     write(STAGE, STAGE_EMPTY);
     write(WORD, 0);
-    let (ends, ends_room) = start(ends_soon, 0);
-    let (joins, joins_room) = start(joins_and_wakes, u64::from(ends));
+    let (ends, ends_stack) = start(ends_soon, 0);
+    let (joins, joins_stack) = start(joins_and_wakes, u64::from(ends));
     expect(
         sys::futex_wait(cell(WORD), 0, 0) == 0,
         b"futex wait gave up beside a thread that could go on",
@@ -143,8 +140,41 @@ fn prove_an_end_wakes_who_can_go_on() {
         sys::thread_join(joins, &mut code) == 0 && code == 0,
         b"waiter join",
     );
-    for room in [ends_room, joins_room] {
-        expect(sys::munmap(room, ROOM) == 0, b"waiter unmap");
+    for stack in [ends_stack, joins_stack] {
+        expect(stack.release() == 0, b"waiter unmap");
+    }
+}
+
+fn new_stack() -> sys::ThreadStack {
+    match sys::ThreadStack::new(STACK_BYTES) {
+        Ok(stack) => stack,
+        Err(_) => die(b"thread stack mapping refused"),
+    }
+}
+
+/// Is the page at `page` mapped? The kernel checks the address of a futex, and
+/// nobody waits at one of these, so nothing is touched or woken.
+fn is_mapped(page: u64) -> bool {
+    let woken = sys::futex_wake(page as *const u32, 1);
+    expect(woken == 0 || woken == sys::EFAULT, b"stack guard probe");
+    woken == 0
+}
+
+/// Below each of two stacks that live at one time there is a page that is not
+/// mapped, and all of the stack and its TLS block is.
+fn prove_the_guard_below_a_stack() {
+    let stacks = [new_stack(), new_stack()];
+    for stack in &stacks {
+        expect(!is_mapped(stack.base() - PAGE), b"no guard below a stack");
+        let end = stack.tls() as u64 + sys::ThreadStack::TLS_BYTES as u64;
+        let mut page = stack.base();
+        while page < end {
+            expect(is_mapped(page), b"a hole in a thread stack");
+            page += PAGE;
+        }
+    }
+    for stack in stacks {
+        expect(stack.release() == 0, b"guarded stack unmap");
     }
 }
 
@@ -174,27 +204,16 @@ pub fn prove() {
         b"main TLS publication",
     );
 
-    let worker_stack = match sys::mmap(STACK_BYTES) {
-        Ok(ptr) => ptr,
-        Err(_) => die(b"worker stack mapping refused"),
-    };
-    let worker_tls = match sys::mmap(TLS_BYTES) {
-        Ok(ptr) => ptr,
-        Err(_) => die(b"worker TLS mapping refused"),
-    };
-    // SAFETY: worker_tls names a fresh 4 KiB writable mapping and u64 aligned.
-    unsafe { (worker_tls.as_ptr().cast::<u64>()).write(WORKER_MARK) };
+    prove_the_guard_below_a_stack();
+    let worker_stack = new_stack();
+    // SAFETY: the TLS block is the last page of a fresh writable mapping, so it is
+    // aligned for u64, and no thread runs on that mapping yet.
+    unsafe { worker_stack.tls().cast::<u64>().write(WORKER_MARK) };
     write(STAGE, STAGE_EMPTY);
     write(STOP, 0);
     write(WORD, 0);
 
-    let stack_top = worker_stack.as_ptr() as u64 + STACK_BYTES as u64;
-    let tid = sys::thread_create(
-        worker as *const () as usize as u64,
-        worker_tls.as_ptr() as u64,
-        stack_top,
-        worker_tls.as_ptr() as u64,
-    );
+    let tid = worker_stack.start(worker, worker_stack.tls() as u64);
     expect(tid > 0, b"thread_create refused valid context");
 
     // No syscall in this loop: only PIT preemption lets the worker start, then
@@ -243,11 +262,7 @@ pub fn prove() {
         sys::thread_join(u32::MAX, &mut code) == sys::EINVAL,
         b"foreign tid accepted",
     );
-    expect(
-        sys::munmap(worker_stack, STACK_BYTES) == 0,
-        b"worker stack unmap",
-    );
-    expect(sys::munmap(worker_tls, TLS_BYTES) == 0, b"worker TLS unmap");
+    expect(worker_stack.release() == 0, b"worker stack unmap");
     prove_an_end_wakes_who_can_go_on();
     sys::write_str("USER_THREAD_OK\n");
 
