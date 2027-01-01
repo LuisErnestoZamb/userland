@@ -1,4 +1,4 @@
-//! UAL-4b shared-surface proof, run between the legacy editor and network tests.
+//! UAL-4b shared-surface proof, run between the legacy file and network tests.
 //!
 //! Pixels are written with ordinary CPL3 stores. The kernel then samples the
 //! same bytes through physical frames, after which stale handles and stale VAs

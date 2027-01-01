@@ -2,11 +2,8 @@
 //!
 //! The kernel's U1 loader has **one** capture slot (`hello`), so the
 //! `smoke-user` ISO can only stage one user process at a time. This module
-//! is the byte-for-byte proof body of `user/edit/src/main.rs` (console
-//! round-trip, FS syscalls, gap-buffer save/read-back) without its REPL;
-//! `main.rs` calls [`prove`] before its own network proof. Once the loader
-//! gains a second capture slot these proofs can move back to `user/edit`
-//! and run as a separate process — see the hito-5 report.
+//! is the console round-trip, the FS syscalls and the save/read-back of a
+//! file; `main.rs` calls [`prove`] before its own network proof.
 
 use userlib as sys;
 
@@ -17,107 +14,18 @@ const DIR_CAP: usize = 8 * sys::DIRENT_LEN;
 
 const DOC_PATH: &[u8] = b"/NOTES.TXT";
 const DIR_PATH: &[u8] = b"/DOC";
-const INSERT: &[u8] = b"user edit ok\n";
+const INSERT: &[u8] = b"user save ok\n";
 
 // Non-zero initial bytes keep every buffer in .data: an all-zero static
 // lands in .bss and rust-lld emits a second R|W PT_LOAD that the U1
 // loader refuses as `AlreadyMapped`.
-static mut GAP: gapbuf::Gap<DOC_CAP> = gapbuf::Gap::new();
 static mut EXPECTED: [u8; DOC_CAP] = [b' '; DOC_CAP];
 static mut BACK: [u8; DOC_CAP] = [b' '; DOC_CAP];
 static mut STAT_BUF: [u8; STAT_CAP] = [b' '; STAT_CAP];
 static mut DIR_BUF: [u8; DIR_CAP] = [b' '; DIR_CAP];
 static mut LINE: [u8; LINE_CAP] = [b' '; LINE_CAP];
 
-/// Pure, fixed-capacity gap buffer: `front ++ gap ++ back`, with every
-/// offset checked and no allocation. `copy_within` does the movement.
-mod gapbuf {
-    #![forbid(unsafe_code)]
-
-    pub struct Gap<const N: usize> {
-        data: [u8; N],
-        gap_start: usize,
-        gap_end: usize,
-    }
-
-    impl<const N: usize> Gap<N> {
-        pub const fn new() -> Self {
-            Self {
-                data: [b' '; N],
-                gap_start: 0,
-                gap_end: N,
-            }
-        }
-
-        pub fn load(&mut self, src: &[u8]) -> bool {
-            if src.len() > N {
-                return false;
-            }
-            self.data[..src.len()].copy_from_slice(src);
-            self.gap_start = src.len();
-            self.gap_end = N;
-            true
-        }
-
-        pub fn len(&self) -> usize {
-            self.gap_start + (N - self.gap_end)
-        }
-
-        fn move_gap(&mut self, pos: usize) -> bool {
-            if pos > self.len() {
-                return false;
-            }
-            if pos < self.gap_start {
-                let n = self.gap_start - pos;
-                self.data.copy_within(pos..self.gap_start, self.gap_end - n);
-                self.gap_start = pos;
-                self.gap_end -= n;
-            } else if pos > self.gap_start {
-                let n = pos - self.gap_start;
-                self.data
-                    .copy_within(self.gap_end..self.gap_end + n, self.gap_start);
-                self.gap_start = pos;
-                self.gap_end += n;
-            }
-            true
-        }
-
-        pub fn insert(&mut self, pos: usize, bytes: &[u8]) -> bool {
-            if pos > self.len() || bytes.len() > N.saturating_sub(self.len()) {
-                return false;
-            }
-            if bytes.len() > self.gap_end - self.gap_start && !self.move_gap(self.len()) {
-                return false;
-            }
-            if !self.move_gap(pos) {
-                return false;
-            }
-            self.data[pos..pos + bytes.len()].copy_from_slice(bytes);
-            self.gap_start += bytes.len();
-            true
-        }
-
-        pub fn copy_out(&self, out: &mut [u8]) -> usize {
-            let n = self.len();
-            if out.len() < n {
-                return 0;
-            }
-            let front = self.gap_start;
-            out[..front].copy_from_slice(&self.data[..front]);
-            out[front..n].copy_from_slice(&self.data[self.gap_end..N]);
-            n
-        }
-    }
-}
-
 // --- Static scratch accessors (single-threaded CPL3 process) -------------
-
-fn gap() -> &'static mut gapbuf::Gap<DOC_CAP> {
-    // SAFETY: single-threaded user process; this is the only reference
-    // handed out to the scratch gap buffer and it is dropped before the
-    // next syscall or accessor call.
-    unsafe { &mut *core::ptr::addr_of_mut!(GAP) }
-}
 
 fn expected() -> &'static mut [u8; DOC_CAP] {
     // SAFETY: single-threaded, one live borrow at a time, no IRQ in CPL3
@@ -159,9 +67,8 @@ fn expect(ok: bool, what: &[u8]) {
     }
 }
 
-/// Console + VGA round-trip, FS syscalls and editor proof (U3 + U4), in
-/// the same order as `user/edit`'s `main` so `smoke-user`'s marker chain
-/// is unchanged.
+/// Console + VGA round-trip, FS syscalls and save proof (U3 + U4), in
+/// the order of `smoke-user`'s marker chain.
 pub fn prove() {
     match sys::console_dims() {
         Some((cols, rows)) if cols > 0 && rows > 0 => {}
@@ -179,7 +86,7 @@ pub fn prove() {
     sys::write_str("USER_SHELL_OK\n");
 
     fs_proof();
-    editor_proof();
+    save_proof();
     // Keep the REPL scratch buffer mapped (its VMA is the same `brk` as
     // every other static here) even though hito 5 exits before the REPL.
     let _ = line();
@@ -245,22 +152,25 @@ fn fs_proof() {
     sys::write_str("USER_FS_OK\n");
 }
 
-fn editor_proof() {
+/// Insert a line after the first one, save over the file (`O_TRUNC`), and read
+/// it back byte by byte.
+fn save_proof() {
     let fd = sys::fs_open(DOC_PATH, sys::O_RDWR);
     expect(fd > 0, b"reopen /NOTES.TXT");
     let n = sys::fs_read(fd, back());
-    expect(n > 0 && (n as usize) <= DOC_CAP, b"editor read");
+    expect(n > 0 && (n as usize) <= DOC_CAP, b"read before save");
     let n = n as usize;
 
-    let buf = gap();
-    expect(buf.load(&back()[..n]), b"gap load");
     let at = back()[..n]
         .iter()
         .position(|b| *b == b'\n')
         .map_or(n, |i| i + 1);
-    expect(buf.insert(at, INSERT), b"gap insert");
-    let expected_len = buf.copy_out(expected());
-    expect(expected_len == n + INSERT.len(), b"gap copy_out");
+    let expected_len = n + INSERT.len();
+    expect(expected_len <= DOC_CAP, b"document too long");
+    let document = expected();
+    document[..at].copy_from_slice(&back()[..at]);
+    document[at..at + INSERT.len()].copy_from_slice(INSERT);
+    document[at + INSERT.len()..expected_len].copy_from_slice(&back()[at..n]);
 
     expect(sys::fs_close(fd) == 0, b"close before save");
     let out = sys::fs_open(DOC_PATH, sys::O_WRONLY | sys::O_TRUNC);
@@ -286,7 +196,7 @@ fn editor_proof() {
         b"read-back stat",
     );
     expect(sys::fs_close(verify) == 0, b"close after verify");
-    sys::write_str("USER_EDITOR_OK\n");
+    sys::write_str("USER_SAVE_OK\n");
 }
 
 fn eq(a: &[u8], b: &[u8]) -> bool {

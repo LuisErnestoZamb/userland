@@ -1,4 +1,4 @@
-//! Link args for the lanes' test program's ELF (same contract as user/edit).
+//! Link args for the lanes' test program's ELF (same contract as user/shell).
 //!
 //! The script is **target-gated**: this package is also a host-tested library
 //! (`cargo test --lib`), and the

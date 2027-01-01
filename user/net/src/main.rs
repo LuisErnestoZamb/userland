@@ -6,14 +6,14 @@
 //!      checks the packed IPv4 result plus the four written octets,
 //!   2. refuses a non-whitelisted hostname (fail-closed) and malformed
 //!      arguments,
-//!   3. connects to the chat mock on `10.0.2.2:8099`, sends one minimal
+//!   3. connects to the lane's TCP mock on `10.0.2.2:8081`, sends one minimal
 //!      HTTP request, receives the canned reply with bounded `Yield` polls
 //!      (`SockRecv` returns `EAGAIN` when nothing is ready), compares it
 //!      byte-exactly and prints `USER_NET_OK`,
 //!   4. closes the handle and calls `exit(0)` — no infinite kernel-level
-//!      loops, exactly like the hito-4 editor.
+//!      loops.
 //!
-//! The hito-3 console and hito-4 FS/editor proofs run first (see `legacy`)
+//! The hito-3 console and hito-4 FS/save proofs run first (see `legacy`)
 //! because the U1 loader has a single capture slot. UAL-4b's shared-surface
 //! proof then emits `USER_SURFACE_OK` before this process's `USER_NET_OK`.
 //! ABI 74–76's clipboard round-trip proof emits `CLIPBOARD_OK` right after the
@@ -46,10 +46,10 @@ const OP_MS: i64 = 4_000;
 
 const DNS_NAME: &[u8] = b"10.0.2.3";
 const PEER: [u8; 4] = [10, 0, 2, 2];
-const PEER_PORT: u16 = 8099;
+const PEER_PORT: u16 = 8081;
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: mock\r\nConnection: close\r\n\r\n";
 const STATUS: &[u8] = b"HTTP/1.1 200";
-const REPLY: &[u8] = b"reemplazo: mock reply ok";
+const REPLY: &[u8] = b"reemplazo: net reply ok";
 
 // Non-zero initial bytes keep these statics in .data: an all-zero static
 // lands in .bss and rust-lld emits a second R|W PT_LOAD the loader refuses.
@@ -201,7 +201,7 @@ fn net_proof() {
             let _ = sys::yield_now();
         }
     }
-    expect(ok, b"chat mock reply not received");
+    expect(ok, b"mock reply not received");
 
     sys::write_str("USER_NET_OK polls=");
     write_u64(polls as u64);

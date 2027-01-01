@@ -102,8 +102,6 @@ fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect<Pixels> {
 /// A simple, font-free icon drawn from solid rectangles.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
-    Chat,
-    Editor,
     Terminal,
 }
 
@@ -112,18 +110,6 @@ pub fn paint_icon(canvas: &mut Canvas<'_>, at: Point<Pixels>, icon: Icon, color:
     let x = at.x.0;
     let y = at.y.0;
     match icon {
-        Icon::Chat => {
-            canvas.fill_rect(rect(x, y + 1, 8, 6), color);
-            canvas.fill_rect(rect(x + 1, y + 7, 2, 2), color);
-            canvas.fill_rect(rect(x + 3, y + 3, 1, 1), Rgba::from_rgb(theme::CHIP_ACTIVE));
-            canvas.fill_rect(rect(x + 5, y + 3, 1, 1), Rgba::from_rgb(theme::CHIP_ACTIVE));
-        }
-        Icon::Editor => {
-            canvas.stroke_rect(rect(x, y + 1, 7, 9), color);
-            canvas.fill_rect(rect(x + 2, y + 3, 3, 1), color);
-            canvas.fill_rect(rect(x + 2, y + 5, 3, 1), color);
-            canvas.fill_rect(rect(x + 2, y + 7, 2, 1), color);
-        }
         Icon::Terminal => {
             canvas.stroke_rect(rect(x, y + 1, 8, 8), color);
             canvas.fill_rect(rect(x + 2, y + 3, 1, 1), color);

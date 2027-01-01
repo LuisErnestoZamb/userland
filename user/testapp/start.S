@@ -1,4 +1,4 @@
-/* Ring-3 entry for the lanes' test program (same prologue as user/edit). */
+/* Ring-3 entry for the lanes' test program (same prologue as user/shell). */
     .section .text.entry, "ax"
     .globl _start
     .type _start, @function

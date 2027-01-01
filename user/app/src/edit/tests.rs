@@ -45,22 +45,22 @@ fn press<const N: usize>(field: &mut TextField<N>, keys: &[i64], kernel: &mut Ke
 }
 
 #[test]
-fn text_goes_from_the_editor_to_every_other_program() {
+fn text_goes_from_a_document_to_every_other_program() {
     let mut kernel = Kernel::default();
-    let mut editor = field::<256>(Kind::Document, "uno\ndós\ntres".as_bytes());
+    let mut document = field::<256>(Kind::Document, "uno\ndós\ntres".as_bytes());
     // The second line, without its line feed.
     let keys = [sys::KEY_DOWN, sys::KEY_SELECT_END, sys::KEY_CTRL_C];
-    let said = press(&mut editor, &keys, &mut kernel);
+    let said = press(&mut document, &keys, &mut kernel);
     assert_eq!(said, Outcome::Said(Notice::Copied(4)));
-    assert_eq!(editor.bytes(), "uno\ndós\ntres".as_bytes());
+    assert_eq!(document.bytes(), "uno\ndós\ntres".as_bytes());
 
-    let mut chat = field::<64>(Kind::Prompt, b"<>");
-    let said = press(&mut chat, &[sys::KEY_RIGHT, sys::KEY_CTRL_V], &mut kernel);
+    let mut prompt = field::<64>(Kind::Prompt, b"<>");
+    let said = press(&mut prompt, &[sys::KEY_RIGHT, sys::KEY_CTRL_V], &mut kernel);
     assert_eq!(said, Outcome::Said(Notice::Pasted { bytes: 4, lines: 1 }));
-    assert_eq!(chat.bytes(), "<dós>".as_bytes());
+    assert_eq!(prompt.bytes(), "<dós>".as_bytes());
     // As often as wanted, and what is typed next goes after it.
-    press(&mut chat, &[sys::KEY_CTRL_V, b'!'.into()], &mut kernel);
-    assert_eq!(chat.bytes(), "<dósdós!>".as_bytes());
+    press(&mut prompt, &[sys::KEY_CTRL_V, b'!'.into()], &mut kernel);
+    assert_eq!(prompt.bytes(), "<dósdós!>".as_bytes());
 
     // And back from a text that can only be read.
     let mut answer = field::<64>(Kind::ReadOnly, b"answer");
@@ -70,36 +70,36 @@ fn text_goes_from_the_editor_to_every_other_program() {
         &mut kernel,
     );
     press(
-        &mut editor,
+        &mut document,
         &[sys::KEY_CTRL_A, sys::KEY_CTRL_V],
         &mut kernel,
     );
-    assert_eq!(editor.bytes(), b"answer");
+    assert_eq!(document.bytes(), b"answer");
 }
 
 #[test]
 fn a_cut_takes_out_what_it_copied() {
     let mut kernel = Kernel::default();
-    let mut editor = field::<64>(Kind::Document, b"abcdef");
+    let mut document = field::<64>(Kind::Document, b"abcdef");
     let right = sys::KEY_SELECT_RIGHT;
     let keys = [sys::KEY_RIGHT, right, right, sys::KEY_CTRL_X];
-    let said = press(&mut editor, &keys, &mut kernel);
+    let said = press(&mut document, &keys, &mut kernel);
     assert_eq!(said, Outcome::Said(Notice::Cut(2)));
-    assert_eq!((editor.bytes(), editor.caret()), (&b"adef"[..], 1));
+    assert_eq!((document.bytes(), document.caret()), (&b"adef"[..], 1));
     assert_eq!(kernel.copied, b"bc");
 
     // Nothing leaves the text when the kernel did not take it.
     kernel.broken = Some(sys::EFAULT);
     let said = press(
-        &mut editor,
+        &mut document,
         &[sys::KEY_CTRL_A, sys::KEY_CTRL_X],
         &mut kernel,
     );
     assert_eq!(said, Outcome::Said(Notice::Failed(sys::EFAULT)));
-    assert_eq!(editor.bytes(), b"adef");
-    let said = press(&mut editor, &[sys::KEY_CTRL_V], &mut kernel);
+    assert_eq!(document.bytes(), b"adef");
+    let said = press(&mut document, &[sys::KEY_CTRL_V], &mut kernel);
     assert_eq!(said, Outcome::Said(Notice::Failed(sys::EFAULT)));
-    assert_eq!(editor.bytes(), b"adef");
+    assert_eq!(document.bytes(), b"adef");
 }
 
 #[test]
@@ -130,20 +130,20 @@ fn a_text_to_read_cannot_be_changed() {
 #[test]
 fn a_copy_of_the_limit_is_taken_and_one_byte_more_keeps_the_old_one() {
     let mut kernel = Kernel::default();
-    let mut editor = field::<5000>(Kind::Document, &[b'a'; 4096]);
+    let mut document = field::<5000>(Kind::Document, &[b'a'; 4096]);
     let all = [sys::KEY_CTRL_A, sys::KEY_CTRL_C];
-    let said = press(&mut editor, &all, &mut kernel);
+    let said = press(&mut document, &all, &mut kernel);
     assert_eq!(said, Outcome::Said(Notice::Copied(4096)));
     assert_eq!(kernel.copied, [b'a'; 4096]);
 
-    assert_eq!(editor.append(b"b"), 1);
+    assert_eq!(document.append(b"b"), 1);
     for key in [sys::KEY_CTRL_C, sys::KEY_CTRL_X] {
-        let said = press(&mut editor, &[sys::KEY_CTRL_A, key], &mut kernel);
+        let said = press(&mut document, &[sys::KEY_CTRL_A, key], &mut kernel);
         assert_eq!(said, Outcome::Said(Notice::TooLong(4097)));
     }
     // The kernel was not even asked, and a refused cut deletes nothing.
     assert_eq!((kernel.sets, &kernel.copied[..]), (1, &[b'a'; 4096][..]));
-    assert_eq!(editor.bytes().len(), 4097);
+    assert_eq!(document.bytes().len(), 4097);
     assert_eq!(
         Notice::TooLong(4097).to_string(),
         "No se ha copiado nada: son 4097 bytes y el límite es 4096."
@@ -178,9 +178,9 @@ fn pasted_lines_wait_for_the_enter_of_the_person() {
     assert_eq!(outcome, Outcome::Submit);
     assert_eq!(terminal.bytes(), b"rm one\nrm two\n");
     // In a document Enter is a line, and nothing is ever sent.
-    let mut editor = field::<64>(Kind::Document, b"");
-    let outcome = press(&mut editor, &[sys::KEY_ENTER], &mut kernel);
-    assert_eq!((outcome, editor.bytes()), (Outcome::Edited, &b"\n"[..]));
+    let mut document = field::<64>(Kind::Document, b"");
+    let outcome = press(&mut document, &[sys::KEY_ENTER], &mut kernel);
+    assert_eq!((outcome, document.bytes()), (Outcome::Edited, &b"\n"[..]));
 }
 
 /// A carriage return or an escape would do something that nobody sees.

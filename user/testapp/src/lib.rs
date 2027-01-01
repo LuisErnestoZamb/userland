@@ -66,7 +66,7 @@ impl Notes {
         inserted
     }
 
-    /// A key of the editor: it types, selects, copies, cuts or pastes.
+    /// A key of the text: it types, selects, copies, cuts or pastes.
     pub fn key(&mut self, key: i64, clipboard: &mut impl Clipboard) -> Outcome {
         let outcome = self.text.key(key, clipboard);
         let changed = match outcome {

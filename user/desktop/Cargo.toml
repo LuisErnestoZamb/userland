@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Standalone workspace root, exactly like user/edit. The integrator stages
+# Standalone workspace root, exactly like user/shell. The integrator stages
 # the resulting ELF without changing the root workspace's member list.
 [workspace]
 

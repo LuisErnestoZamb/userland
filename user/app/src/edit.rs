@@ -49,11 +49,11 @@ impl Clipboard for SystemClipboard {
 /// What a text is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    /// The Editor's: Enter is a new line.
+    /// A document's: Enter is a new line.
     Document,
-    /// The line of a chat or a terminal: Enter is [`Outcome::Submit`].
+    /// The line of a terminal: Enter is [`Outcome::Submit`].
     Prompt,
-    /// What a chat or a terminal has answered: it can only be copied.
+    /// What a terminal has answered: it can only be copied.
     ReadOnly,
 }
 

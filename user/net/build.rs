@@ -1,4 +1,4 @@
-//! Link args for the hito-4 user editor ELF (same contract as `user/shell`).
+//! Link args for this program's ELF (same contract as `user/shell`).
 
 fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo");

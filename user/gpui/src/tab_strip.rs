@@ -247,7 +247,6 @@ pub fn content(client: Size<Pixels>) -> Rect<Pixels> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TabIcon {
     Chip,
-    Chat,
     Document,
     Terminal,
     /// Any other program.
@@ -673,14 +672,6 @@ pub fn paint_icon(canvas: &mut Canvas<'_>, at: Point<Pixels>, icon: TabIcon, ink
                 canvas.fill_rect(area(x + 13, y + pin, 2, 1), ink);
             }
         }
-        TabIcon::Chat => {
-            canvas.stroke_rounded(area(x + 1, y + 1, 14, 11), 3, ink);
-            canvas.stroke_line(half(9, 24), half(9, 29), ONE, ink);
-            canvas.stroke_line(half(9, 29), half(14, 24), ONE, ink);
-            for dot in [10, 16, 22] {
-                canvas.stroke_line(half(dot, 13), half(dot, 13), ONE + ONE / 2, ink);
-            }
-        }
         TabIcon::Document => {
             canvas.stroke_rounded(area(x + 2, y + 1, 12, 14), 2, ink);
             canvas.fill_rect(area(x + 5, y + 5, 6, 1), ink);
@@ -725,11 +716,11 @@ mod tests {
             icon: TabIcon::Chip,
         },
         Tab {
-            title: "Chat",
-            icon: TabIcon::Chat,
+            title: "Logs",
+            icon: TabIcon::Program,
         },
         Tab {
-            title: "Editor",
+            title: "Notes",
             icon: TabIcon::Document,
         },
         Tab {
@@ -1109,7 +1100,6 @@ mod tests {
     fn icons_stay_in_their_square_and_differ() {
         let icons = [
             TabIcon::Chip,
-            TabIcon::Chat,
             TabIcon::Document,
             TabIcon::Terminal,
             TabIcon::Program,

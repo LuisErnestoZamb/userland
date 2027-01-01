@@ -1,4 +1,4 @@
-//! Link args for the M2 ring-3 desktop ELF (same contract as user/edit).
+//! Link args for the M2 ring-3 desktop ELF (same contract as user/shell).
 //!
 //! The script is **target-gated**: this package is also a host-tested library
 //! (`cargo test --lib` and `xtask`'s dev-dependency), and the ring-3 link

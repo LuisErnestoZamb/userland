@@ -4,7 +4,7 @@
 
 pub use mmpolicy::theme::{CAPTION_TEXT_SIZE, TITLE_TEXT_SIZE, UI_TEXT_SIZE};
 
-/// Body/UI text size in pixels (the desktop's chat, editor and terminal).
+/// Body/UI text size in pixels (the desktop and its programs).
 pub const BODY_PX: u8 = UI_TEXT_SIZE;
 /// Caption text size (button labels, chips, hints).
 pub const CAPTION_PX: u8 = CAPTION_TEXT_SIZE;

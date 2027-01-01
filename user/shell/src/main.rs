@@ -142,7 +142,7 @@ fn execute(raw: &[u8]) {
             sys::write_str(" ms\n");
         }
     } else if eq(cmd, b"apps") {
-        sys::write_str("apps: editor ai chat browser ssh installer (kernel-owned)\n");
+        sys::write_str("apps: ssh installer (kernel-owned)\n");
     } else if eq(cmd, b"exit") {
         sys::exit(0);
     } else if !cmd.is_empty() {

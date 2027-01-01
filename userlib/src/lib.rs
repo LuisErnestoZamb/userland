@@ -389,7 +389,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     arch::syscall3(NR_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
-// --- Raw key events (full-screen editor input) ----------------------------
+// --- Raw key events (full-screen program input) ----------------------------
 
 /// `key_read()` returns `0` when no key is waiting.
 pub const KEY_NONE: i64 = 0;
