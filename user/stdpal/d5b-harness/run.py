@@ -5,9 +5,10 @@ Run from user/stdpal/ with:
 
     python3 d5b-harness/run.py
 
-The syscall numbers, the open flags, the errnos and the volume's slot count are
-re-read from the kernel sources on every run and pinned against the backend's own
-constants, so a drift fails closed.
+The syscall numbers, the open flags, the errnos and the size of a directory record
+are re-read from the kernel sources on every run and pinned against the backend's
+own constants, so a drift fails closed. So is the cursor of `readdir`: the backend
+asks again until the kernel has no more entries, and no number of them is a limit.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ KERNEL_REPO = Path(
 OUT = STDPAL / "target" / "d5b-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 TOOLCHAIN = "nightly-2026-11-20"
-EXPECTED_TESTS = "test result: ok. 19 passed;"
+EXPECTED_TESTS = "test result: ok. 23 passed;"
 
 
 def constant(source: str, name: str) -> int:
@@ -37,6 +38,29 @@ def constant(source: str, name: str) -> int:
     if match is None:
         raise RuntimeError(f"cannot re-read constant {name}")
     return int(match.group(1).replace("_", ""), 0)
+
+
+def pin_listing(kernel: str, backend: str) -> None:
+    """A listing goes on with the kernel's cursor until a call gives nothing."""
+    if "fn sys_readdir(fd: u64, out: u64, len: u64, cursor: u64) -> i64" not in kernel:
+        raise RuntimeError("the kernel's readdir has no cursor")
+    if "DIRENT_SLOTS" in backend:
+        raise RuntimeError("the backend has a fixed number of directory entries")
+    if len(re.findall(r"\bNR_READDIR,", backend)) != 1:
+        raise RuntimeError("the backend must ask for directory entries in one place")
+    fill = re.search(r"\n    fn fill\(&mut self\).*?\n    }\n", backend, flags=re.DOTALL)
+    step = re.search(
+        r"\nimpl Iterator for ReadDir \{.*?\n}\n", backend, flags=re.DOTALL
+    )
+    if fill is None or step is None:
+        raise RuntimeError("cannot find how the backend goes on with a listing")
+    for body, text in (
+        (fill.group(), "NR_READDIR,"),
+        (fill.group(), "&raw mut self.cursor as u64"),
+        (step.group(), "self.fill()"),
+    ):
+        if text not in body:
+            raise RuntimeError(f"the listing does not go on: no {text}")
 
 
 def pin_constants() -> None:
@@ -53,8 +77,10 @@ def pin_constants() -> None:
     for live, mine in pairs:
         if constant(kernel, live) != constant(backend, mine):
             raise RuntimeError(f"{mine} differs from the kernel's {live}")
-    if constant(volume, "SLOTS") != constant(backend, "DIRENT_SLOTS"):
-        raise RuntimeError("DIRENT_SLOTS differs from the volume's SLOTS")
+    vfs = (KERNEL_REPO / "kernel/src/userland/vfs.rs").read_text(encoding="utf-8")
+    if constant(vfs, "DIRENT_LEN") != constant(backend, "DIRENT_LEN"):
+        raise RuntimeError("DIRENT_LEN differs from the kernel's")
+    pin_listing(kernel, backend)
     fake = (STDPAL / "d5b-harness/harness.rs").read_text(encoding="utf-8")
     for source, text in (
         (volume, "pub const DATA_CAP: usize = 32 * 1024;"),
@@ -95,8 +121,8 @@ def main() -> int:
     tests = run([str(binary)])
     print(tests.stdout, end="")
     if EXPECTED_TESTS not in tests.stdout:
-        raise RuntimeError("the harness did not run exactly 19 passing tests")
-    print("D5B_HARNESS_OK tests=19")
+        raise RuntimeError("the harness did not run exactly 23 passing tests")
+    print("D5B_HARNESS_OK tests=23")
     return 0
 
 

@@ -83,7 +83,7 @@ directory or in the kernel constants that the harnesses read.
 | `alloc` | the allocator | `ALLOC_HARNESS_OK tests=26 mutations=15 survivors=0` |
 | `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=15 mutations=9 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
-| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=19` |
+| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=23` |
 | `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=28 mutations=16 survivors=0` |
 | `process` | `Command`: arguments, exit status, `wait`, `kill`, piped and null streams, `output`, and what it refuses | `PROCESS_HARNESS_OK tests=25 mutations=14 survivors=0` |
 | `pipe` | `io::pipe`, and the standard streams over a pipe: order, waiting and its limit, two pipes read at once, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=18 mutations=12 survivors=0` |
@@ -143,6 +143,9 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   a write and a `println!` into a file that can hold no more, which is
   `StorageFull` (`0030`, `STD_FULL_FILE_OK`), and for a new file in a volume that
   has no place for it, which is `StorageFull` too (`STD_FULL_OPEN_OK`);
+- a `read_dir` of more entries than one call gives in ring 3 (`0031`): `std-smoke`
+  lists a full volume before `STD_FULL_OPEN_OK`, but the lane has not run since that
+  was added;
 - `Command` with an environment or a working directory, and this program's own
   `Stdout` or `Stderr` in another place than its own (`Stdout` is place 1,
   `Stderr` place 2): these are `Unsupported`. `process::id` panics, because no system call gives it;

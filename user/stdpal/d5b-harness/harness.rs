@@ -1,5 +1,5 @@
 //! Host proof for the exact generated random, args and fs backends (patches
-//! `0009`, `0010`, `0013` and `0022`) and the errno table (`0002`, `0012` and `0013`) over a fake kernel that models the live rules of
+//! `0009`, `0010`, `0013`, `0022` and `0031`) and the errno table (`0002`, `0012` and `0013`) over a fake kernel that models the live rules of
 //! `kernel/src/userland/fs.rs`, `d5b.rs` and `spawn.rs` for those calls.
 
 #![feature(core_io_borrowed_buf)]
@@ -43,6 +43,12 @@ struct Kernel {
     random_result: Option<i64>,
     random_calls: Vec<u64>,
     unlink_result: Option<i64>,
+    /// The name after which each cursor that `readdir` gave goes on: cursor `n` is
+    /// `cursors[n - 1]`. So a cursor is no count of entries, as in the kernel.
+    cursors: Vec<Vec<u8>>,
+    readdir_calls: usize,
+    /// The call of `readdir` that fails with `EIO`.
+    readdir_fails: Option<usize>,
 }
 
 static KERNEL: Mutex<Option<Kernel>> = Mutex::new(None);
@@ -190,10 +196,26 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                         16
                     }
                     15 => {
+                        k.readdir_calls += 1;
+                        if k.readdir_fails == Some(k.readdir_calls) {
+                            return -5;
+                        }
+                        let cursor = &mut *(a4 as *mut u64);
+                        if a3 < 64 || *cursor > k.cursors.len() as u64 {
+                            return EINVAL;
+                        }
                         let out = bytes_mut(a2, a3);
                         let mut used = 0;
-                        for name in k.files.keys().filter(|name| name.len() > 1) {
-                            let record = &mut out[used..used + 64];
+                        let after = match *cursor {
+                            0 => b"/".to_vec(),
+                            given => k.cursors[given as usize - 1].clone(),
+                        };
+                        for name in k.files.keys().filter(|name| **name > after) {
+                            let Some(record) = out.get_mut(used..used + 64) else {
+                                break;
+                            };
+                            k.cursors.push(name.clone());
+                            *cursor = k.cursors.len() as u64;
                             record.fill(0);
                             record[0] = u8::from(k.dirs.contains(name));
                             record[1] = (name.len() - 1) as u8;
@@ -481,6 +503,82 @@ fn readdir_rename_and_unlink() {
     assert!(entries[0].file_type().unwrap().is_file());
     backend::unlink(Path::new("/b")).unwrap();
     assert!(backend::unlink(Path::new("/b")).is_err());
+    assert_eq!(open_count(), 0);
+}
+
+/// The names in `/`, in the order of the listing.
+fn names() -> Vec<String> {
+    let name = |entry: std::io::Result<backend::DirEntry>| entry.unwrap().file_name();
+    let listing = backend::readdir(Path::new("/")).unwrap();
+    listing.map(|entry| name(entry).into_string().unwrap()).collect()
+}
+
+/// Makes `count` files in `/` and returns their names.
+fn many(count: usize) -> Vec<String> {
+    let all: Vec<String> = (0..count).map(|index| format!("F{index:04}")).collect();
+    for name in &all {
+        create(&format!("/{name}"), b"");
+    }
+    all
+}
+
+#[test]
+fn readdir_gives_every_entry_however_many_there_are() {
+    for count in [0, 1, 31, 32, 33, 64, 1000] {
+        let _serial = fresh();
+        let all = many(count);
+        assert_eq!(names(), all);
+        assert_eq!(open_count(), 0);
+        // The last call is the one that gives nothing.
+        assert_eq!(kernel(|k| k.readdir_calls), count.div_ceil(32) + 1);
+    }
+}
+
+#[test]
+fn readdir_closes_the_directory_at_its_end_and_stays_there() {
+    let _serial = fresh();
+    let empty = backend::readdir(Path::new("/")).unwrap();
+    assert_eq!(open_count(), 0);
+    drop(empty);
+    many(1);
+    let mut listing = backend::readdir(Path::new("/")).unwrap();
+    assert!(listing.next().unwrap().is_ok());
+    assert_eq!(open_count(), 1);
+    assert!(listing.next().is_none());
+    assert_eq!(open_count(), 0);
+    many(2);
+    assert!(listing.next().is_none());
+    // One that is dropped before its end closes it too.
+    drop(backend::readdir(Path::new("/")).unwrap());
+    assert_eq!(open_count(), 0);
+}
+
+#[test]
+fn readdir_goes_on_while_its_entries_are_removed() {
+    let _serial = fresh();
+    let all = many(100);
+    let mut removed = Vec::new();
+    for entry in backend::readdir(Path::new("/")).unwrap() {
+        let entry = entry.unwrap();
+        backend::unlink(&entry.path()).unwrap();
+        removed.push(entry.file_name().into_string().unwrap());
+    }
+    assert_eq!(removed, all);
+    assert!(names().is_empty());
+}
+
+#[test]
+fn a_listing_that_cannot_go_on_is_an_error_and_no_short_one() {
+    let _serial = fresh();
+    many(100);
+    kernel(|k| k.readdir_fails = Some(2));
+    let mut listing = backend::readdir(Path::new("/")).unwrap();
+    assert!(listing.by_ref().take(32).all(|entry| entry.is_ok()));
+    assert_eq!(refused(listing.next().unwrap()), ErrorKind::InputOutputError);
+    assert!(listing.next().is_none());
+    assert_eq!(open_count(), 0);
+    kernel(|k| k.readdir_fails = Some(k.readdir_calls + 1));
+    assert_eq!(refused(backend::readdir(Path::new("/"))), ErrorKind::InputOutputError);
     assert_eq!(open_count(), 0);
 }
 

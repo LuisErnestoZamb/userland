@@ -1566,7 +1566,8 @@ const MANY_DIR: &str = "/STDMANY";
 
 /// One more file than the volume has places for is `StorageFull`, and so is a
 /// directory. Nothing is made then, what is there still opens, and a place that is
-/// given back can be used. Returns how many files there was room for.
+/// given back can be used. The listing has every file, in as many calls as it takes.
+/// Returns how many files there was room for.
 fn full_volume() -> io::Result<usize> {
     let path = |index: usize| format!("{MANY_DIR}/{index}.TXT");
     let is_full = |result: io::Result<()>, case: &str| {
@@ -1595,6 +1596,21 @@ fn full_volume() -> io::Result<usize> {
     drop(File::create(path(0))?);
     fs::remove_file(path(0))?;
     drop(File::create_new(path(0))?);
+    let mut listed = vec![false; count];
+    for entry in fs::read_dir(MANY_DIR)? {
+        let name = entry?.file_name();
+        let index = name.to_str().and_then(|name| name.strip_suffix(".TXT"));
+        let index = index.and_then(|index| index.parse::<usize>().ok());
+        let seen = index.and_then(|index| listed.get_mut(index));
+        must(
+            seen.is_some_and(|seen| !std::mem::replace(seen, true)),
+            "full volume: listed twice or never made",
+        );
+    }
+    must(
+        listed.iter().all(|&seen| seen),
+        "full volume: the listing is cut",
+    );
     for index in 0..count {
         fs::remove_file(path(index))?;
     }

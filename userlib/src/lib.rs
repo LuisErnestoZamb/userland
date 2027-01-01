@@ -555,15 +555,19 @@ pub fn fs_stat(fd: i64, out: &mut [u8]) -> i64 {
     )
 }
 
-/// Fill `out` with whole [`DIRENT_LEN`] records for a directory fd.
-/// Returns bytes written (a multiple of [`DIRENT_LEN`]) or an errno.
+/// Fill `out` with whole [`DIRENT_LEN`] records for a directory fd, as many as
+/// fit. Returns bytes written (a multiple of [`DIRENT_LEN`]) or an errno.
+/// `cursor` is 0 for the first call and otherwise what the call before left
+/// there; its value means nothing else. Call again until the answer is 0, which
+/// is the end of the directory and never a buffer that is too small (`EINVAL`).
 #[inline]
-pub fn fs_readdir(fd: i64, out: &mut [u8]) -> i64 {
-    arch::syscall3(
+pub fn fs_readdir(fd: i64, out: &mut [u8], cursor: &mut u64) -> i64 {
+    arch::syscall4(
         NR_READDIR,
         fd as u64,
         out.as_mut_ptr() as u64,
         out.len() as u64,
+        core::ptr::from_mut(cursor) as u64,
     )
 }
 

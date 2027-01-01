@@ -216,21 +216,27 @@ fn fs_proof() {
 
     let dir = sys::fs_open(DIR_PATH, sys::O_RDONLY);
     expect(dir > 0, b"open /DOC");
-    let dn = sys::fs_readdir(dir, dir_buf());
-    expect(
-        dn > 0 && (dn as usize).is_multiple_of(sys::DIRENT_LEN),
-        b"readdir /DOC",
-    );
     let mut name = [0u8; sys::DIRENT_NAME];
     let mut found = false;
-    let mut at = 0usize;
-    while at + sys::DIRENT_LEN <= dn as usize {
-        if let Some(got) = sys::dirent_name(&dir_buf()[at..at + sys::DIRENT_LEN], &mut name)
-            && eq(got, b"README.TXT")
-        {
-            found = true;
+    let mut cursor = 0;
+    loop {
+        let dn = sys::fs_readdir(dir, dir_buf(), &mut cursor);
+        expect(
+            dn >= 0 && (dn as usize).is_multiple_of(sys::DIRENT_LEN),
+            b"readdir /DOC",
+        );
+        if dn == 0 {
+            break;
         }
-        at += sys::DIRENT_LEN;
+        let mut at = 0usize;
+        while at + sys::DIRENT_LEN <= dn as usize {
+            if let Some(got) = sys::dirent_name(&dir_buf()[at..at + sys::DIRENT_LEN], &mut name)
+                && eq(got, b"README.TXT")
+            {
+                found = true;
+            }
+            at += sys::DIRENT_LEN;
+        }
     }
     expect(found, b"readdir missing README.TXT");
     expect(sys::fs_close(dir) == 0, b"close /DOC");

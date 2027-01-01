@@ -1,0 +1,112 @@
+diff --git a/library/std/src/sys/fs/reemplazo.rs b/library/std/src/sys/fs/reemplazo.rs
+--- a/library/std/src/sys/fs/reemplazo.rs
++++ b/library/std/src/sys/fs/reemplazo.rs
+@@ -44,8 +44,9 @@
+ const STAT_LEN: usize = 16;
+ const KIND_DIR: u8 = 1;
+ const DIRENT_LEN: usize = 64;
+-/// Room for one record per slot of the kernel's volume.
+-const DIRENT_SLOTS: usize = 32;
++/// The records that one call asks for. It limits no listing: `ReadDir` asks again
++/// until the kernel has no more.
++const DIRENT_BATCH: usize = 32;
+ 
+ fn check(result: i64) -> io::Result<u64> {
+     if result < 0 {
+@@ -100,7 +101,11 @@
+ 
+ pub struct ReadDir {
+     root: PathBuf,
+-    records: [u8; DIRENT_SLOTS * DIRENT_LEN],
++    /// `None` after the end or an error, so that the directory is closed then.
++    dir: Option<File>,
++    /// Where the kernel goes on. Only it knows what the value means.
++    cursor: u64,
++    records: [u8; DIRENT_BATCH * DIRENT_LEN],
+     length: usize,
+     next: usize,
+ }
+@@ -439,6 +444,36 @@
+     pub fn dir(&self) -> io::Result<Dir> {
+         unsupported()
+     }
++
++    /// Gets the next records in place of the ones that were given. None is the end
++    /// of the directory, and nothing else is.
++    fn fill(&mut self) -> io::Result<()> {
++        self.next = 0;
++        self.length = 0;
++        // Put back only when there can be more.
++        let Some(dir) = self.dir.take() else {
++            return Ok(());
++        };
++        // SAFETY: `records` and `cursor` are live and exclusively borrowed, and
++        // `records` has exactly the length passed.
++        let length = check(unsafe {
++            reemplazo_syscall4(
++                NR_READDIR,
++                dir.fd,
++                self.records.as_mut_ptr() as u64,
++                self.records.len() as u64,
++                &raw mut self.cursor as u64,
++            )
++        })? as usize;
++        if length > self.records.len() || length % DIRENT_LEN != 0 {
++            return Err(io::const_error!(io::ErrorKind::InvalidData, "bad directory listing"));
++        }
++        if length != 0 {
++            self.length = length;
++            self.dir = Some(dir);
++        }
++        Ok(())
++    }
+ }
+ 
+ impl Iterator for ReadDir {
+@@ -446,7 +481,12 @@
+ 
+     fn next(&mut self) -> Option<io::Result<DirEntry>> {
+         if self.next >= self.length {
+-            return None;
++            if let Err(error) = self.fill() {
++                return Some(Err(error));
++            }
++            if self.length == 0 {
++                return None;
++            }
+         }
+         let record = &self.records[self.next..self.next + DIRENT_LEN];
+         self.next += DIRENT_LEN;
+@@ -484,21 +524,17 @@
+ 
+ pub fn readdir(path: &Path) -> io::Result<ReadDir> {
+     let dir = File::open_flags(path, O_RDONLY)?;
+-    let mut records = [0u8; DIRENT_SLOTS * DIRENT_LEN];
+-    // SAFETY: `records` is a live, exclusively borrowed buffer of exactly the
+-    // length passed.
+-    let length = check(unsafe {
+-        reemplazo_syscall3(
+-            NR_READDIR,
+-            dir.fd,
+-            records.as_mut_ptr() as u64,
+-            records.len() as u64,
+-        )
+-    })? as usize;
+-    if length > records.len() || length % DIRENT_LEN != 0 {
+-        return Err(io::const_error!(io::ErrorKind::InvalidData, "bad directory listing"));
+-    }
+-    Ok(ReadDir { root: path.to_path_buf(), records, length, next: 0 })
++    let mut listing = ReadDir {
++        root: path.to_path_buf(),
++        dir: Some(dir),
++        cursor: 0,
++        records: [0; DIRENT_BATCH * DIRENT_LEN],
++        length: 0,
++        next: 0,
++    };
++    // Now, so that a path that is no directory is an error of this call.
++    listing.fill()?;
++    Ok(listing)
+ }
+ 
+ pub fn unlink(path: &Path) -> io::Result<()> {
