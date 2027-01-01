@@ -1,0 +1,27 @@
+diff --git a/library/std/src/sys/io/error/reemplazo.rs b/library/std/src/sys/io/error/reemplazo.rs
+--- a/library/std/src/sys/io/error/reemplazo.rs
++++ b/library/std/src/sys/io/error/reemplazo.rs
+@@ -22,6 +22,7 @@
+ const EBUSY: i32 = -16;
+ const EEXIST: i32 = -17;
+ const ENOTDIR: i32 = -20;
++const ENOSPC: i32 = -28;
+ const ENOSYS: i32 = -38;
+ const ENOTEMPTY: i32 = -39;
+ 
+@@ -57,6 +58,7 @@
+         EBUSY => ResourceBusy,
+         EEXIST => AlreadyExists,
+         ENOTDIR => NotADirectory,
++        ENOSPC => StorageFull,
+         ENOSYS => Unsupported,
+         ENOTEMPTY => DirectoryNotEmpty,
+         _ => Uncategorized,
+@@ -77,6 +79,7 @@
+         EBUSY => f.write_str("resource busy"),
+         EEXIST => f.write_str("file exists"),
+         ENOTDIR => f.write_str("not a directory"),
++        ENOSPC => f.write_str("no space left on device"),
+         ENOSYS => f.write_str("function not implemented"),
+         ENOTEMPTY => f.write_str("directory not empty"),
+         _ => write!(f, "unknown error (errno {errno})"),

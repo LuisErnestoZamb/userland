@@ -8,7 +8,7 @@
 //! fails the lane.
 #![feature(restricted_std)]
 
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::process::{ExitCode, exit};
 use std::thread;
 use std::time::Duration;
@@ -109,6 +109,16 @@ fn main() -> Result<ExitCode, String> {
         Some("shared") => {
             print!("through a shared file");
             Ok(ExitCode::from(17))
+        }
+        // Its stdout is a file that can hold no more. `println!` does not return its
+        // error, it panics with it, so the kind comes from `writeln!`.
+        Some("full") => {
+            let result = writeln!(std::io::stdout(), "no room for this");
+            if !matches!(&result, Err(e) if e.kind() == ErrorKind::StorageFull) {
+                return Err(format!("full: {result:?}"));
+            }
+            println!("no room for this");
+            Ok(ExitCode::SUCCESS)
         }
         case => {
             println!("STD_SMOKE_FAIL: rt case {case:?}");

@@ -278,6 +278,22 @@ fn write_without_a_reader_is_a_broken_pipe() {
     }
 }
 
+/// The stream is a file that cannot hold more. `d5b-harness` proves that this errno
+/// is `StorageFull`; here the host's own table would decode it.
+#[test]
+fn write_into_a_full_file_is_its_errno_and_no_broken_pipe() {
+    let _serial = serial();
+    reset();
+    kernel().refusal = Some(-28); // ENOSPC
+    for error in [
+        stdio_backend::Stdout::new().write_all(b"x").expect_err("stdout"),
+        stdio_backend::Stderr::new().write_all(b"x").expect_err("stderr"),
+    ] {
+        assert_eq!(error.raw_os_error(), Some(-28));
+        assert_ne!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+}
+
 #[test]
 fn read_uses_fd0_and_returns_queue_bytes() {
     let _serial = serial();

@@ -8,8 +8,8 @@ Run from user/stdpal/ with:
 The generated rust-src tree and all binaries/logs stay under target/. The
 tracked patches and this harness are never edited by the mutation sweep.
 
-Gates: the seven-patch series prepares, the harness compiles with
-`-D warnings`, 13 tests pass, and each of the eight required mutations turns
+Gates: the patch series prepares, the harness compiles with
+`-D warnings`, 15 tests pass, and each of the nine required mutations turns
 the suite red for its named witness. The console numbers, the kernel's write
 cap and std's buffer size are re-read from the live sources on every run and
 pinned against the backends' own constants, so a drift on either side fails
@@ -44,7 +44,7 @@ KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 ALLOC_READ = TREE / "alloc/src/io/read.rs"
 HARNESS_SYS = STDPAL / "stdio-harness/sys.rs"
 
-EXPECTED_TESTS = "test result: ok. 14 passed;"
+EXPECTED_TESTS = "test result: ok. 15 passed;"
 
 
 def run(
@@ -415,7 +415,7 @@ def main() -> int:
     if KEY_PAL.read_text(encoding="utf-8") != original_key:
         raise RuntimeError("key PAL was not restored after the mutation sweep")
     print(
-        f"STDIO_HARNESS_OK tests=14 mutations={len(mutation_cases)} survivors=0"
+        f"STDIO_HARNESS_OK tests=15 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 

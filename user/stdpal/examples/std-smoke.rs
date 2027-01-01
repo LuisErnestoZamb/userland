@@ -63,6 +63,12 @@
 //!     both arrives, with the status 0. Also an input that is null or a pipe,
 //!     streams that are null, and a `println!` that nobody can read any more: it
 //!     panics with the message of `BrokenPipe`;
+//!
+//!     Then `STD_EXISTING_PIPE_OK` and `STD_FILE_STDIO_OK`: a pipe and a file that
+//!     this program has open as a child's stream (patches `0026` and `0029`). Then
+//!     `STD_FULL_FILE_OK`: a write into a file that can hold no more is
+//!     `StorageFull` (patch `0030`), also for a child that prints into it, whose
+//!     `println!` panics with that message;
 //! 17. `STD_ARGS_MANY_OK` — `std-rt` gets as many bytes of arguments as the
 //!     kernel takes, in hundreds of them and a large one, and finds them all with
 //!     `std::env::args` (patch `0022`). One byte more is `ArgumentListTooLong`
@@ -1471,6 +1477,37 @@ fn file_as_stream_of_command() -> io::Result<()> {
     fs::remove_file(SHARED_PATH)
 }
 
+/// What a file holds (`DATA_CAP` of the kernel's `filestore`).
+const FILE_CAP: usize = 32 * 1024;
+const FULL_PATH: &str = "/STDFULL.TXT";
+
+/// A file that can hold no more is `StorageFull`, for `write` and for a child that
+/// prints into it, and never the `BrokenPipe` of a pipe without a reader.
+fn full_file() -> io::Result<()> {
+    let mut file = File::create(FULL_PATH)?;
+    file.write_all(&[b'x'; FILE_CAP])?;
+    let result = file.write(b"y");
+    if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::StorageFull) {
+        fail(&format!("full file: write: {result:?}"));
+    }
+    let mut print = rt_command(&["full"]);
+    print.stdout(file).stderr(Stdio::piped());
+    let child = print.spawn()?;
+    drop(print);
+    let ended = child.wait_with_output()?;
+    let message = String::from_utf8_lossy(&ended.stderr);
+    let expected = "failed printing to stdout: no space left on device";
+    if ended.status.success() || !message.contains(expected) {
+        fail(&format!("full file: println: {ended:?}"));
+    }
+    let kept = fs::read(FULL_PATH)?;
+    must(
+        kept.len() == FILE_CAP && kept.iter().all(|byte| *byte == b'x'),
+        "full file: contents",
+    );
+    fs::remove_file(FULL_PATH)
+}
+
 /// The short arguments of `std-rt`'s case `many`, the same number as there.
 const MANY: usize = 500;
 /// The bytes of arguments that the kernel takes for that case, with the NUL after
@@ -1690,6 +1727,10 @@ pub extern "C" fn main() -> ! {
     // 16c. a file as a child's stream, with one position for both.
     file_as_stream();
     println!("STD_FILE_STDIO_OK");
+
+    // 16d. a file that can hold no more, written and printed into.
+    full_file().unwrap_or_else(|e| fail(&format!("full file: {e}")));
+    println!("STD_FULL_FILE_OK");
 
     // 17. as many arguments as fit.
     let count = many_arguments();

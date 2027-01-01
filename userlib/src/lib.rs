@@ -273,6 +273,8 @@ pub const ENOENT: i64 = -14;
 pub const EEXIST: i64 = -17;
 /// A file is where a directory must be ([`fs_mkdir`], [`fs_rmdir`]).
 pub const ENOTDIR: i64 = -20;
+/// The file cannot hold what [`fs_write`] has; nothing was written.
+pub const ENOSPC: i64 = -28;
 /// The directory has something in it ([`fs_rmdir`]).
 pub const ENOTEMPTY: i64 = -39;
 pub const ENOSYS: i64 = -38;

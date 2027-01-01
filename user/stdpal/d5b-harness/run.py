@@ -25,7 +25,7 @@ KERNEL_REPO = Path(
 OUT = STDPAL / "target" / "d5b-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 TOOLCHAIN = "nightly-2026-11-20"
-EXPECTED_TESTS = "test result: ok. 18 passed;"
+EXPECTED_TESTS = "test result: ok. 19 passed;"
 
 
 def constant(source: str, name: str) -> int:
@@ -55,11 +55,18 @@ def pin_constants() -> None:
             raise RuntimeError(f"{mine} differs from the kernel's {live}")
     if constant(volume, "SLOTS") != constant(backend, "DIRENT_SLOTS"):
         raise RuntimeError("DIRENT_SLOTS differs from the volume's SLOTS")
+    fake = (STDPAL / "d5b-harness/harness.rs").read_text(encoding="utf-8")
+    for source, text in (
+        (volume, "pub const DATA_CAP: usize = 32 * 1024;"),
+        (fake, "const FILE_CAP: usize = 32 * 1024;"),
+    ):
+        if text not in source:
+            raise RuntimeError(f"not found: {text}")
     syscall = (KERNEL_REPO / "kernel/src/userland/syscall.rs").read_text(encoding="utf-8")
     errors = (SYS / "io/error/reemplazo.rs").read_text(encoding="utf-8")
     for name in ("EINVAL", "EFAULT", "EIO", "E2BIG", "ENOEXEC", "EAGAIN",
-                 "ENOMEM", "EPERM", "ENOENT", "EEXIST", "ENOTDIR", "ENOTEMPTY",
-                 "ENOSYS"):
+                 "ENOMEM", "EPERM", "ENOENT", "EEXIST", "ENOTDIR", "ENOSPC",
+                 "ENOTEMPTY", "ENOSYS"):
         if constant(syscall, name) != constant(errors, name):
             raise RuntimeError(f"{name} differs from the kernel's")
 
@@ -88,8 +95,8 @@ def main() -> int:
     tests = run([str(binary)])
     print(tests.stdout, end="")
     if EXPECTED_TESTS not in tests.stdout:
-        raise RuntimeError("the harness did not run exactly 18 passing tests")
-    print("D5B_HARNESS_OK tests=18")
+        raise RuntimeError("the harness did not run exactly 19 passing tests")
+    print("D5B_HARNESS_OK tests=19")
     return 0
 
 

@@ -81,11 +81,11 @@ directory or in the kernel constants that the harnesses read.
 | `stdsrc` | the patched `rust-src` is reproducible | `STDSRC_REPRO_OK digest=…` |
 | `link` | the std examples link; the gate refuses the empty image; `std-rt` starts at `std`'s own entry; no instruction after x86-64-v1 | `LINK_HARNESS_OK … husk=reject runtime=ok isa=ok` |
 | `alloc` | the allocator | `ALLOC_HARNESS_OK tests=26 mutations=15 survivors=0` |
-| `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=14 mutations=9 survivors=0` |
+| `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=15 mutations=9 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
-| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=18` |
+| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=19` |
 | `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=28 mutations=16 survivors=0` |
-| `process` | `Command`: arguments, exit status, `wait`, `kill`, piped and null streams, `output`, and what it refuses | `PROCESS_HARNESS_OK tests=21 mutations=11 survivors=0` |
+| `process` | `Command`: arguments, exit status, `wait`, `kill`, piped and null streams, `output`, and what it refuses | `PROCESS_HARNESS_OK tests=25 mutations=14 survivors=0` |
 | `pipe` | `io::pipe`, and the standard streams over a pipe: order, waiting and its limit, two pipes read at once, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=18 mutations=12 survivors=0` |
 
 To run one alone, from this directory: `python3 <step>-harness/run.py`. It
@@ -104,6 +104,7 @@ STD_ALLOC_PIECES_OK   STD_STDERR_OK         STD_HASHMAP_OK
 STD_STDIN_WAITING     STD_STDIN_OK          STD_ARGS_OK
 STD_SYNC_OK           STD_RT_OK             STD_PROCESS_OK
 STD_PIPE_OK           STD_PIPE_FULL_OK      STD_OUTPUT_OK
+STD_EXISTING_PIPE_OK  STD_FILE_STDIO_OK     STD_FULL_FILE_OK
 STD_ARGS_MANY_OK      STD_LINKED_EXIT_OK    USER_RETURN_OK
 ```
 
@@ -111,7 +112,8 @@ A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails. The
 `USER_FAULT` before `STD_SYNC_OK` is expected: it is a second process that
 overflows a stack on purpose. So are the ones before `STD_RT_OK` and
 `STD_PROCESS_OK`: a `main` that panics. The one before `STD_OUTPUT_OK` is a
-`println!` without a reader.
+`println!` without a reader, and the one before `STD_FULL_FILE_OK` a `println!`
+into a full file.
 
 ## 4. Status
 
@@ -129,13 +131,15 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   `STD_ARGS_MANY_OK`, but the lane has not run since that was added. The
   arguments are in the child's stack and take at most a quarter of it, 16 KiB;
   more is `ArgumentListTooLong`;
+- `std::env::args` asks for a record of at most 64 KiB (`RECORD_CAPS`); with a
+  larger one it gives no arguments (accepted by the operator, 2026-12-31);
 - `Barrier` in ring 3;
 - `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
   `Unsupported`;
 - a `File` as a child's stream in ring 3: `std-smoke` does it before
-  `STD_FILE_STDIO_OK`, but the lane has not run since that was added. `println!`
-  into a file that can hold no more is `BrokenPipe`, because the kernel answers
-  `EPERM` as for a pipe without a reader;
+  `STD_FILE_STDIO_OK`, but the lane has not run since that was added. The same for
+  a write and a `println!` into a file that can hold no more, which is
+  `StorageFull` (`0030`, `STD_FULL_FILE_OK`);
 - `Command` with an environment or a working directory, and this program's own
   `Stdout` or `Stderr` in another place than its own (`Stdout` is place 1,
   `Stderr` place 2): these are `Unsupported`. `process::id` panics, because no system call gives it;
@@ -149,7 +153,8 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   after its destructors run; keys are never reused. A key whose page cannot be
   mapped aborts the process with `out of memory for TLS keys` (`0028`);
 - a thread's destructors run in at most 5 rounds (`MAX_DTOR_ROUNDS`): a value a
-  destructor sets again after the last round is not destroyed;
+  destructor sets again after the last round is not destroyed. This is a guard so
+  that the thread ends, not a capacity (accepted by the operator, 2026-12-31);
 - `std::net`, which has no backend here;
 - many allocations over 96 KiB, or threads, at one time: each takes a mapping of
   its own, and a process has 38. For threads there is no other number, only the

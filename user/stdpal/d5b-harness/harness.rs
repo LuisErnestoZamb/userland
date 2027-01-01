@@ -118,10 +118,14 @@ fn change_directory(k: &mut Kernel, path: &[u8], make: bool) -> i64 {
     0
 }
 
+/// What a file holds, as in the kernel: a write goes in whole or not at all.
+const FILE_CAP: usize = 32 * 1024;
+
 #[unsafe(no_mangle)]
 extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     const EINVAL: i64 = -1;
     const EPERM: i64 = -13;
+    const ENOSPC: i64 = -28;
     // SAFETY: every pointer comes from a live buffer of the backend under
     // test, with the length it passed; a wrong length is the backend's bug.
     kernel(|k| unsafe {
@@ -168,6 +172,9 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                             *offset = data.len();
                         }
                         let end = *offset + a3 as usize;
+                        if end > FILE_CAP {
+                            return ENOSPC;
+                        }
                         if end > data.len() {
                             data.resize(end, 0);
                         }
@@ -198,7 +205,7 @@ extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: 
                     46 => {
                         let base = [0, *offset as i64, data.len() as i64][a3 as usize];
                         let next = base + a2 as i64;
-                        if !(0..=32_768).contains(&next) {
+                        if !(0..=FILE_CAP as i64).contains(&next) {
                             return EINVAL;
                         }
                         *offset = next as usize;
@@ -356,6 +363,16 @@ fn enoexec_is_uncategorized_as_upstream() {
 /// The kind that the kernel's answer to a refused call becomes.
 fn refused<T>(result: std::io::Result<T>) -> ErrorKind {
     decoded(result.err().unwrap().raw_os_error().unwrap()).0
+}
+
+#[test]
+fn a_write_into_a_full_file_is_storage_full() {
+    let _serial = fresh();
+    create("/full", &[b'x'; FILE_CAP]);
+    let file = backend::File::open(Path::new("/full"), &options(|o| o.append(true))).unwrap();
+    let raw = file.write(b"y").unwrap_err().raw_os_error().unwrap();
+    assert_eq!(decoded(raw), (ErrorKind::StorageFull, "no space left on device".into()));
+    assert_eq!(kernel(|k| k.files[&b"/full"[..]].len()), FILE_CAP);
 }
 
 #[test]
