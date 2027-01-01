@@ -288,4 +288,42 @@ pub fn prove() {
         b"empty futex wake count",
     );
     sys::write_str("USER_FUTEX_OK\n");
+    prove_two_threads_share_a_table();
+}
+
+/// Issue #88: two threads of one program add into the same counter, with no
+/// lock, while the tick keeps switching between them. Each adds `TALLY_STEPS`
+/// times, so the total is exact only if no increment is lost.
+static TALLY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const TALLY_STEPS: u32 = 20_000;
+
+extern "C" fn tally_worker(_: u64) -> ! {
+    for _ in 0..TALLY_STEPS {
+        TALLY.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+fn prove_two_threads_share_a_table() {
+    let first = new_stack();
+    let second = new_stack();
+    let a = first.start(tally_worker, 0);
+    let b = second.start(tally_worker, 0);
+    expect(a > 0 && b > 0, b"tally thread refused");
+    let mut code = -1i64;
+    expect(
+        sys::thread_join(a as u32, &mut code) == 0 && code == 0,
+        b"tally join first",
+    );
+    expect(
+        sys::thread_join(b as u32, &mut code) == 0 && code == 0,
+        b"tally join second",
+    );
+    expect(
+        TALLY.load(core::sync::atomic::Ordering::SeqCst) == 2 * TALLY_STEPS,
+        b"two threads lost an increment",
+    );
+    expect(first.release() == 0, b"tally stack unmap");
+    expect(second.release() == 0, b"tally stack unmap");
+    sys::write_str("USER_THREADS_TALLY_OK\n");
 }
