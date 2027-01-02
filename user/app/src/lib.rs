@@ -14,6 +14,7 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod clipboard;
 pub mod edit;
 mod pane;
 pub mod protocol;

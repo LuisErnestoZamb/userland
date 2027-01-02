@@ -3,35 +3,7 @@ use super::*;
 use user_gpui::Size;
 use user_gpui::text::BODY_PX;
 
-/// The kernel's, with its limit and its answers.
-#[derive(Default)]
-struct Kernel {
-    copied: Vec<u8>,
-    sets: usize,
-    broken: Option<i64>,
-}
-
-impl Clipboard for Kernel {
-    fn set(&mut self, text: &[u8]) -> i64 {
-        self.sets += 1;
-        if let Some(errno) = self.broken {
-            return errno;
-        }
-        if text.len() > 4096 {
-            return sys::EINVAL;
-        }
-        self.copied = text.to_vec();
-        0
-    }
-
-    fn get(&mut self, room: &mut [u8; sys::CLIP_CAP]) -> i64 {
-        if let Some(errno) = self.broken {
-            return errno;
-        }
-        room[..self.copied.len()].copy_from_slice(&self.copied);
-        self.copied.len() as i64
-    }
-}
+use crate::clipboard::tests::Kernel;
 
 fn field<const N: usize>(kind: Kind, text: &[u8]) -> TextField<N> {
     let mut field = TextField::new(kind);

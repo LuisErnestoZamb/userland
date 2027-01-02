@@ -5,46 +5,23 @@
 //! |---|---|
 //! | Shift and an arrow, Home, End, PgUp or PgDn | selects from the caret |
 //! | Ctrl+A | selects everything |
-//! | Ctrl+C, Ctrl+X, Ctrl+V | copies, cuts, pastes |
+//! | Ctrl+C, Ctrl+X, Ctrl+V | copies, cuts, pastes: see [`crate::clipboard`] |
 //! | Esc | drops the selection |
-//!
-//! The clipboard is the kernel's, one for all programs. A copy, a cut or a paste
-//! is done whole or not at all, and a [`Notice`] says why not.
 //!
 //! **Pasting never sends anything.** In a [`Kind::Prompt`] only the Enter key of
 //! the person is [`Outcome::Submit`]. A program that runs what it is given must
 //! run it on that outcome alone, and paint all the lines of the text before:
 //! what was pasted waits in it with its line feeds.
 
-use core::fmt;
 use core::ops::Range;
 
 use user_gpui::{Canvas, Pixels, Point, Rgba, px, widgets};
 use userlib as sys;
 
+use crate::clipboard::{self, Clipboard, Editable, Notice};
+
 /// Lines that PgUp and PgDn go.
 const PAGE: usize = 16;
-
-/// Where copies go. A trait so that the tests need no kernel.
-pub trait Clipboard {
-    /// Replace what was copied: 0, or the errno and nothing changed.
-    fn set(&mut self, text: &[u8]) -> i64;
-    /// Read it: its length, or an errno.
-    fn get(&mut self, room: &mut [u8; sys::CLIP_CAP]) -> i64;
-}
-
-/// The one that all programs share: system calls 74 and 75.
-pub struct SystemClipboard;
-
-impl Clipboard for SystemClipboard {
-    fn set(&mut self, text: &[u8]) -> i64 {
-        sys::clip_set(text)
-    }
-
-    fn get(&mut self, room: &mut [u8; sys::CLIP_CAP]) -> i64 {
-        sys::clip_get(room)
-    }
-}
 
 /// What a text is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,60 +49,6 @@ pub enum Outcome {
     Said(Notice),
 }
 
-/// The result of a copy, a cut or a paste, in the person's words.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Notice {
-    Copied(usize),
-    Cut(usize),
-    Pasted {
-        bytes: usize,
-        lines: usize,
-    },
-    /// More than the clipboard holds; it keeps what it had.
-    TooLong(usize),
-    NothingSelected,
-    /// Nothing was copied yet.
-    Empty,
-    /// No room for so many bytes; the text is as it was.
-    NoRoom(usize),
-    /// What was copied has letters that nobody would see, or is not UTF-8.
-    NotText,
-    ReadOnly,
-    /// The kernel refused.
-    Failed(i64),
-}
-
-impl Notice {
-    /// Is the text another one now?
-    pub fn changed(self) -> bool {
-        matches!(self, Notice::Cut(_) | Notice::Pasted { .. })
-    }
-}
-
-impl fmt::Display for Notice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Notice::Copied(bytes) => write!(f, "Copiado: {bytes} bytes."),
-            Notice::Cut(bytes) => write!(f, "Cortado: {bytes} bytes."),
-            Notice::Pasted { bytes, lines: 1 } => write!(f, "Pegado: {bytes} bytes."),
-            Notice::Pasted { bytes, lines } => {
-                write!(f, "Pegado: {bytes} bytes en {lines} líneas.")
-            }
-            Notice::TooLong(bytes) => write!(
-                f,
-                "No se ha copiado nada: son {bytes} bytes y el límite es {}.",
-                sys::CLIP_CAP
-            ),
-            Notice::NothingSelected => f.write_str("No hay nada seleccionado."),
-            Notice::Empty => f.write_str("No hay nada copiado."),
-            Notice::NoRoom(bytes) => write!(f, "No caben {bytes} bytes más."),
-            Notice::NotText => f.write_str("No se ha pegado nada: lo copiado no es texto."),
-            Notice::ReadOnly => f.write_str("Este texto no se puede cambiar."),
-            Notice::Failed(errno) => write!(f, "El portapapeles ha fallado (errno={errno})."),
-        }
-    }
-}
-
 /// Is this a key that only a [`TextField`] understands? A program with keys of
 /// its own can give the field these and keep the plain arrows.
 pub fn is_selection_key(key: i64) -> bool {
@@ -138,20 +61,6 @@ pub fn is_selection_key(key: i64) -> bool {
                 | sys::KEY_CTRL_V
                 | sys::KEY_CTRL_X
     )
-}
-
-/// A letter without a picture of its own, or one that turns the order of the
-/// others around: what is on the screen would not be what is in the text.
-fn is_hidden(letter: char) -> bool {
-    let shown = matches!(letter, '\n' | '\t');
-    (letter.is_control() && !shown)
-        || matches!(letter, '\u{AD}' | '\u{FEFF}')
-        || matches!(letter, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}')
-}
-
-/// Text that a paste may bring: the person can see all of it.
-fn is_text(bytes: &[u8]) -> bool {
-    core::str::from_utf8(bytes).is_ok_and(|text| !text.chars().any(is_hidden))
 }
 
 /// At most `N` bytes with a caret, and a selection from the caret to an anchor.
@@ -237,6 +146,9 @@ impl<const N: usize> TextField<N> {
             self.anchor = (anchor != to).then_some(anchor);
             return Outcome::Moved;
         }
+        if let Some(notice) = clipboard::key(key, self, clipboard) {
+            return Outcome::Said(notice);
+        }
         match key {
             sys::KEY_UP..=sys::KEY_PGDN => {
                 let selected = self.selection();
@@ -258,12 +170,6 @@ impl<const N: usize> TextField<N> {
                 self.anchor = (self.len > 0).then_some(0);
                 Outcome::Moved
             }
-            sys::KEY_CTRL_C => match self.copy(clipboard) {
-                Ok(bytes) => Outcome::Said(Notice::Copied(bytes)),
-                Err(notice) => Outcome::Said(notice),
-            },
-            sys::KEY_CTRL_X => Outcome::Said(self.cut(clipboard)),
-            sys::KEY_CTRL_V => Outcome::Said(self.paste(clipboard)),
             sys::KEY_ENTER if self.kind == Kind::Prompt => Outcome::Submit,
             sys::KEY_ENTER => self.typed(b'\n'),
             sys::KEY_TAB => self.typed(b'\t'),
@@ -298,61 +204,6 @@ impl<const N: usize> TextField<N> {
         }
         self.insert(&[]);
         Outcome::Edited
-    }
-
-    fn copy(&self, clipboard: &mut impl Clipboard) -> Result<usize, Notice> {
-        let selected = &self.bytes()[self.selection()];
-        if selected.is_empty() {
-            return Err(Notice::NothingSelected);
-        }
-        if selected.len() > sys::CLIP_CAP {
-            return Err(Notice::TooLong(selected.len()));
-        }
-        match clipboard.set(selected) {
-            0 => Ok(selected.len()),
-            errno => Err(Notice::Failed(errno)),
-        }
-    }
-
-    fn cut(&mut self, clipboard: &mut impl Clipboard) -> Notice {
-        if self.kind == Kind::ReadOnly {
-            return Notice::ReadOnly;
-        }
-        // Only what was copied leaves the text.
-        match self.copy(clipboard) {
-            Ok(bytes) => {
-                self.insert(&[]);
-                Notice::Cut(bytes)
-            }
-            Err(notice) => notice,
-        }
-    }
-
-    fn paste(&mut self, clipboard: &mut impl Clipboard) -> Notice {
-        if self.kind == Kind::ReadOnly {
-            return Notice::ReadOnly;
-        }
-        let mut room = [0; sys::CLIP_CAP];
-        let count = clipboard.get(&mut room);
-        let Some(text) = usize::try_from(count).ok().and_then(|len| room.get(..len)) else {
-            return Notice::Failed(count);
-        };
-        if text.is_empty() {
-            Notice::Empty
-        } else if !is_text(text) {
-            Notice::NotText
-        } else if !self.insert(text) {
-            Notice::NoRoom(text.len())
-        } else {
-            let feeds = text.iter().filter(|byte| **byte == b'\n').count();
-            // A line feed at the end begins no line, but in a prompt it is as
-            // good as an Enter: it counts there.
-            let lines = feeds + usize::from(self.kind == Kind::Prompt || !text.ends_with(b"\n"));
-            Notice::Pasted {
-                bytes: text.len(),
-                lines,
-            }
-        }
     }
 
     /// Where the caret goes with this key, `KEY_UP` to `KEY_PGDN`.
@@ -429,6 +280,24 @@ impl<const N: usize> TextField<N> {
             start = end + 1;
         }
         self.same_column(start)
+    }
+}
+
+impl<const N: usize> Editable for TextField<N> {
+    fn selected(&self) -> &[u8] {
+        &self.bytes()[self.selection()]
+    }
+
+    fn replace(&mut self, text: &[u8]) -> bool {
+        self.insert(text)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.kind == Kind::ReadOnly
+    }
+
+    fn is_prompt(&self) -> bool {
+        self.kind == Kind::Prompt
     }
 }
 

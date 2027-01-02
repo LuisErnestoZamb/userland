@@ -7,13 +7,12 @@
 //!
 //! | Key | `sendkey` | What it does | Line on the serial port |
 //! |---|---|---|---|
-//! | printable | `a`, `spc`, … | inserts it at the caret, which begins before the text that the file had, in place of the selection | — |
-//! | Shift and an arrow, Home, End, PgUp or PgDn | `shift-right`, … | moves the caret and selects; Esc drops the selection | — |
-//! | Ctrl+A | `ctrl-a` | selects everything | — |
-//! | Ctrl+C, Ctrl+X, Ctrl+V | `ctrl-c`, `ctrl-x`, `ctrl-v` | copies, cuts, pastes: see [`user_app::edit`] | `testapp: ` and what the person reads: [`user_app::edit::Notice`] |
-//! | Enter | `ret` | saves `/APP/TESTAPP/NOTES.TXT` and reads it again | `testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok` |
-//! | Home | `home` | writes `/APP/TESTAPP/NOTES.TXT` and leaves it open | `testapp: left open /APP/TESTAPP/NOTES.TXT` |
-//! | Left | `left` | drops what was typed and saves the shorter file (`O_TRUNC`) | `testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok` |
+//! | Ctrl+C | `ctrl-c` | copies the whole text that is shown to the clipboard of all programs: see [`user_app::clipboard`] | `testapp: Copiado: <n> bytes.`, or another [`user_app::clipboard::Notice`] |
+//! | Ctrl+X | `ctrl-x` | the same, and shows nothing. The file stays as it is | `testapp: Cortado: <n> bytes.` |
+//! | Ctrl+V | `ctrl-v` | shows what is on the clipboard instead. The file stays as it is | `testapp: Pegado: <n> bytes.` |
+//! | Enter | `ret` | saves "reemplazo user editor" in `/APP/TESTAPP/NOTES.TXT`, reads it again and shows it | `testapp: saved /APP/TESTAPP/NOTES.TXT readback=ok` |
+//! | Home | `home` | writes the same in `/APP/TESTAPP/NOTES.TXT`, leaves it open and shows it | `testapp: left open /APP/TESTAPP/NOTES.TXT` |
+//! | Left | `left` | the same as Enter with the shorter "reemplazo" (`O_TRUNC`) | `testapp: shortened /APP/TESTAPP/NOTES.TXT readback=ok` |
 //! | Up | `up` | writes `/APP/TESTAPP/HELLO.TXT` and renames it over `/DOC/README.TXT` | `testapp: renamed /APP/TESTAPP/HELLO.TXT to /DOC/README.TXT` |
 //! | Down | `down` | deletes `/DOC/README.TXT` | `testapp: deleted /DOC/README.TXT` |
 //! | Right | `right` | opens a TCP connection to 10.0.2.2:80 and closes it | `testapp: tcp 10.0.2.2:80 connected` |
@@ -35,16 +34,18 @@
 //! The desktop ends a program that does not answer in 2 s, so the end line of
 //! PgDn or PgUp comes only if nobody leaves the tab before.
 //!
-//! Left proves something only when the saved file has typed text in it: type,
-//! press Enter, then Left. Otherwise it changes nothing and says
-//! `testapp: nothing to shorten in /APP/TESTAPP/NOTES.TXT`. If the file could not be read
-//! whole at the start, Enter and Left save nothing and say
+//! There is no text entry: the other printable keys do nothing, and neither does
+//! an arrow with Shift. What a save writes is fixed, whatever is shown. A save
+//! proves something only when the file had the other text before.
+//!
+//! If the file could not be read whole at the start, Enter, Home and Left save
+//! nothing and say
 //! `testapp: not saving /APP/TESTAPP/NOTES.TXT, it was not read whole`.
 //!
-//! Printable keys and Enter also work on the serial port. When something fails
-//! the line ends in ` errno=<n>`, or in `readback=differs`. After a save that
-//! is not on a disk comes `testapp: files are only in memory`. `/DOC` always
-//! exists: the kernel creates it, and has no call to create a directory.
+//! The printable keys of the table and Enter also work on the serial port. When
+//! something fails the line ends in ` errno=<n>`, or in `readback=differs`. After
+//! a save that is not on a disk comes `testapp: files are only in memory`. `/DOC`
+//! always exists: the kernel creates it, and has no call to create a directory.
 
 #![no_std]
 #![no_main]
@@ -54,12 +55,12 @@ mod threads;
 
 use core::sync::atomic::Ordering;
 
-use user_app::edit::{self, Outcome, SystemClipboard};
+use user_app::clipboard::{self, Editable, SystemClipboard};
 use user_app::protocol::{Folder, Message, ToApp};
 use user_app::{App, Text};
 use user_gpui::text::{BODY_PX, LINE_HEIGHT, TITLE_PX};
 use user_gpui::{Canvas, Pixels, Point, Rgba, px, widgets};
-use user_testapp::Notes;
+use user_testapp::{LONG, Notes, SHORT};
 use userlib as sys;
 
 use threads::Worker;
@@ -67,8 +68,7 @@ use threads::Worker;
 #[cfg(target_os = "none")]
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
-/// What a new `NOTES.TXT` begins with, and what is written in `HELLO.TXT`.
-const NEW_NOTES: &[u8] = b"reemplazo user editor\n";
+/// What is written in `HELLO.TXT`.
 const NEW_HELLO: &[u8] = b"hello from the userland volume\n";
 const README: &str = "/DOC/README.TXT";
 const HOST: [u8; 4] = [10, 0, 2, 2];
@@ -222,7 +222,7 @@ impl TestApp {
         match read(path, |piece| app.notes.load(piece)) {
             Ok(()) => {}
             // There is none yet.
-            Err(sys::ENOENT) => app.notes.load(NEW_NOTES),
+            Err(sys::ENOENT) => app.notes.load(LONG),
             Err(errno) => {
                 app.notes.set_incomplete();
                 app.say(format_args!("testapp: cannot read {path} errno={errno}"));
@@ -237,36 +237,37 @@ impl TestApp {
         sys::write_str(Text::<97>::of(format_args!("{}\n", self.status.as_str())).as_str());
     }
 
-    /// A key of the text. True to repaint.
-    fn edit(&mut self, key: i64) -> bool {
-        match self.notes.key(key, &mut SystemClipboard) {
-            Outcome::Ignored => return false,
-            Outcome::Said(notice) => self.say(format_args!("testapp: {notice}")),
-            Outcome::Moved | Outcome::Edited | Outcome::Submit => {}
+    /// True, and the file may be written, when nothing of it would be lost.
+    fn may_save(&mut self) -> bool {
+        if self.notes.is_incomplete() {
+            let path = self.notes_path;
+            let path = path.as_str();
+            self.say(format_args!(
+                "testapp: not saving {path}, it was not read whole"
+            ));
+            return false;
         }
         true
     }
 
-    fn save(&mut self, done: &str) {
+    /// Write `text` in the file, read it again and show it.
+    fn save(&mut self, done: &str, text: &[u8]) {
+        if !self.may_save() {
+            return;
+        }
+        self.notes.replace(text);
         let path = self.notes_path;
         let path = path.as_str();
-        if self.notes.is_incomplete() {
-            return self.say(format_args!(
-                "testapp: not saving {path}, it was not read whole"
-            ));
-        }
-        let bytes = self.notes.bytes();
         let mut compared = 0;
         let mut same = true;
-        let result = write(path, bytes).and_then(|on_disk| {
+        let result = write(path, text).and_then(|on_disk| {
             read(path, |piece| {
-                same &= bytes[compared.min(bytes.len())..].starts_with(piece);
+                same &= text[compared.min(text.len())..].starts_with(piece);
                 compared += piece.len();
             })
             .map(|()| on_disk)
         });
-        same &= compared == bytes.len();
-        self.notes.set_saved(same && result.is_ok());
+        same &= compared == text.len();
         match result {
             Ok(on_disk) => {
                 let readback = if same { "ok" } else { "differs" };
@@ -281,14 +282,13 @@ impl TestApp {
 
     /// The kernel saves it when the program ends.
     fn leave_open(&mut self) {
+        if !self.may_save() {
+            return;
+        }
+        self.notes.replace(LONG);
         let path = self.notes_path;
         let path = path.as_str();
-        if self.notes.is_incomplete() {
-            return self.say(format_args!(
-                "testapp: not saving {path}, it was not read whole"
-            ));
-        }
-        match write_open(path, self.notes.bytes()) {
+        match write_open(path, LONG) {
             Ok(_) => self.say(format_args!("testapp: left open {path}")),
             Err(errno) => self.say(format_args!("testapp: left open {path} errno={errno}")),
         }
@@ -679,32 +679,20 @@ impl App for TestApp {
             canvas.draw_text_sized(at, text, ink, widgets::SUNKEN, size);
         };
         line(0, "Test program", widgets::TEXT, TITLE_PX);
+        line(2, self.notes.first_line(), widgets::TEXT, BODY_PX);
         line(4, self.status.as_str(), widgets::MUTED, BODY_PX);
-        let at = Point::<Pixels> {
-            x: px(widgets::PAD),
-            y: px(widgets::PAD + 2 * LINE_HEIGHT),
-        };
-        let selected = self.notes.selection();
-        let text = self.notes.first_line();
-        edit::paint_line(canvas, at, text, selected, widgets::SUNKEN, BODY_PX);
     }
 
     fn key(&mut self, key: i32) -> bool {
-        if edit::is_selection_key(key.into()) {
-            return self.edit(key.into());
+        let key = i64::from(key);
+        if let Some(notice) = clipboard::key(key, &mut self.notes, &mut SystemClipboard) {
+            self.say(format_args!("testapp: {notice}"));
+            return true;
         }
-        match i64::from(key) {
-            sys::KEY_ENTER => self.save("saved"),
+        match key {
+            sys::KEY_ENTER => self.save("saved", LONG),
             sys::KEY_HOME => self.leave_open(),
-            sys::KEY_LEFT => {
-                if self.notes.is_incomplete() || self.notes.shorten() {
-                    self.save("shortened");
-                } else {
-                    let path = self.notes_path;
-                    let path = path.as_str();
-                    self.say(format_args!("testapp: nothing to shorten in {path}"));
-                }
-            }
+            sys::KEY_LEFT => self.save("shortened", SHORT),
             sys::KEY_UP => self.rename(),
             sys::KEY_DOWN => self.delete(),
             sys::KEY_RIGHT => self.connect(),
@@ -736,7 +724,6 @@ impl App for TestApp {
             0x29 => self.wanted = Some(Folder::Downloads),
             0x2A => self.wanted = Some(Folder::Documents),
             0x2B => self.take_memory(),
-            key @ (sys::KEY_ESC | 0x20..=0x7E) => return self.edit(key),
             _ => return false,
         }
         true
