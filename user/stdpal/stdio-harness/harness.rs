@@ -186,6 +186,9 @@ pub extern "C" fn reemplazo_harness_syscall(nr: u64, a1: u64, a2: u64, a3: u64) 
             if a3 == 0 {
                 return 0;
             }
+            if a3 > MAX_IO_LEN as u64 {
+                return -1; // EINVAL: above userptr::MAX_IO_LEN
+            }
             let n = fake.stdin.len().min(a3 as usize);
             // SAFETY: `a2` is this process's own buffer pointer, live and
             // writable for the call, `a3` bounds it, and `n <= a3`.
@@ -308,6 +311,19 @@ fn read_uses_fd0_and_returns_queue_bytes() {
     assert_eq!(calls[0].nr, NR_READ);
     assert_eq!(calls[0].a1, 0, "stdin must use fd 0");
     assert_eq!(calls[0].a3, 8, "the buffer length must reach the kernel (rdx)");
+}
+
+#[test]
+fn read_into_a_buffer_over_the_kernel_cap() {
+    let _serial = serial();
+    reset();
+    let sent: Vec<u8> = (0..MAX_IO_LEN + 5000).map(|index| (index % 251) as u8).collect();
+    kernel().stdin.extend_from_slice(&sent);
+    let mut input = stdio_backend::Stdin::new();
+    let mut buf = vec![0u8; MAX_IO_LEN * 2];
+    assert_eq!(input.read(&mut buf).expect("first read"), MAX_IO_LEN);
+    assert_eq!(input.read(&mut buf[MAX_IO_LEN..]).expect("second read"), 5000);
+    assert!(buf[..sent.len()] == sent, "no byte may be lost or moved");
 }
 
 #[test]

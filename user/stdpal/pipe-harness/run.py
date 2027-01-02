@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compile and prove the exact generated pipe backend (patches 0019 to 0021).
+"""Compile and prove the exact generated pipe backend (patches 0019 to 0021,
+0034 and 0035).
 
 Run from user/stdpal/ with:
 
@@ -58,6 +59,10 @@ MUTATIONS = [
     ("ends_are_not_closed", BACKEND,
      "        unsafe { reemplazo_syscall(NR_CLOSE, self.fd, 0) };\n", "",
      "only_memory_limits_the_number_of_pipes"),
+    ("a_clone_closes_the_end", BACKEND,
+     "        Ok(Pipe { descriptor: self.descriptor.clone() })",
+     "        Ok(Pipe { descriptor: Arc::new(Descriptor { fd: self.fd() }) })",
+     "an_end_is_open_until_its_last_clone_is_dropped"),
     ("long_buffers_are_not_cut", BACKEND,
      "const MAX_IO_LEN: usize = 64 * 1024;", "const MAX_IO_LEN: usize = 65 * 1024;",
      "a_buffer_over_the_kernels_limit_is_cut"),

@@ -1,4 +1,5 @@
-//! Host proof for the exact generated pipe backend (patches `0019` to `0021`)
+//! Host proof for the exact generated pipe backend (patches `0019` to `0021`, and
+//! `0034` and `0035`)
 //! over a fake kernel that models `kernel/src/userland/pipe.rs`: calls that never
 //! wait, over rings of 4096 bytes, as many as there is memory for. The two ends are used by real threads.
 //!
@@ -11,6 +12,7 @@
 use std::collections::VecDeque;
 use std::io::{BorrowedBuf, ErrorKind};
 use std::mem::MaybeUninit;
+pub use std::sync;
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -363,13 +365,25 @@ fn only_memory_limits_the_number_of_pipes() {
 }
 
 #[test]
-fn an_end_cannot_be_duplicated() {
+fn an_end_is_open_until_its_last_clone_is_dropped() {
     let _guard = fresh();
     let (reader, writer) = pipe().unwrap();
-    for end in [&reader, &writer] {
-        assert_eq!(end.try_clone().unwrap_err().kind(), ErrorKind::Unsupported);
-    }
+    let (other_reader, other_writer) = (reader.try_clone().unwrap(), writer.try_clone().unwrap());
+    assert_eq!(
+        (other_reader.fd(), other_writer.fd()),
+        (reader.fd(), writer.fd())
+    );
     assert_eq!(open_ends(), 2);
+    write_all(&writer, b"one ").unwrap();
+    drop((reader, writer));
+    assert_eq!(open_ends(), 2);
+    write_all(&other_writer, b"two").unwrap();
+    drop(other_writer);
+    let mut got = Vec::new();
+    other_reader.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"one two");
+    drop(other_reader);
+    assert_eq!((open_ends(), kernel(|k| k.bad_closes)), (0, 0));
 }
 
 #[test]

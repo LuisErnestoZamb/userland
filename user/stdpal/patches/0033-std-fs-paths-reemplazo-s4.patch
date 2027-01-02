@@ -1,0 +1,317 @@
+diff --git a/library/std/src/sys/fs/reemplazo.rs b/library/std/src/sys/fs/reemplazo.rs
+--- a/library/std/src/sys/fs/reemplazo.rs
++++ b/library/std/src/sys/fs/reemplazo.rs
+@@ -1,9 +1,12 @@
+ //! `std::fs` over the Reemplazo filesystem syscalls (10–15, 46–49, 91 and 92).
+ //!
+ //! Only what the kernel offers is offered here. There are no links, times,
+-//! locks or descriptor duplication, no working directory to make a path
+-//! canonical, and no durable sync of an open file: those return `Unsupported`
+-//! instead of pretending.
++//! locks or descriptor duplication, and no durable sync of an open file: those
++//! return `Unsupported` instead of pretending.
++//!
++//! The kernel takes absolute paths without `.`, `..` or a slash too many. The
++//! paths of Unix become those in [`resolve`], with the current directory of
++//! `sys/paths/reemplazo.rs`.
+ 
+ #![forbid(unsafe_op_in_unsafe_fn)]
+ 
+@@ -14,7 +17,10 @@ use crate::fs::TryLockError;
+ use crate::hash::Hash;
+ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
+ use crate::path::{Path, PathBuf};
+-pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs, copy, exists};
++pub use crate::sys::fs::common::{
++    Dir, ExtraHomeDirs, ExtraMediaDirs, copy, exists, remove_dir_all,
++};
++use crate::sys::paths::current;
+ use crate::sys::time::SystemTime;
+ use crate::sys::unsupported;
+ 
+@@ -48,6 +54,13 @@ const DIRENT_LEN: usize = 64;
+ /// until the kernel has no more.
+ const DIRENT_BATCH: usize = 32;
+ 
++const EINVAL: i32 = -1;
++const EPERM: i32 = -13;
++const ENOENT: i32 = -14;
++const EBUSY: i32 = -16;
++const EEXIST: i32 = -17;
++const ENOTDIR: i32 = -20;
++
+ fn check(result: i64) -> io::Result<u64> {
+     if result < 0 {
+         return Err(io::Error::from_raw_os_error(result as i32));
+@@ -55,8 +68,112 @@ fn check(result: i64) -> io::Result<u64> {
+     Ok(result as u64)
+ }
+ 
+-fn path_bytes(path: &Path) -> &[u8] {
+-    path.as_os_str().as_encoded_bytes()
++fn refuse<T>(errno: i32) -> io::Result<T> {
++    Err(io::Error::from_raw_os_error(errno))
++}
++
++/// How a path ends. On Unix it names a directory if it ends with anything but a name.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Ending {
++    Name,
++    Slash,
++    /// `.` or `..`.
++    Dot,
++}
++
++/// A path as the kernel takes it.
++struct Resolved {
++    /// From `/`, each name once, and no slash at the end but that of `/` itself.
++    path: Vec<u8>,
++    ending: Ending,
++}
++
++impl Resolved {
++    fn is_root(&self) -> bool {
++        self.path == b"/"
++    }
++
++    /// What is there. It must be a directory if the path ends like that of one.
++    fn attr(&self) -> io::Result<FileAttr> {
++        let attr = stat_at(&self.path)?;
++        if self.ending != Ending::Name && !attr.file_type.is_dir {
++            return refuse(ENOTDIR);
++        }
++        Ok(attr)
++    }
++
++    /// As [`Resolved::attr`], but what a path that ends with a name has is not asked.
++    fn check_ending(&self) -> io::Result<()> {
++        if self.ending == Ending::Name { Ok(()) } else { self.attr().map(drop) }
++    }
++
++    fn into_path_buf(self) -> PathBuf {
++        // SAFETY: the bytes come from paths, cut and joined at slashes. This target's
++        // `OsString` is the plain byte-string backend, where every byte sequence is
++        // a valid encoding.
++        PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(self.path) })
++    }
++}
++
++/// What `path` names, seen from the directory `from`. What comes before a `..` must
++/// be a directory, as on Unix. There are no links, so nothing else is looked up.
++fn resolve_from(from: &Path, path: &Path) -> io::Result<Resolved> {
++    let bytes = path.as_os_str().as_encoded_bytes();
++    if bytes.is_empty() {
++        return refuse(ENOENT);
++    }
++    if bytes.contains(&0) {
++        return Err(io::const_error!(
++            io::ErrorKind::InvalidInput,
++            "file name contained an unexpected NUL byte",
++        ));
++    }
++    let from = from.as_os_str().as_encoded_bytes();
++    // Without the slash of `/` until the end: each name brings its own.
++    let is_from_root = bytes[0] == b'/' || from == b"/";
++    let mut whole = if is_from_root { Vec::new() } else { from.to_vec() };
++    let mut ending = Ending::Name;
++    for name in bytes.split(|&byte| byte == b'/') {
++        ending = match name {
++            b"" => Ending::Slash,
++            b"." | b".." => Ending::Dot,
++            _ => Ending::Name,
++        };
++        match name {
++            b"" | b"." => {}
++            b".." => {
++                check_directory(&whole)?;
++                let parent = whole.iter().rposition(|&byte| byte == b'/');
++                whole.truncate(parent.unwrap_or(0));
++            }
++            name => {
++                whole.push(b'/');
++                whole.extend_from_slice(name);
++            }
++        }
++    }
++    if whole.is_empty() {
++        whole.push(b'/');
++    }
++    Ok(Resolved { path: whole, ending })
++}
++
++fn resolve(path: &Path) -> io::Result<Resolved> {
++    if path.has_root() { resolve_from(Path::new("/"), path) } else { resolve_from(&current(), path) }
++}
++
++/// `path` is one of [`Resolved`], or empty for `/`.
++fn check_directory(path: &[u8]) -> io::Result<()> {
++    if stat_at(path)?.file_type.is_dir { Ok(()) } else { refuse(ENOTDIR) }
++}
++
++/// [`stat`] of a path of [`Resolved`], or of an empty one for `/`. The kernel has
++/// nothing to say about `/`, and lets few programs open it.
++fn stat_at(path: &[u8]) -> io::Result<FileAttr> {
++    if path.is_empty() || path == b"/" {
++        return Ok(FileAttr::ROOT);
++    }
++    File::open_at(path, O_RDONLY)?.file_attr()
+ }
+ 
+ fn invalid_options<T>() -> io::Result<T> {
+@@ -65,6 +182,8 @@ fn invalid_options<T>() -> io::Result<T> {
+ 
+ pub struct File {
+     fd: u64,
++    /// It is `/`, which the kernel opens for `readdir` only.
++    is_root: bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -117,6 +236,8 @@ pub struct DirEntry {
+ }
+ 
+ impl FileAttr {
++    const ROOT: FileAttr = FileAttr { size: 0, file_type: FileType { is_dir: true } };
++
+     pub fn size(&self) -> u64 {
+         self.size
+     }
+@@ -250,16 +371,31 @@ impl File {
+     }
+ 
+     fn open_flags(path: &Path, flags: u64) -> io::Result<File> {
+-        let bytes = path_bytes(path);
+-        // SAFETY: `bytes` is a live buffer of exactly the length passed, which
++        let resolved = resolve(path)?;
++        match resolved.check_ending() {
++            // Unix makes no file of that name either.
++            Err(error) if error.raw_os_error() == Some(ENOENT) && flags & O_CREAT != 0 => {
++                return Err(io::const_error!(io::ErrorKind::IsADirectory, "is a directory"));
++            }
++            checked => checked?,
++        }
++        File::open_at(&resolved.path, flags)
++    }
++
++    /// `path` is one of [`Resolved`].
++    fn open_at(path: &[u8], flags: u64) -> io::Result<File> {
++        // SAFETY: `path` is a live buffer of exactly the length passed, which
+         // the kernel only reads.
+         let fd = check(unsafe {
+-            reemplazo_syscall3(NR_OPEN, bytes.as_ptr() as u64, bytes.len() as u64, flags)
++            reemplazo_syscall3(NR_OPEN, path.as_ptr() as u64, path.len() as u64, flags)
+         })?;
+-        Ok(File { fd })
++        Ok(File { fd, is_root: path == b"/" })
+     }
+ 
+     pub fn file_attr(&self) -> io::Result<FileAttr> {
++        if self.is_root {
++            return Ok(FileAttr::ROOT);
++        }
+         let mut record = [0u8; STAT_LEN];
+         // SAFETY: `record` is a live, exclusively borrowed buffer of exactly
+         // the length passed.
+@@ -427,7 +563,12 @@ impl DirBuilder {
+     }
+ 
+     pub fn mkdir(&self, path: &Path) -> io::Result<()> {
+-        let bytes = path_bytes(path);
++        let resolved = resolve(path)?;
++        if resolved.is_root() || resolved.ending == Ending::Dot {
++            check_directory(&resolved.path)?;
++            return refuse(EEXIST);
++        }
++        let bytes = &resolved.path;
+         // SAFETY: `bytes` is a live buffer of exactly the length passed.
+         check(unsafe { reemplazo_syscall(NR_MKDIR, bytes.as_ptr() as u64, bytes.len() as u64) })?;
+         Ok(())
+@@ -532,21 +673,36 @@ pub fn readdir(path: &Path) -> io::Result<ReadDir> {
+         length: 0,
+         next: 0,
+     };
+-    // Now, so that a path that is no directory is an error of this call.
+-    listing.fill()?;
+-    Ok(listing)
++    // Now, so that a path that is no directory is an error of this call. The kernel
++    // says `EINVAL` for it, and the buffer and the cursor are good.
++    match listing.fill() {
++        Err(error) if error.raw_os_error() == Some(EINVAL) => refuse(ENOTDIR),
++        filled => filled.map(|()| listing),
++    }
+ }
+ 
+ pub fn unlink(path: &Path) -> io::Result<()> {
+-    let bytes = path_bytes(path);
++    let resolved = resolve(path)?;
++    resolved.check_ending()?;
++    if resolved.is_root() {
++        return refuse(EPERM);
++    }
++    let bytes = &resolved.path;
+     // SAFETY: `bytes` is a live buffer of exactly the length passed.
+     check(unsafe { reemplazo_syscall(NR_UNLINK, bytes.as_ptr() as u64, bytes.len() as u64) })?;
+     Ok(())
+ }
+ 
+ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+-    let old = path_bytes(old);
+-    let new = path_bytes(new);
++    let (old, new) = (resolve(old)?, resolve(new)?);
++    if old.is_root() || new.is_root() {
++        return refuse(EBUSY);
++    }
++    // Only a directory can get a name that ends as one of a directory does.
++    if old.ending != Ending::Name || new.ending != Ending::Name {
++        check_directory(&old.path)?;
++    }
++    let (old, new) = (&old.path, &new.path);
+     // SAFETY: both are live buffers of exactly the lengths passed.
+     check(unsafe {
+         reemplazo_syscall4(
+@@ -561,7 +717,7 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+ }
+ 
+ pub fn stat(path: &Path) -> io::Result<FileAttr> {
+-    File::open_flags(path, O_RDONLY)?.file_attr()
++    resolve(path)?.attr()
+ }
+ 
+ /// There are no links, so this is `stat`.
+@@ -590,16 +746,19 @@ pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
+ }
+ 
+ pub fn rmdir(path: &Path) -> io::Result<()> {
+-    let bytes = path_bytes(path);
++    let resolved = resolve(path)?;
++    if resolved.is_root() {
++        return refuse(EBUSY);
++    }
++    if path.as_os_str().as_encoded_bytes().rsplit(|&byte| byte == b'/').next() == Some(b".") {
++        return refuse(EINVAL);
++    }
++    let bytes = &resolved.path;
+     // SAFETY: `bytes` is a live buffer of exactly the length passed.
+     check(unsafe { reemplazo_syscall(NR_RMDIR, bytes.as_ptr() as u64, bytes.len() as u64) })?;
+     Ok(())
+ }
+ 
+-pub fn remove_dir_all(_path: &Path) -> io::Result<()> {
+-    unsupported()
+-}
+-
+ pub fn readlink(_p: &Path) -> io::Result<PathBuf> {
+     unsupported()
+ }
+@@ -612,6 +771,9 @@ pub fn link(_src: &Path, _dst: &Path) -> io::Result<()> {
+     unsupported()
+ }
+ 
+-pub fn canonicalize(_p: &Path) -> io::Result<PathBuf> {
+-    unsupported()
++/// There are no links, so it is the path that the kernel gets, if something is there.
++pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
++    let resolved = resolve(path)?;
++    resolved.attr()?;
++    Ok(resolved.into_path_buf())
+ }

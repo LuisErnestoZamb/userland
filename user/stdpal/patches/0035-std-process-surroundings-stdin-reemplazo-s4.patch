@@ -1,0 +1,121 @@
+diff --git a/library/std/src/sys/fs/mod.rs b/library/std/src/sys/fs/mod.rs
+--- a/library/std/src/sys/fs/mod.rs
++++ b/library/std/src/sys/fs/mod.rs
+@@ -38,6 +38,7 @@ cfg_select! {
+     target_os = "reemplazo" => {
+         mod reemplazo;
+         use reemplazo as imp;
++        pub(crate) use reemplazo::program_path;
+     }
+     target_os = "solid_asp3" => {
+         mod solid;
+diff --git a/library/std/src/sys/fs/reemplazo.rs b/library/std/src/sys/fs/reemplazo.rs
+--- a/library/std/src/sys/fs/reemplazo.rs
++++ b/library/std/src/sys/fs/reemplazo.rs
+@@ -164,6 +164,14 @@ fn resolve(path: &Path) -> io::Result<Resolved> {
+     if path.has_root() { resolve_from(Path::new("/"), path) } else { resolve_from(&current(), path) }
+ }
+ 
++/// The path of a program for a child that begins in `/`, as if the child looked for it
++/// there. A directory is no program.
++pub(crate) fn program_path(path: &Path) -> io::Result<Vec<u8>> {
++    let resolved = resolve_from(Path::new("/"), path)?;
++    resolved.check_ending()?;
++    if resolved.ending != Ending::Name { refuse(EPERM) } else { Ok(resolved.path) }
++}
++
+ /// `path` is one of [`Resolved`], or empty for `/`.
+ fn check_directory(path: &[u8]) -> io::Result<()> {
+     if stat_at(path)?.file_type.is_dir { Ok(()) } else { refuse(ENOTDIR) }
+diff --git a/library/std/src/sys/process/reemplazo.rs b/library/std/src/sys/process/reemplazo.rs
+--- a/library/std/src/sys/process/reemplazo.rs
++++ b/library/std/src/sys/process/reemplazo.rs
+@@ -10,7 +10,9 @@
+ //! - a file is shared with the child and not opened again: both have one position,
+ //!   as on Unix. One that is not open for what the stream does is
+ //!   `PermissionDenied`;
+-//! - there is no environment and no working directory to change.
++//! - a child begins without an environment and in `/`. What asks for that is fine,
++//!   and so is what the child would inherit, if that is the same. Anything else is
++//!   `Unsupported`, also a variable or a directory that only this process set.
+ //!
+ //! The exit status and the errno come back in the same register. A program made
+ //! with this `std` ends with 0 to 255 (`sys/exit.rs`), so a negative answer is
+@@ -28,9 +30,10 @@ use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall6};
+ pub use crate::ffi::OsString as EnvKey;
+ use crate::ffi::{OsStr, OsString};
+ use crate::num::NonZero;
+-use crate::path::Path;
++use crate::path::{Path, PathBuf};
+ use crate::process::StdioPipes;
+-use crate::sys::fs::File;
++use crate::sys::fs::{File, canonicalize, program_path};
++use crate::sys::paths::current;
+ use crate::sys::pipe::{pipe, read_both};
+ use crate::sys::unsupported;
+ use crate::time::Duration;
+@@ -183,16 +186,16 @@ impl Command {
+         default: Stdio,
+         needs_stdin: bool,
+     ) -> io::Result<(Process, StdioPipes)> {
+-        if !self.env.is_unchanged() || self.cwd.is_some() {
++        if !self.env.capture().is_empty() || self.directory()? != Path::new("/") {
+             return unsupported();
+         }
++        let path = self.path()?;
+         let argv = self.argv()?;
+         let default_stdin = if needs_stdin { &default } else { &Stdio::Null };
+         let stdin = Stream::new(self.stdin.as_ref().unwrap_or(default_stdin), true, 0)?;
+         let stdout = Stream::new(self.stdout.as_ref().unwrap_or(&default), false, 1)?;
+         let stderr = Stream::new(self.stderr.as_ref().unwrap_or(&default), false, 2)?;
+         let map = [stdin.value, stdout.value, stderr.value];
+-        let path = self.program.as_encoded_bytes();
+         // SAFETY: three live buffers with their exact lengths, which the kernel
+         // only reads.
+         let result = unsafe {
+@@ -216,6 +219,25 @@ impl Command {
+         }
+     }
+ 
++    /// Where the child should begin.
++    fn directory(&self) -> io::Result<PathBuf> {
++        match &self.cwd {
++            Some(directory) => canonicalize(Path::new(directory)),
++            None => Ok(current()),
++        }
++    }
++
++    /// The program as the kernel takes it. A name without a slash is not a path, as on
++    /// Unix: the kernel has its own programs by name, and there is no `PATH`.
++    fn path(&self) -> io::Result<Vec<u8>> {
++        let program = self.program.as_encoded_bytes();
++        if program.contains(&b'/') {
++            program_path(Path::new(&self.program))
++        } else {
++            Ok(program.to_vec())
++        }
++    }
++
+     /// The arguments as the kernel takes them, a NUL after each.
+     fn argv(&self) -> io::Result<Vec<u8>> {
+         let mut argv = Vec::new();
+diff --git a/library/std/src/sys/stdio/reemplazo.rs b/library/std/src/sys/stdio/reemplazo.rs
+--- a/library/std/src/sys/stdio/reemplazo.rs
++++ b/library/std/src/sys/stdio/reemplazo.rs
+@@ -89,11 +89,14 @@ impl io::Read for Stdin {
+         if buf.is_empty() {
+             return Ok(0);
+         }
++        // The kernel refuses a longer buffer. A short read is a good one.
++        let length = buf.len().min(MAX_IO_LEN);
+         let at = buf.as_mut_ptr() as u64;
+-        // SAFETY: `buf` is a live mutable borrow, at `at`; the kernel validates
++        // SAFETY: `buf` is a live mutable borrow, at `at`, of at least `length`
++        // bytes; the kernel validates
+         // it against the VMA map and only ever writes inside it.
+         let result = until_ready(|| unsafe {
+-            reemplazo_syscall3(NR_READ, STDIN_FD, at, buf.len() as u64)
++            reemplazo_syscall3(NR_READ, STDIN_FD, at, length as u64)
+         })?;
+         if result < 0 {
+             Err(io::Error::from_raw_os_error(result as i32))

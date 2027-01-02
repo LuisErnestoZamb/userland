@@ -28,6 +28,37 @@ const PRINTED_LINES: usize = 9000;
 const MANY: usize = 500;
 const ARGV_CAP: usize = u16::MAX as usize - 8 - 2 * (MANY + 3);
 
+/// The buffer of the case `long`, more than one call to the kernel reads.
+const LONG_BUFFER: usize = 100 * 1024;
+
+/// Whether the input is `LONG_BYTES` of `std-smoke`, in order. Each read has room for
+/// more than the kernel takes in one call.
+fn has_long_input() -> std::io::Result<bool> {
+    let mut input = std::io::stdin().lock();
+    let mut buffer = vec![0_u8; LONG_BUFFER];
+    let mut total = 0;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(total == LONG_BYTES);
+        }
+        let expected = (total..).map(|index| (index % 251) as u8);
+        if !buffer[..count].iter().copied().eq(expected.take(count)) {
+            return Ok(false);
+        }
+        total += count;
+    }
+}
+
+/// How many bytes `std-smoke` gives the case `long`, the same number as there.
+const LONG_BYTES: usize = 200_000;
+
+/// Whether this process began as the kernel starts one: no variables, and in `/`.
+fn has_empty_surroundings() -> bool {
+    std::env::vars_os().next().is_none()
+        && matches!(std::env::current_dir(), Ok(directory) if directory.as_os_str() == "/")
+}
+
 /// The program, the case, the short arguments, and one that takes the rest.
 fn has_many_arguments() -> bool {
     let arguments: Vec<String> = std::env::args().collect();
@@ -105,6 +136,10 @@ fn main() -> Result<ExitCode, String> {
             print!("{input}");
             Ok(ExitCode::from(15))
         }
+        Some("long") if has_long_input().map_err(|e| format!("long: {e}"))? => {
+            Ok(ExitCode::from(18))
+        }
+        Some("surroundings") if has_empty_surroundings() => Ok(ExitCode::from(19)),
         // Its stdout is a file that `std-smoke` has open too.
         Some("shared") => {
             print!("through a shared file");

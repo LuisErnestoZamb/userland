@@ -7,7 +7,9 @@ pub mod reemplazo;
 pub mod error;
 
 pub mod args;
+pub mod env;
 pub mod fs;
+pub mod paths;
 pub mod random;
 pub mod time;
 

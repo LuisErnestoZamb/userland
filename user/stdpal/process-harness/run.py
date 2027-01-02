@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile and prove the exact generated process backend (patches 0018,
-0021, 0023 to 0026 and 0029).
+0021, 0023 to 0026, 0029 and 0035).
 
 Run from user/stdpal/ with:
 
@@ -28,7 +28,7 @@ OUT = STDPAL / "target" / "process-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 BACKEND = SYS / "process/reemplazo.rs"
 TOOLCHAIN = "nightly-2026-11-20"
-TESTS = 25
+TESTS = 27
 
 # Name, text of the backend, its replacement, and the test that must fail.
 MUTATIONS = [
@@ -39,7 +39,10 @@ MUTATIONS = [
      "        Ok(argv)\n", "        argv.truncate(16 * 1024);\n        Ok(argv)\n",
      "arguments_that_do_not_fit_in_the_child_are_an_error"),
     ("environment_is_ignored",
-     "if !self.env.is_unchanged() || self.cwd.is_some() {", "if self.cwd.is_some() {",
+     "if !self.env.capture().is_empty() || ", "if ",
+     "environment_and_directory_are_unsupported"),
+    ("the_directory_is_ignored",
+     " || self.directory()? != Path::new(\"/\") {", " {\n            let _ = self.directory()?;",
      "environment_and_directory_are_unsupported"),
     ("other_streams_are_inherited",
      "            _ => return unsupported(),", "            _ => REQUEST_INHERIT,",
@@ -128,7 +131,7 @@ def pin_constants(backend: str) -> None:
             raise RuntimeError(f"the kernel's `{line}` changed")
     # The harness has a file of its own, with the same accessor.
     files = (SYS / "fs/reemplazo.rs").read_text(encoding="utf-8")
-    if "pub(crate) fn fd(&self) -> u64 {\n        self.fd\n    }" not in files:
+    if "pub(crate) fn fd(&self) -> u64 {\n        self.descriptor.fd\n    }" not in files:
         raise RuntimeError("File::fd does not give the descriptor")
     # Upstream's `wait_with_output` panics when a read fails, and a child that is
     # silent for a minute is such a failure here. It is not compiled here either.
