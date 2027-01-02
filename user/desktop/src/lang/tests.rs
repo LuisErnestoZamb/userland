@@ -168,6 +168,7 @@ fn kernel_steps() -> Vec<Step> {
             Step::Downloading(kind, 999_999_999),
             Step::Cut(kind),
             Step::Stored(kind, 999_999_999),
+            Step::Asked(kind, 999_999_999),
             Step::NotStored(kind),
             Step::Unsupported(kind),
         ]);

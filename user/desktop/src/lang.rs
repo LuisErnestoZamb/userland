@@ -407,7 +407,7 @@ fn values<'a>(template: &str, text: &'a str) -> Option<[&'a str; 2]> {
 
 /// The kernel's words, in English and in French. What fills a hole is looked up
 /// here too, unless it is a number or a name.
-static STEPS: [[&str; 3]; 60] = [
+static STEPS: [[&str; 3]; 61] = [
     ["en curso", "running", "en cours"],
     ["listo", "done", "terminé"],
     ["error", "error", "erreur"],
@@ -469,9 +469,14 @@ static STEPS: [[&str; 3]; 60] = [
         "Enregistré : {} (version {})",
     ],
     [
-        "Sin guardar: {}, el disco fallo. Se reintenta.",
-        "Not saved: {}, the disk failed. It will be tried again.",
-        "Non enregistré : {}, erreur du disque. Nouvel essai prévu.",
+        "Comprobado, falta tu decision: {} (version {})",
+        "Checked, waiting for your decision: {} (version {})",
+        "Vérifié, en attente de votre décision : {} (version {})",
+    ],
+    [
+        "Sin guardar: {}, el disco fallo",
+        "Not saved: {}, the disk failed",
+        "Non enregistré : {}, erreur du disque",
     ],
     ["Rechazado: {}, {}", "Refused: {}, {}", "Refusé : {}, {}"],
     [
