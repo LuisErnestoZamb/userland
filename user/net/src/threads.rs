@@ -330,6 +330,8 @@ fn prove_two_threads_share_a_table() {
     sys::write_str("USER_THREADS_FILE_OK\n");
     prove_a_disk_wait_lets_a_sibling_run();
     sys::write_str("USER_THREADS_DISK_OK\n");
+    prove_a_disk_wait_forgets_what_it_checked();
+    sys::write_str("USER_THREADS_STALE_OK\n");
 }
 
 /// Issue #88, disk: a file that is not in memory is loaded from the disk by the
@@ -347,7 +349,8 @@ extern "C" fn spinner(_: u64) -> ! {
     sys::thread_exit(0)
 }
 
-fn prove_a_disk_wait_lets_a_sibling_run() {
+/// Write the file and close it, which leaves it on the disk only.
+fn make_the_cold_file() {
     let made = sys::fs_open(COLD_PATH, sys::O_RDWR | sys::O_CREAT | sys::O_TRUNC);
     expect(made > 0, b"cold file create");
     let block = [0x5au8; RECORD_BYTES * 16];
@@ -358,6 +361,10 @@ fn prove_a_disk_wait_lets_a_sibling_run() {
         );
     }
     expect(sys::fs_close(made) == 0, b"cold file close");
+}
+
+fn prove_a_disk_wait_lets_a_sibling_run() {
+    make_the_cold_file();
 
     let stack = new_stack();
     let tid = stack.start(spinner, 0);
@@ -388,6 +395,151 @@ fn prove_a_disk_wait_lets_a_sibling_run() {
     );
     expect(stack.release() == 0, b"spinner stack unmap");
     expect(sys::fs_unlink(COLD_PATH) == 0, b"cold file unlink");
+}
+
+/// Issue #78, S4: while a call waits for the disk, a sibling takes away what the call
+/// is about, the buffer or the descriptor. The call must look at both after the wait:
+/// it ends with an error, and the kernel neither writes to memory that is gone nor
+/// changes the file.
+///
+/// `STALE_GO` is set right before the call, and the sibling gives its turn away until
+/// then, so it acts at the first pause of the load. A tick in between could only make
+/// it act before the call, with the same answers.
+static STALE_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static STALE_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const STALE_BUFFER: usize = 4096;
+/// Turns that the sibling gives away before it says that nobody called it.
+const STALE_TURNS: u32 = 1_000_000;
+
+fn wait_for_the_call() {
+    use core::sync::atomic::Ordering::SeqCst;
+    STALE_READY.store(true, SeqCst);
+    let mut turns = 0u32;
+    while !STALE_GO.load(SeqCst) {
+        if turns == STALE_TURNS {
+            sys::thread_exit(93);
+        }
+        turns += 1;
+        sys::yield_now();
+    }
+}
+
+extern "C" fn unmaps_the_buffer(address: u64) -> ! {
+    wait_for_the_call();
+    let Some(buffer) = core::ptr::NonNull::new(address as *mut u8) else {
+        sys::thread_exit(94)
+    };
+    sys::thread_exit(sys::munmap(buffer, STALE_BUFFER))
+}
+
+extern "C" fn closes_the_file(fd: u64) -> ! {
+    wait_for_the_call();
+    sys::thread_exit(sys::fs_close(fd as i64))
+}
+
+/// The answer of `call`, during which a sibling runs `entry`. That must succeed.
+fn beside(entry: extern "C" fn(u64) -> !, arg: u64, call: impl FnOnce() -> i64) -> i64 {
+    use core::sync::atomic::Ordering::SeqCst;
+    STALE_GO.store(false, SeqCst);
+    STALE_READY.store(false, SeqCst);
+    let stack = new_stack();
+    let tid = stack.start(entry, arg);
+    expect(tid > 0, b"stale thread refused");
+    while !STALE_READY.load(SeqCst) {
+        sys::yield_now();
+    }
+    STALE_GO.store(true, SeqCst);
+    let answer = call();
+    let mut code = -1i64;
+    expect(
+        sys::thread_join(tid as u32, &mut code) == 0 && code == 0,
+        b"the sibling could not take it away",
+    );
+    expect(stack.release() == 0, b"stale stack unmap");
+    answer
+}
+
+/// `fs_read` or `fs_write` of memory that a sibling unmaps during the call. A slice of
+/// `userlib` would promise that the memory stays.
+fn transfer(nr: u64, fd: i64, buffer: core::ptr::NonNull<u8>) -> i64 {
+    let answer: i64;
+    // SAFETY: `int 0x80` enters the kernel through its DPL3 gate. `nr` is `NR_FS_READ`
+    // or `NR_FS_WRITE`, whose arguments are these three. The kernel checks the address
+    // when it uses it, no reference to that memory exists here, and nothing but the
+    // kernel and the sibling's `munmap` uses it.
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inlateout("rax") nr as i64 => answer,
+            in("rdi") fd,
+            in("rsi") buffer.as_ptr(),
+            in("rdx") STALE_BUFFER,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    answer
+}
+
+fn open_the_cold_file(flags: u64) -> i64 {
+    let fd = sys::fs_open(COLD_PATH, flags);
+    expect(fd > 0, b"stale file open");
+    fd
+}
+
+fn stale_buffer() -> core::ptr::NonNull<u8> {
+    match sys::mmap(STALE_BUFFER) {
+        Ok(buffer) => buffer,
+        Err(_) => die(b"stale buffer refused"),
+    }
+}
+
+fn prove_a_disk_wait_forgets_what_it_checked() {
+    make_the_cold_file();
+
+    let fd = open_the_cold_file(sys::O_RDONLY);
+    let buffer = stale_buffer();
+    let answer = beside(unmaps_the_buffer, buffer.as_ptr() as u64, || {
+        transfer(sys::NR_FS_READ, fd, buffer)
+    });
+    expect(answer == sys::EFAULT, b"read into an unmapped buffer");
+    expect(sys::fs_close(fd) == 0, b"stale read close");
+
+    let fd = open_the_cold_file(sys::O_RDWR);
+    let buffer = stale_buffer();
+    let answer = beside(unmaps_the_buffer, buffer.as_ptr() as u64, || {
+        transfer(sys::NR_FS_WRITE, fd, buffer)
+    });
+    expect(answer == sys::EFAULT, b"write from an unmapped buffer");
+    expect(sys::fs_close(fd) == 0, b"stale write close");
+
+    let fd = open_the_cold_file(sys::O_RDONLY);
+    let mut back = [0u8; RECORD_BYTES * 16];
+    let mut total = 0usize;
+    loop {
+        let n = sys::fs_read(fd, &mut back);
+        expect(n >= 0, b"stale file read");
+        if n == 0 {
+            break;
+        }
+        expect(
+            back[..n as usize].iter().all(|byte| *byte == 0x5a),
+            b"a refused write changed the file",
+        );
+        total += n as usize;
+    }
+    expect(total == COLD_BYTES, b"a refused write changed the length");
+    expect(sys::fs_close(fd) == 0, b"stale check close");
+
+    let fd = open_the_cold_file(sys::O_RDONLY);
+    let answer = beside(closes_the_file, fd as u64, || sys::fs_read(fd, &mut back));
+    expect(answer == sys::EINVAL, b"read of a closed file");
+    expect(
+        sys::fs_close(fd) == sys::EINVAL,
+        b"the stale file closed twice",
+    );
+    expect(sys::fs_unlink(COLD_PATH) == 0, b"stale file unlink");
 }
 
 /// Issue #88, files: two threads of one program write their own records into
