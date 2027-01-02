@@ -145,7 +145,7 @@ fn prove_an_end_wakes_who_can_go_on() {
     }
 }
 
-fn new_stack() -> sys::ThreadStack {
+pub(super) fn new_stack() -> sys::ThreadStack {
     match sys::ThreadStack::new(STACK_BYTES) {
         Ok(stack) => stack,
         Err(_) => die(b"thread stack mapping refused"),

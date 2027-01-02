@@ -35,6 +35,7 @@ mod events;
 mod gpui;
 mod legacy;
 mod pipe;
+mod siblings;
 mod stdio;
 mod surface;
 mod threads;
@@ -117,6 +118,7 @@ pub extern "C" fn main() -> ! {
     pipe::prove();
     stdio::prove();
     threads::prove();
+    siblings::prove();
     events::prove();
     sys::exit(0)
 }
