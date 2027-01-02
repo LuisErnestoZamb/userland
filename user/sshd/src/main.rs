@@ -8,6 +8,10 @@
 //! still listens but refuses every session: a loud `SSHD_NO_KEYS`, never a
 //! zero host key. Remote commands run in the kernel through ABI 80.
 //!
+//! Each connection has a thread of its own (`sessions.rs`), so they are served
+//! at the same time. Their commands run one after another, because each has the
+//! kernel's network stack until it ends.
+//!
 //! Markers the lanes read: `SSHD_LISTEN_OK` (first listener), `SSHD_ACCEPT_OK`
 //! (a completed TCP handshake), `SSHD_KEXINIT_OK` (negotiation),
 //! `SSHD_SESSION_OK` (an authenticated `exec` that finished) and
@@ -24,6 +28,8 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, Ordering};
+
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -33,6 +39,7 @@ use userlib as sys;
 core::arch::global_asm!(include_str!("../start.S"), options(att_syntax));
 
 mod crypto;
+mod sessions;
 
 /// The port the server listens on.
 const LISTEN_PORT: u16 = 22;
@@ -47,10 +54,16 @@ const DATA_CHUNK: usize = 256;
 const AUTH_ATTEMPTS_MAX: u32 = 3;
 const NOISE_MAX: u32 = 32;
 const PROBES_MAX: u32 = 16;
+/// Connections that have not signed in yet and are served at once, as OpenSSH's
+/// `MaxStartups`: strangers must not take the memory of the programs. There is no
+/// limit for those that have.
+const STRANGERS_MAX: usize = 10;
 const CHANNEL_WINDOW: u32 = 64 * 1024;
 const MAX_PACKET: u32 = PAYLOAD_CAP as u32;
 const SERVER_CHANNEL: u32 = 0;
 const SANITIZE_CAP: usize = 200;
+/// Largest log line: a sanitized text and what is said about it.
+const LINE_CAP: usize = SANITIZE_CAP + 120;
 /// The user the OpenSSH interop harness authenticates as; a completed
 /// session for it is what `SSHD_INTEROP_OK` means.
 const INTEROP_USER: &[u8] = b"reemplazo";
@@ -75,19 +88,14 @@ struct Tcp {
 
 impl Tcp {
     fn send_all(&self, data: &[u8]) -> Wire {
-        let deadline = now() + STEP_DEADLINE_MS;
+        let mut step = Step::begin(i64::MAX);
         let mut sent = 0usize;
         while sent < data.len() {
             let n = sys::sock_send2(self.fd, &data[sent..]);
             match n {
                 n if n > 0 => sent += n as usize,
-                _ if n == -11 => {
-                    sys::yield_now();
-                }
+                _ if n == sys::EAGAIN => step.idle("tcp send timeout")?,
                 _ => return Err("tcp send rejected (connection lost)"),
-            }
-            if now() > deadline {
-                return Err("tcp send timeout");
             }
         }
         Ok(())
@@ -111,20 +119,75 @@ fn now() -> i64 {
     sys::time()
 }
 
+/// Remote commands that were given to the kernel and have not ended.
+static COMMANDS: AtomicU32 = AtomicU32::new(0);
+/// When the last one ended.
+static COMMAND_ENDED: AtomicI64 = AtomicI64::new(0);
+
+/// The time of one wait for the peer. While a command of another session has the
+/// kernel's network stack, no byte of the peer can arrive, so the step starts
+/// again. The session's own deadline does not move.
+struct Step {
+    until: i64,
+    session_deadline: i64,
+}
+
+impl Step {
+    fn begin(session_deadline: i64) -> Self {
+        Self {
+            until: now() + STEP_DEADLINE_MS,
+            session_deadline,
+        }
+    }
+
+    /// Nothing came: let the others run, or give up with `timeout`.
+    fn idle(&mut self, timeout: &'static str) -> Wire {
+        let blocked_until = if COMMANDS.load(Ordering::Acquire) > 0 {
+            now()
+        } else {
+            COMMAND_ENDED.load(Ordering::Acquire)
+        };
+        self.until = self.until.max(blocked_until + STEP_DEADLINE_MS);
+        if now() > self.until {
+            return Err(timeout);
+        }
+        self.session()?;
+        sys::yield_now();
+        Ok(())
+    }
+
+    fn session(&self) -> Wire {
+        if now() > self.session_deadline {
+            return Err("session deadline exceeded");
+        }
+        Ok(())
+    }
+}
+
 fn say(line: &[u8]) {
     let _ = sys::write(1, line);
 }
 
-fn say_str(s: &str) {
-    say(s.as_bytes());
+/// One log line, in one write: another session may print between two.
+fn say_line(parts: &[&str]) {
+    let mut line = [0u8; LINE_CAP];
+    let mut len = 0;
+    for byte in parts.iter().flat_map(|part| part.bytes()) {
+        // ASCII only, so that a cut line is text too. The last place is for the
+        // line feed.
+        if len < LINE_CAP - 1 && byte.is_ascii() {
+            line[len] = byte;
+            len += 1;
+        }
+    }
+    line[len] = b'\n';
+    say(&line[..=len]);
 }
 
 /// One log line about a peer-supplied user name, sanitized.
 fn say_user(before: &str, user: &[u8], after: &str) {
     let mut buf = [0u8; SANITIZE_CAP];
-    say_str(before);
-    say_str(crypto::sanitize(user, &mut buf));
-    say_str(after);
+    say_line(&[before, crypto::sanitize(user, &mut buf), after]);
 }
 
 /// Adapt the fallible kernel CSPRNG to `ssh-wire`'s infallible padding
@@ -164,14 +227,13 @@ fn recv_banner(
     session_deadline: i64,
 ) -> Result<(usize, usize), &'static str> {
     let mut got = 0usize;
-    let deadline = now() + STEP_DEADLINE_MS;
+    let mut step = Step::begin(session_deadline);
     loop {
+        step.session()?;
         match tcp.recv(&mut line[got..]) {
             Chunk::Ready(n) => got += n,
             Chunk::Closed => return Err("connection closed before the client banner"),
-            Chunk::Idle => {
-                sys::yield_now();
-            }
+            Chunk::Idle => step.idle("timeout waiting for the client banner")?,
         }
         match ssh_wire::decode_banner(&line[..got]) {
             ssh_wire::BannerStep::Incomplete => {}
@@ -182,9 +244,7 @@ fn recv_banner(
                 let ident_len = ident.len();
                 let mut sbuf = [0u8; SANITIZE_CAP];
                 let printable = crypto::sanitize(ident, &mut sbuf);
-                say_str("sshd: client banner: ");
-                say_str(printable);
-                say(b"\n");
+                say_line(&["sshd: client banner: ", printable]);
                 let leftover = got - consumed;
                 let Some(dst) = rx.get_mut(..leftover) else {
                     return Err("banner leftover exceeds the receive buffer");
@@ -192,12 +252,6 @@ fn recv_banner(
                 dst.copy_from_slice(&line[consumed..got]);
                 return Ok((ident_len, leftover));
             }
-        }
-        if now() > deadline {
-            return Err("timeout waiting for the client banner");
-        }
-        if now() > session_deadline {
-            return Err("session deadline exceeded (banner)");
         }
     }
 }
@@ -214,7 +268,7 @@ fn recv_plain(
     got: &mut usize,
     session_deadline: i64,
 ) -> Result<(usize, usize, usize), &'static str> {
-    let deadline = now() + STEP_DEADLINE_MS;
+    let mut step = Step::begin(session_deadline);
     loop {
         match ssh_wire::decode_packet_block(&rx[..*got], ssh_wire::BLOCK_SIZE) {
             ssh_wire::PacketStep::Done { consumed, payload } => {
@@ -227,18 +281,11 @@ fn recv_plain(
             }
             ssh_wire::PacketStep::Failed(_) => return Err("malformed plaintext packet"),
         }
-        if now() > deadline {
-            return Err("timeout waiting for a plaintext packet");
-        }
-        if now() > session_deadline {
-            return Err("session deadline exceeded (plaintext)");
-        }
+        step.session()?;
         match tcp.recv(&mut rx[*got..]) {
             Chunk::Ready(n) => *got += n,
             Chunk::Closed => return Err("connection closed mid-handshake"),
-            Chunk::Idle => {
-                sys::yield_now();
-            }
+            Chunk::Idle => step.idle("timeout waiting for a plaintext packet")?,
         }
     }
 }
@@ -252,6 +299,8 @@ struct Conn<'a, 'b> {
     seq_tx: &'a mut u32,
     seq_rx: &'a mut u32,
     session_deadline: i64,
+    /// The client asked for a restart, which is for after the connection.
+    restart: &'a mut bool,
 }
 
 impl Conn<'_, '_> {
@@ -291,7 +340,7 @@ impl Conn<'_, '_> {
     }
 
     fn recv(&mut self) -> Result<(usize, usize), &'static str> {
-        let deadline = now() + STEP_DEADLINE_MS;
+        let mut step = Step::begin(self.session_deadline);
         loop {
             match self.enc_rx.next(self.rx_dir, *self.seq_rx) {
                 Ok(Some(range)) => {
@@ -307,12 +356,7 @@ impl Conn<'_, '_> {
                 }
                 Err(ssh_wire::OpenError::Packet(_)) => return Err("malformed encrypted packet"),
             }
-            if now() > deadline {
-                return Err("timeout waiting for an encrypted packet");
-            }
-            if now() > self.session_deadline {
-                return Err("session deadline exceeded");
-            }
+            step.session()?;
             let n = match self.enc_rx.spare() {
                 Ok(space) => match self.tcp.recv(space) {
                     Chunk::Ready(n) => Some(n),
@@ -323,9 +367,7 @@ impl Conn<'_, '_> {
             };
             match n {
                 Some(n) if n > 0 => self.enc_rx.commit(n),
-                _ => {
-                    sys::yield_now();
-                }
+                _ => step.idle("timeout waiting for an encrypted packet")?,
             }
         }
     }
@@ -354,7 +396,7 @@ fn auth_request(
         say_user(
             "sshd: user ",
             req.user,
-            " is not one of the server accounts\n",
+            " is not one of the server accounts",
         );
         send_failure(wire)?;
         return Ok(AuthOutcome::Rejected);
@@ -367,7 +409,7 @@ fn auth_request(
     let key = ssh_wire::parse_ed25519_key_blob(req.key_blob)
         .map_err(|_| "publickey request carried a malformed key blob")?;
     if !ssh_wire::ct_eq(&key, client_key) {
-        say_user("sshd: user ", req.user, ": key is not in authorized_keys\n");
+        say_user("sshd: user ", req.user, ": key is not in authorized_keys");
         send_failure(wire)?;
         return Ok(AuthOutcome::Rejected);
     }
@@ -406,7 +448,7 @@ fn auth_request(
     say_user(
         "sshd: user ",
         req.user,
-        ": authenticated with publickey (ssh-ed25519)\n",
+        ": authenticated with publickey (ssh-ed25519)",
     );
     Ok(AuthOutcome::Accepted)
 }
@@ -524,11 +566,17 @@ fn channel_phase(wire: &mut Conn<'_, '_>) -> Result<(), &'static str> {
     }
     let mut sbuf = [0u8; SANITIZE_CAP];
     let text = crypto::sanitize(&command[..command_len], &mut sbuf);
-    say_str("sshd: exec request: ");
-    say_str(text);
-    say(b"\n");
+    say_line(&["sshd: exec request: ", text]);
     let mut out = [0u8; sys::SSHD_EXEC_OUT_CAP];
-    let (out_len, status) = run_command(&command[..command_len], &mut out);
+    let (out_len, status) = if command[..command_len].trim_ascii() == RESTART {
+        // Later: the client has to hear the end of its session first.
+        *wire.restart = true;
+        const TEXT: &[u8] = b"restarting\n";
+        out[..TEXT.len()].copy_from_slice(TEXT);
+        (TEXT.len(), 0)
+    } else {
+        run_command(wire.tcp.fd, &command[..command_len], &mut out)
+    };
     // Never exceed the credit the client opened with (RFC4254 §5.2). OpenSSH
     // opens with about 2 MB, so a reply that does not fit is an error.
     if out_len > client_window as usize {
@@ -604,7 +652,7 @@ fn is_failed_read(command: &[u8], status: u32) -> bool {
 /// Run one command. `echo` is answered here; the rest of the list lives in the
 /// kernel behind `sshd_exec`, reached only from an authenticated session.
 /// Returns `(output length, exit status)`.
-fn run_command(command: &[u8], out: &mut [u8; sys::SSHD_EXEC_OUT_CAP]) -> (usize, u32) {
+fn run_command(conn: i64, command: &[u8], out: &mut [u8; sys::SSHD_EXEC_OUT_CAP]) -> (usize, u32) {
     if let Some(args) = command.trim_ascii().strip_prefix(b"echo")
         && (args.is_empty() || args[0] == b' ')
     {
@@ -614,7 +662,7 @@ fn run_command(command: &[u8], out: &mut [u8; sys::SSHD_EXEC_OUT_CAP]) -> (usize
         out[len] = b'\n';
         return (len + 1, 0);
     }
-    let ret = sys::sshd_exec(command, out);
+    let ret = in_kernel(conn, command, out);
     if ret < 0 {
         const REFUSED: &[u8] = b"sshd: the kernel refused the command\n";
         out[..REFUSED.len()].copy_from_slice(REFUSED);
@@ -624,16 +672,45 @@ fn run_command(command: &[u8], out: &mut [u8; sys::SSHD_EXEC_OUT_CAP]) -> (usize
     (len, (ret >> 32) as u32)
 }
 
+/// The command that ends the machine.
+const RESTART: &[u8] = b"reboot";
+
+/// Give the kernel one command of an authenticated session, which has the
+/// connection `conn`. It waits for those of the other sessions.
+fn in_kernel(conn: i64, command: &[u8], out: &mut [u8; sys::SSHD_EXEC_OUT_CAP]) -> i64 {
+    let until = now() + SESSION_DEADLINE_MS;
+    COMMANDS.fetch_add(1, Ordering::AcqRel);
+    let ret = loop {
+        let ret = sys::sshd_exec(command, out, conn);
+        // `EAGAIN`: nothing ran, somebody else has what it needs.
+        if ret != sys::EAGAIN || now() > until {
+            break ret;
+        }
+        sys::yield_now();
+    };
+    COMMAND_ENDED.store(now(), Ordering::Release);
+    COMMANDS.fetch_sub(1, Ordering::AcqRel);
+    ret
+}
+
+/// Restart the machine for a client that asked for it. Its connection is closed.
+fn restart() {
+    let mut out = [0u8; sys::SSHD_EXEC_OUT_CAP];
+    let _ = in_kernel(-1, RESTART, &mut out);
+    say(b"sshd: the kernel refused the restart\n");
+}
+
 /// The whole server-side session. `Ok(interop)` only after an
 /// authenticated `exec` finished; `interop` is true exactly when the user
-/// was [`INTEROP_USER`]. `last_failure` is taken once it was sent.
+/// was [`INTEROP_USER`]. `authenticated` is called once the client is, and
+/// `restart` is set when it asked for one, also if the session fails later.
 fn session(
     tcp: &Tcp,
-    host_seed: &[u8; 32],
-    client_key: &[u8; 32],
-    last_failure: &mut Option<&'static [u8]>,
+    keys: &Keys,
+    authenticated: impl FnOnce(),
+    restart: &mut bool,
 ) -> Result<bool, &'static str> {
-    let signing = SigningKey::from_bytes(host_seed);
+    let signing = SigningKey::from_bytes(&keys.host_seed);
     let mut host_key_blob = [0u8; ssh_wire::ED25519_KEY_BLOB_LEN];
     let Some(host_key_blob_len) =
         ssh_wire::ed25519_key_blob(&signing.verifying_key().to_bytes(), &mut host_key_blob)
@@ -688,11 +765,7 @@ fn session(
         let mut b = [0u8; 64];
         let kex = crypto::sanitize(choice(negotiated.kex), &mut a);
         let enc = crypto::sanitize(choice(negotiated.enc_c2s), &mut b);
-        say_str("sshd: negotiated kex/enc: ");
-        say_str(kex);
-        say(b" / ");
-        say_str(enc);
-        say(b"\n");
+        say_line(&["sshd: negotiated kex/enc: ", kex, " / ", enc]);
         say(b"SSHD_KEXINIT_OK\n");
         negotiated
     };
@@ -806,6 +879,7 @@ fn session(
         seq_tx: &mut seq_tx,
         seq_rx: &mut seq_rx,
         session_deadline,
+        restart,
     };
     let mut service_accepted = false;
     let mut failures = 0u32;
@@ -846,7 +920,7 @@ fn session(
                 service_accepted = true;
                 // OpenSSH prints this banner: a machine without a serial port
                 // has no simpler way to say why a session ended.
-                if let Some(reason) = last_failure.take() {
+                if let Some(reason) = take_failure() {
                     let mut buf = [0u8; 64];
                     let Some(n) = ssh_wire::userauth_banner_payload(reason, &mut buf) else {
                         return Err("the failure banner does not fit");
@@ -858,7 +932,7 @@ fn session(
                 if !service_accepted {
                     return Err("USERAUTH_REQUEST before SERVICE_REQUEST");
                 }
-                match auth_request(&mut wire, p, &session_id, client_key)? {
+                match auth_request(&mut wire, p, &session_id, &keys.client_key)? {
                     AuthOutcome::Rejected => {
                         failures += 1;
                         if failures >= AUTH_ATTEMPTS_MAX {
@@ -882,6 +956,7 @@ fn session(
         }
     }
 
+    authenticated();
     channel_phase(&mut wire)?;
     Ok(user_is_interop)
 }
@@ -889,17 +964,34 @@ fn session(
 /// What an unauthenticated client may learn about the previous failure: three
 /// fixed texts. The exact reason goes to the log only, because it would tell a
 /// stranger which check fired.
-fn banner_reason(reason: &str) -> &'static [u8] {
-    if reason.contains("timeout") || reason.contains("deadline") {
-        b"previous session: timeout\n"
+const FAILURES: [&[u8]; 3] = [
+    b"previous session: timeout\n",
+    b"previous session: authentication failed\n",
+    b"previous session: protocol error\n",
+];
+
+/// One more than the place in [`FAILURES`] of the last failure that no client was
+/// told; 0 for none.
+static LAST_FAILURE: AtomicU8 = AtomicU8::new(0);
+
+fn keep_failure(reason: &str) {
+    let failure = if reason.contains("timeout") || reason.contains("deadline") {
+        1
     } else if ["authentication", "publickey", "authorized key", "signature"]
         .iter()
         .any(|word| reason.contains(word))
     {
-        b"previous session: authentication failed\n"
+        2
     } else {
-        b"previous session: protocol error\n"
-    }
+        3
+    };
+    LAST_FAILURE.store(failure, Ordering::Relaxed);
+}
+
+/// The last failure, for the one client that gets it.
+fn take_failure() -> Option<&'static [u8]> {
+    let failure = LAST_FAILURE.swap(0, Ordering::Relaxed);
+    FAILURES.get(usize::from(failure).checked_sub(1)?).copied()
 }
 
 /// Print the host key's SHA-256 fingerprint: what an operator compares with
@@ -912,22 +1004,40 @@ fn announce_host_key(host_seed: &[u8; 32]) {
         return;
     };
     let digest: [u8; 32] = Sha256::digest(&blob[..len]).into();
-    if let Some(n) = ssh_wire::write_fingerprint(&digest, &mut text) {
-        say_str("sshd: host key ssh-ed25519 ");
-        say(&text[..n]);
-        say(b"\n");
+    if let Some(n) = ssh_wire::write_fingerprint(&digest, &mut text)
+        && let Ok(text) = core::str::from_utf8(&text[..n])
+    {
+        say_line(&["sshd: host key ssh-ed25519 ", text]);
     }
 }
 
-/// Serve one accepted connection. Returns the interop verdict.
-fn serve(
-    fd: i64,
-    host_seed: &[u8; 32],
-    client_key: &[u8; 32],
-    last_failure: &mut Option<&'static [u8]>,
-) -> Result<bool, &'static str> {
-    let tcp = Tcp { fd };
-    session(&tcp, host_seed, client_key, last_failure)
+/// The host key's seed, and the one key that may sign in.
+struct Keys {
+    host_seed: [u8; 32],
+    client_key: [u8; 32],
+}
+
+/// Serve one accepted connection and close it. Then restart the machine, if an
+/// authenticated client asked for that.
+fn serve(conn: i64, keys: &Keys, authenticated: impl FnOnce()) {
+    let mut wants_restart = false;
+    match session(&Tcp { fd: conn }, keys, authenticated, &mut wants_restart) {
+        Ok(interop) => {
+            say(b"sshd: session complete\n");
+            say(b"SSHD_SESSION_OK\n");
+            if interop {
+                say(b"SSHD_INTEROP_OK\n");
+            }
+        }
+        Err(reason) => {
+            keep_failure(reason);
+            say_line(&["sshd: session dropped: ", reason]);
+        }
+    }
+    sys::sock_close2(conn);
+    if wants_restart {
+        restart();
+    }
 }
 
 /// Open the service's listener. Every failure is fatal for the service: a
@@ -966,44 +1076,55 @@ pub extern "C" fn main() -> ! {
         // rather than served with a predictable zero host key.
         say(b"SSHD_NO_KEYS\n");
     }
-    let mut host_seed = [0u8; 32];
-    let mut client_key = [0u8; 32];
-    host_seed.copy_from_slice(&stage[..32]);
-    client_key.copy_from_slice(&stage[32..64]);
+    let mut keys = Keys {
+        host_seed: [0; 32],
+        client_key: [0; 32],
+    };
+    keys.host_seed.copy_from_slice(&stage[..32]);
+    keys.client_key.copy_from_slice(&stage[32..]);
+    stage.fill(0);
     if have_keys {
-        announce_host_key(&host_seed);
+        announce_host_key(&keys.host_seed);
     }
 
     // One listener for as long as the service runs: each accepted connection has
-    // a handle of its own, and the next ones wait while it is served.
+    // a handle and a thread of its own.
     let listener = listen_once();
     say(b"SSHD_LISTEN_OK\n");
-    // Told to the next client before it authenticates.
-    let mut last_failure = None;
+    // SAFETY: `keys` is in the frame of `main`, which never returns, and nobody
+    // writes to it any more.
+    let mut sessions = unsafe { sessions::Sessions::new(&raw const keys) };
     let mut told_no_memory = false;
     loop {
-        let conn = loop {
-            let conn = sys::sock_accept(listener);
-            match conn {
-                0.. => break conn,
-                sys::EAGAIN => {}
-                // The connection waits until other programs give memory back.
-                sys::ENOMEM => {
-                    if !told_no_memory {
-                        say(b"sshd: no memory to accept a connection, trying again\n");
-                        told_no_memory = true;
-                    }
-                }
-                // Anything else means the handle is no longer valid, and
-                // spinning on it would serve nobody while reporting healthy.
-                _ => {
-                    say(b"SSHD_ACCEPT_FAIL\n");
-                    sys::exit(8);
-                }
-            }
+        sessions.reap();
+        // The others wait in the kernel until one of these signs in or ends.
+        if sessions.strangers() >= STRANGERS_MAX {
             sys::yield_now();
-        };
-        told_no_memory = false;
+            continue;
+        }
+        let conn = sys::sock_accept(listener);
+        match conn {
+            0.. => {}
+            sys::EAGAIN => {
+                sys::yield_now();
+                continue;
+            }
+            // The connection waits until other programs give memory back.
+            sys::ENOMEM => {
+                if !told_no_memory {
+                    say(b"sshd: no memory to accept a connection, trying again\n");
+                    told_no_memory = true;
+                }
+                sys::yield_now();
+                continue;
+            }
+            // Anything else means the handle is no longer valid, and
+            // spinning on it would serve nobody while reporting healthy.
+            _ => {
+                say(b"SSHD_ACCEPT_FAIL\n");
+                sys::exit(8);
+            }
+        }
         say(b"SSHD_ACCEPT_OK\n");
         if !have_keys {
             // Fail closed: the listener and the accept are proven, but a
@@ -1011,22 +1132,16 @@ pub extern "C" fn main() -> ! {
             sys::sock_close2(conn);
             continue;
         }
-        match serve(conn, &host_seed, &client_key, &mut last_failure) {
-            Ok(interop) => {
-                say(b"sshd: session complete\n");
-                say(b"SSHD_SESSION_OK\n");
-                if interop {
-                    say(b"SSHD_INTEROP_OK\n");
-                }
+        told_no_memory = false;
+        while !sessions.start(conn) {
+            if !told_no_memory {
+                say(b"sshd: no memory to serve a connection, trying again\n");
+                told_no_memory = true;
             }
-            Err(reason) => {
-                last_failure = Some(banner_reason(reason));
-                say_str("sshd: session dropped: ");
-                say_str(reason);
-                say(b"\n");
-            }
+            sys::yield_now();
+            sessions.reap();
         }
-        sys::sock_close2(conn);
+        told_no_memory = false;
     }
 }
 
@@ -1034,8 +1149,7 @@ pub extern "C" fn main() -> ! {
 fn panic(info: &core::panic::PanicInfo) -> ! {
     say(b"FATAL: sshd ring-3 panic\n");
     if let Some(loc) = info.location() {
-        say_str(loc.file());
-        say(b"\n");
+        say_line(&[loc.file()]);
     }
     sys::exit(1)
 }

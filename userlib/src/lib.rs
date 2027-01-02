@@ -131,7 +131,7 @@ pub const NR_CLIP_CLEAR: u64 = 76;
 /// One-shot, and only for the PID the `sshd3` boot spawned: every other
 /// caller, and a boot that staged no keys, get `EPERM`.
 pub const NR_SSHD_KEYS: u64 = 77;
-/// `sshd_exec(cmd, cmd_len, out, out_len) -> (status << 32) | bytes` (80) — run
+/// `sshd_exec(cmd, cmd_len, out, out_len, conn) -> (status << 32) | bytes` (80) — run
 /// one remote command in the kernel. Only for the spawned ring-3 sshd.
 pub const NR_SSHD_EXEC: u64 = 80;
 /// Exact output buffer length `sshd_exec` requires (must match kernel).
@@ -797,15 +797,18 @@ pub fn sshd_keys(out: &mut [u8]) -> i64 {
 /// Run one remote command (`80`) and return `(status << 32) | bytes written`,
 /// or a negative errno (`-13` `EPERM` for any process but the ring-3 sshd).
 /// Blocks until the command ends. Call it only for an authenticated peer: the
-/// kernel cannot check that.
+/// kernel cannot check that. `conn` is the connection of that peer, from
+/// [`sock_accept`], which `screenshot` needs; a handle of no connection is not an
+/// error. `-11` `EAGAIN`: nothing ran, try again.
 #[inline]
-pub fn sshd_exec(cmd: &[u8], out: &mut [u8; SSHD_EXEC_OUT_CAP]) -> i64 {
-    arch::syscall4(
+pub fn sshd_exec(cmd: &[u8], out: &mut [u8; SSHD_EXEC_OUT_CAP], conn: i64) -> i64 {
+    arch::syscall5(
         NR_SSHD_EXEC,
         cmd.as_ptr() as u64,
         cmd.len() as u64,
         out.as_mut_ptr() as u64,
         out.len() as u64,
+        conn as u64,
     )
 }
 
