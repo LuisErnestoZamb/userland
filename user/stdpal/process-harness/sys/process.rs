@@ -19,6 +19,10 @@ pub mod env {
             !self.clear && self.vars.is_empty()
         }
 
+        pub fn remove(&mut self, key: &OsStr) {
+            self.vars.insert(key.into(), None);
+        }
+
         pub fn does_clear(&self) -> bool {
             self.clear
         }
@@ -36,7 +40,22 @@ pub mod env {
         }
 
         pub fn capture(&self) -> BTreeMap<EnvKey, OsString> {
-            unimplemented!("upstream code, not under test")
+            let mut all = BTreeMap::new();
+            if !self.clear {
+                let of_the_parent = crate::kernel(|k| k.variables.clone());
+                all.extend(
+                    of_the_parent
+                        .iter()
+                        .map(|(key, value)| (key.into(), value.into())),
+                );
+            }
+            for (key, value) in &self.vars {
+                match value {
+                    Some(value) => all.insert(key.clone(), value.clone()),
+                    None => all.remove(key),
+                };
+            }
+            all
         }
     }
 

@@ -50,7 +50,7 @@
 //! 13. `STD_PROCESS_OK` — `std::process::Command` (patch `0018`) over the same
 //!     program: `status`, `spawn`, `try_wait`, `wait` and `kill`. A killed child
 //!     did not succeed, a status is 0 to 255, and what is not supported is an
-//!     error: an environment, a directory, and this program's own `Stdout` as a stream;
+//!     error: a variable for the child, and this program's own `Stdout` as its stderr;
 //! 14. `STD_PIPE_OK` — `std::io::pipe` (patch `0019`) between threads: more bytes
 //!     than the kernel keeps, in order, a read that waits for a late writer, the
 //!     end after the last writer, `BrokenPipe` without a reader, and 40 pipes
@@ -71,6 +71,15 @@
 //!     `StorageFull` (patch `0030`), also for a child that prints into it, whose
 //!     `println!` panics with that message. Then `STD_FULL_OPEN_OK`: so is a new
 //!     file or directory when the volume has no place for one more;
+//!
+//!     Then four things that `std` keeps in this process. `STD_PATHS_OK`: the
+//!     current directory, relative paths, `canonicalize`, `metadata("/")` and
+//!     `remove_dir_all` (patches `0032` and `0033`). `STD_ENV_OK`: variables, lists
+//!     of paths, `temp_dir`, `home_dir`, and a child that begins with none of them
+//!     and in `/` (`0032` and `0035`). `STD_CLONE_OK`: `try_clone` of a file, which
+//!     has one position, and of both ends of a pipe, which ends with the last clone
+//!     (`0034`). `STD_STDIN_LONG_OK`: a child reads its stdin with a buffer over the
+//!     64 KiB that the kernel takes (`0035`);
 //! 17. `STD_ARGS_MANY_OK` — `std-rt` gets as many bytes of arguments as the
 //!     kernel takes, in hundreds of them and a large one, and finds them all with
 //!     `std::env::args` (patch `0022`). One byte more is `ArgumentListTooLong`
@@ -88,10 +97,12 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
+use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::random::{Rng as _, SystemRng};
 use std::string::String;
@@ -1125,7 +1136,7 @@ fn processes() {
         command
     };
     refused("env", changed(|c| c.env("KEY", "value")), Unsupported);
-    refused("cwd", changed(|c| c.current_dir("/")), Unsupported);
+    refused("cwd", changed(|c| c.current_dir("/STDMISS")), NotFound);
     refused(
         "own stdout",
         changed(|c| c.stderr(io::stdout())),
@@ -1170,10 +1181,6 @@ fn pipes() {
     );
 
     let (reader, mut writer) = piped("create", io::pipe());
-    must(
-        matches!(reader.try_clone(), Err(e) if e.kind() == io::ErrorKind::Unsupported),
-        "pipe try_clone",
-    );
     drop(reader);
     must(
         matches!(writer.write(b"x"), Err(e) if e.kind() == io::ErrorKind::BrokenPipe),
@@ -1422,7 +1429,11 @@ fn existing_pipe() {
         fail(&format!("existing pipe: write: {e}"));
     }
     drop(writer);
-    copied("existing pipe", child.wait_with_output(), "through a pipe the parent has");
+    copied(
+        "existing pipe",
+        child.wait_with_output(),
+        "through a pipe the parent has",
+    );
 }
 
 const SHARED_PATH: &str = "/STDSHARE.TXT";
@@ -1483,7 +1494,10 @@ fn file_as_stream() {
     // The child has ended and closed its own; this one is still good.
     write(fd, " and back");
     // SAFETY: `close` takes a descriptor, and no address.
-    must(unsafe { syscall(NR_CLOSE, [fd]) } == 0, "file stream: close");
+    must(
+        unsafe { syscall(NR_CLOSE, [fd]) } == 0,
+        "file stream: close",
+    );
     let text = format!("{BEFORE}{SHARED_TEXT} and back");
     shared_file_has("raw", &text);
 
@@ -1616,6 +1630,260 @@ fn full_volume() -> io::Result<usize> {
     }
     fs::remove_dir(MANY_DIR)?;
     Ok(count)
+}
+
+/// The kind of an error, or a failed case.
+fn has_kind<T>(case: &str, result: io::Result<T>, kind: io::ErrorKind) {
+    match result {
+        Err(e) if e.kind() == kind => {}
+        Err(e) => fail(&format!("{case}: {e}")),
+        Ok(_) => fail(&format!("{case}: no error")),
+    }
+}
+
+const PATHS_DIR: &str = "/STDPATHS";
+
+/// The current directory and what is seen from it. It ends in `/` again.
+fn paths() -> io::Result<()> {
+    use io::ErrorKind::{AlreadyExists, InvalidInput, NotADirectory, NotFound, ResourceBusy};
+    let here = |directory: &str| {
+        must(
+            matches!(env::current_dir(), Ok(path) if path == Path::new(directory)),
+            directory,
+        );
+    };
+    here("/");
+    must(fs::metadata("/")?.is_dir(), "paths: metadata of /");
+    must(File::open("/")?.metadata()?.is_dir(), "paths: open /");
+    must(Path::new("/A").is_absolute(), "paths: an absolute path");
+    must(Path::new("A").is_relative(), "paths: a relative path");
+
+    fs::create_dir_all("STDPATHS/ONE/TWO")?;
+    env::set_current_dir("STDPATHS/./ONE//")?;
+    here("/STDPATHS/ONE");
+    fs::write("A.TXT", b"relative")?;
+    must(
+        fs::read("/STDPATHS/ONE/A.TXT")? == b"relative",
+        "paths: a relative file",
+    );
+    must(
+        fs::read("TWO/../../ONE/./A.TXT")? == b"relative",
+        "paths: dots in a path",
+    );
+    must(
+        fs::canonicalize("TWO/../A.TXT")? == Path::new("/STDPATHS/ONE/A.TXT"),
+        "paths: canonicalize",
+    );
+    must(
+        std::path::absolute("B.TXT")? == Path::new("/STDPATHS/ONE/B.TXT"),
+        "paths: absolute",
+    );
+    must(
+        fs::canonicalize("../../../..")? == Path::new("/"),
+        "paths: above /",
+    );
+    fs::rename("A.TXT", "TWO/B.TXT")?;
+    let listed: Vec<PathBuf> = fs::read_dir(".")?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<_>>()?;
+    must(listed == [Path::new("./TWO")], "paths: a relative listing");
+
+    has_kind("paths: missing", fs::canonicalize("NONE"), NotFound);
+    has_kind("paths: missing/..", fs::metadata("NONE/../TWO"), NotFound);
+    has_kind("paths: empty", File::open(""), NotFound);
+    has_kind("paths: nul", File::open("A\0B"), InvalidInput);
+    has_kind("paths: file/", fs::metadata("TWO/B.TXT/"), NotADirectory);
+    has_kind("paths: file/..", File::open("TWO/B.TXT/.."), NotADirectory);
+    has_kind(
+        "paths: list a file",
+        fs::read_dir("TWO/B.TXT"),
+        NotADirectory,
+    );
+    let to_a_file = env::set_current_dir("TWO/B.TXT");
+    has_kind("paths: go to a file", to_a_file, NotADirectory);
+    has_kind("paths: go nowhere", env::set_current_dir("NONE"), NotFound);
+    has_kind("paths: make /", fs::create_dir("/"), AlreadyExists);
+    has_kind("paths: remove /", fs::remove_dir("/"), ResourceBusy);
+    here("/STDPATHS/ONE");
+
+    // What is beside it, with a name that begins the same, stays.
+    fs::create_dir("/STDPATHS2")?;
+    let of_a_file = fs::remove_dir_all("TWO/B.TXT");
+    has_kind("paths: remove_dir_all of a file", of_a_file, NotADirectory);
+    fs::remove_dir_all(PATHS_DIR)?;
+    has_kind("paths: removed", fs::metadata(PATHS_DIR), NotFound);
+    has_kind("paths: again", fs::remove_dir_all(PATHS_DIR), NotFound);
+    fs::remove_dir("/STDPATHS2")?;
+    // This process was in there.
+    has_kind("paths: here is gone", env::current_dir(), NotFound);
+    has_kind("paths: in no place", File::create("C.TXT"), NotFound);
+    env::set_current_dir("/")?;
+    here("/");
+    Ok(())
+}
+
+/// The exit status that `std-rt` gives when it began without variables and in `/`.
+const EMPTY_SURROUNDINGS: i32 = 19;
+
+/// Variables of this process, which its children do not get. None is left at the end.
+fn environment() -> io::Result<()> {
+    use io::ErrorKind::Unsupported;
+    let set = |name: &str, value: &str| {
+        // SAFETY: `std` keeps the variables behind a lock here, and nothing else in
+        // this process reads them.
+        unsafe { env::set_var(name, value) };
+    };
+    // SAFETY: as above.
+    let remove = |name: &str| unsafe { env::remove_var(name) };
+    must(env::vars_os().next().is_none(), "env: not empty at first");
+    must(env::temp_dir() == Path::new("/tmp"), "env: temp_dir");
+    must(env::home_dir().is_none(), "env: home_dir of nobody");
+
+    set("ONE", "1");
+    set("HOME", "/HOMES/ME");
+    set("TMPDIR", "/TMPS");
+    set("ONE", "uno = 1");
+    let expected = [
+        ("ONE", "uno = 1"),
+        ("HOME", "/HOMES/ME"),
+        ("TMPDIR", "/TMPS"),
+    ];
+    let expected = expected.map(|(name, value)| (name.to_string(), value.to_string()));
+    must(env::vars().eq(expected), "env: vars");
+    must(
+        matches!(env::var("ONE").as_deref(), Ok("uno = 1")),
+        "env: var",
+    );
+    must(
+        env::var_os("TWO").is_none() && env::var_os("ONE=").is_none(),
+        "env: a variable that is not there",
+    );
+    must(
+        env::home_dir().as_deref() == Some(Path::new("/HOMES/ME")),
+        "env: home_dir",
+    );
+    must(env::temp_dir() == Path::new("/TMPS"), "env: temp_dir set");
+
+    // The child would get the variables on Unix, and it cannot here.
+    refused("inherited variables", rt_command(&["ok"]), Unsupported);
+    let empty = |case: &str, change: &dyn Fn(&mut Command)| {
+        let mut command = rt_command(&["surroundings"]);
+        change(&mut command);
+        let status = ended(case, &mut started(command));
+        if status.code() != Some(EMPTY_SURROUNDINGS) {
+            fail(&format!("env: {case}: {status}"));
+        }
+    };
+    empty("env_clear", &|command| {
+        command.env_clear();
+    });
+    empty("env_remove", &|command| {
+        for name in ["ONE", "HOME", "TMPDIR", "NONE"] {
+            command.env_remove(name);
+        }
+    });
+    for name in ["ONE", "HOME", "TMPDIR"] {
+        remove(name);
+    }
+    must(env::vars_os().next().is_none(), "env: remove_var");
+
+    // The child begins in `/`, and only there.
+    fs::create_dir("/STDCWD")?;
+    env::set_current_dir("/STDCWD")?;
+    refused("inherited directory", rt_command(&["ok"]), Unsupported);
+    empty("current_dir", &|command| {
+        command.current_dir("/");
+    });
+    empty("current_dir ..", &|command| {
+        command.current_dir("..");
+    });
+    env::set_current_dir("/")?;
+    let mut elsewhere = rt_command(&["ok"]);
+    elsewhere.current_dir("/STDCWD");
+    refused("another directory", elsewhere, Unsupported);
+    fs::remove_dir("/STDCWD")?;
+
+    let list = env::join_paths(["/A", "", "B C"]).map_err(io::Error::other)?;
+    must(list == "/A::B C", "env: join_paths");
+    must(
+        env::split_paths(&list).eq(["/A", "", "B C"].map(PathBuf::from)),
+        "env: split_paths",
+    );
+    must(env::join_paths(["A:B"]).is_err(), "env: join a separator");
+    Ok(())
+}
+
+const CLONE_PATH: &str = "/STDCLONE.TXT";
+
+/// A clone is the same open file, or the same end of a pipe.
+fn clones() -> io::Result<()> {
+    let mut file = File::create_new(CLONE_PATH)?;
+    let mut clone = file.try_clone()?;
+    file.write_all(b"one ")?;
+    clone.write_all(b"two ")?;
+    must(file.stream_position()? == 8, "clone: one position");
+    drop(file);
+    clone.write_all(b"three")?;
+    // The kernel removes no file that is open.
+    must(fs::remove_file(CLONE_PATH).is_err(), "clone: still open");
+    drop(clone);
+    must(
+        fs::read(CLONE_PATH)? == b"one two three",
+        "clone: what both wrote",
+    );
+    fs::remove_file(CLONE_PATH)?;
+
+    let (mut reader, mut writer) = io::pipe()?;
+    let mut other = writer.try_clone()?;
+    writer.write_all(b"one ")?;
+    drop(writer);
+    other.write_all(b"two")?;
+    let mut first = [0; 4];
+    reader.try_clone()?.read_exact(&mut first)?;
+    drop(other);
+    let mut rest = Vec::new();
+    // It ends, so no writer is left.
+    reader.read_to_end(&mut rest)?;
+    must(&first == b"one " && rest == b"two", "clone: pipe bytes");
+
+    // Both streams of a child in one pipe, as `2>&1` has them.
+    let (mut reader, writer) = io::pipe()?;
+    let mut panics = rt_command(&["panic"]);
+    panics.stdout(writer.try_clone()?).stderr(writer);
+    let mut child = panics.spawn()?;
+    drop(panics);
+    let mut printed = String::new();
+    reader.read_to_string(&mut printed)?;
+    must(
+        printed.contains("expected: main panicked"),
+        "clone: a pipe for two streams",
+    );
+    must(
+        ended("clone", &mut child).code() == Some(1),
+        "clone: status",
+    );
+    Ok(())
+}
+
+/// What `std-rt`'s case `long` reads, the same number as there, and its exit status.
+const LONG_BYTES: usize = 200_000;
+const LONG_MATCH: i32 = 18;
+
+fn long_input() -> io::Result<()> {
+    let bytes: Vec<u8> = (0..LONG_BYTES).map(|index| (index % 251) as u8).collect();
+    let mut command = rt_command(&["long"]);
+    command.stdin(Stdio::piped());
+    let mut child = command.spawn()?;
+    let Some(mut input) = child.stdin.take() else {
+        fail("long stdin: no input pipe");
+    };
+    input.write_all(&bytes)?;
+    drop(input);
+    let status = ended("long stdin", &mut child);
+    if status.code() != Some(LONG_MATCH) {
+        fail(&format!("long stdin: {status}"));
+    }
+    Ok(())
 }
 
 /// The short arguments of `std-rt`'s case `many`, the same number as there.
@@ -1847,6 +2115,22 @@ pub extern "C" fn main() -> ! {
     // 16e. a volume that has no place for one more file.
     let count = full_volume().unwrap_or_else(|e| fail(&format!("full volume: {e}")));
     println!("STD_FULL_OPEN_OK files={count}");
+
+    // 16f. the current directory and relative paths.
+    paths().unwrap_or_else(|e| fail(&format!("paths: {e}")));
+    println!("STD_PATHS_OK");
+
+    // 16g. variables, and what a child begins with.
+    environment().unwrap_or_else(|e| fail(&format!("env: {e}")));
+    println!("STD_ENV_OK");
+
+    // 16h. a file and the ends of a pipe under two names.
+    clones().unwrap_or_else(|e| fail(&format!("clone: {e}")));
+    println!("STD_CLONE_OK");
+
+    // 16i. a stdin buffer over what one call takes.
+    long_input().unwrap_or_else(|e| fail(&format!("long stdin: {e}")));
+    println!("STD_STDIN_LONG_OK bytes={LONG_BYTES}");
 
     // 17. as many arguments as fit.
     let count = many_arguments();

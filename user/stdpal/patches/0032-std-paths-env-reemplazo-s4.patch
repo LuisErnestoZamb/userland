@@ -1,0 +1,240 @@
+diff --git a/library/std/src/sys/env/mod.rs b/library/std/src/sys/env/mod.rs
+--- a/library/std/src/sys/env/mod.rs
++++ b/library/std/src/sys/env/mod.rs
+@@ -6,6 +6,7 @@
+     target_family = "unix",
+     target_os = "hermit",
+     target_os = "motor",
++    target_os = "reemplazo",
+     all(target_vendor = "fortanix", target_env = "sgx"),
+     target_os = "solid_asp3",
+     target_os = "uefi",
+@@ -31,6 +32,10 @@ cfg_select! {
+         mod motor;
+         pub use motor::*;
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        pub use reemplazo::*;
++    }
+     all(target_vendor = "fortanix", target_env = "sgx") => {
+         mod sgx;
+         pub use sgx::*;
+diff --git a/library/std/src/sys/env/reemplazo.rs b/library/std/src/sys/env/reemplazo.rs
+new file mode 100644
+--- /dev/null
++++ b/library/std/src/sys/env/reemplazo.rs
+@@ -0,0 +1,58 @@
++//! The environment of a process, in its own memory. The kernel gives a new process
++//! none, so it is empty until the program sets a variable.
++
++pub use super::common::Env;
++use crate::ffi::{OsStr, OsString};
++use crate::io;
++use crate::sync::{Mutex, MutexGuard, PoisonError};
++
++/// In the order in which they were set first, as `environ` has them on Unix.
++static ENV: Mutex<Vec<(OsString, OsString)>> = Mutex::new(Vec::new());
++
++fn variables() -> MutexGuard<'static, Vec<(OsString, OsString)>> {
++    ENV.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// The names that `setenv` and `unsetenv` of Unix refuse.
++fn check_name(name: &OsStr) -> io::Result<()> {
++    let name = name.as_encoded_bytes();
++    if name.is_empty() || name.contains(&b'=') || name.contains(&0) {
++        return Err(io::const_error!(
++            io::ErrorKind::InvalidInput,
++            "the name of a variable is empty or has an equals sign or a nul byte",
++        ));
++    }
++    Ok(())
++}
++
++pub fn env() -> Env {
++    Env::new(variables().clone())
++}
++
++pub fn getenv(name: &OsStr) -> Option<OsString> {
++    let variables = variables();
++    let (_, value) = variables.iter().find(|(known, _)| known == name)?;
++    Some(value.clone())
++}
++
++pub unsafe fn setenv(name: &OsStr, value: &OsStr) -> io::Result<()> {
++    check_name(name)?;
++    if value.as_encoded_bytes().contains(&0) {
++        return Err(io::const_error!(
++            io::ErrorKind::InvalidInput,
++            "nul byte found in provided data",
++        ));
++    }
++    let mut variables = variables();
++    match variables.iter_mut().find(|(known, _)| known == name) {
++        Some((_, old)) => *old = value.to_owned(),
++        None => variables.push((name.to_owned(), value.to_owned())),
++    }
++    Ok(())
++}
++
++pub unsafe fn unsetenv(name: &OsStr) -> io::Result<()> {
++    check_name(name)?;
++    variables().retain(|(known, _)| known != name);
++    Ok(())
++}
+diff --git a/library/std/src/sys/path/unix.rs b/library/std/src/sys/path/unix.rs
+--- a/library/std/src/sys/path/unix.rs
++++ b/library/std/src/sys/path/unix.rs
+@@ -58,7 +58,13 @@ pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
+ }
+ 
+ pub(crate) fn is_absolute(path: &Path) -> bool {
+-    if cfg!(any(unix, target_os = "hermit", target_os = "wasi", target_os = "motor")) {
++    if cfg!(any(
++        unix,
++        target_os = "hermit",
++        target_os = "wasi",
++        target_os = "motor",
++        target_os = "reemplazo"
++    )) {
+         path.has_root()
+     } else {
+         path.has_root() && path.prefix().is_some()
+diff --git a/library/std/src/sys/paths/mod.rs b/library/std/src/sys/paths/mod.rs
+--- a/library/std/src/sys/paths/mod.rs
++++ b/library/std/src/sys/paths/mod.rs
+@@ -22,6 +22,11 @@ cfg_select! {
+             };
+         }
+     }
++    target_os = "reemplazo" => {
++        mod reemplazo;
++        use reemplazo as imp;
++        pub(crate) use reemplazo::current;
++    }
+     all(target_vendor = "fortanix", target_env = "sgx") => {
+         mod sgx;
+         #[expect(dead_code)]
+diff --git a/library/std/src/sys/paths/reemplazo.rs b/library/std/src/sys/paths/reemplazo.rs
+new file mode 100644
+--- /dev/null
++++ b/library/std/src/sys/paths/reemplazo.rs
+@@ -0,0 +1,117 @@
++//! The current directory and the lists of paths, as on Unix.
++//!
++//! The kernel takes absolute paths only. The current directory is a path that this
++//! process keeps, and `sys/fs/reemplazo.rs` puts it before each relative one. A new
++//! process begins in `/`.
++
++use crate::ffi::{OsStr, OsString};
++use crate::path::{Path, PathBuf};
++use crate::sync::{Mutex, PoisonError};
++use crate::sys::fs::{canonicalize, metadata};
++use crate::sys::unsupported;
++use crate::{fmt, io, iter, slice};
++
++const PATH_SEPARATOR: u8 = b':';
++const ENOTDIR: i32 = -20;
++
++/// Absolute, without `.`, `..` or a slash at its end. `None` is `/`.
++static CURRENT: Mutex<Option<PathBuf>> = Mutex::new(None);
++
++/// The current directory, without a look at whether it is still there.
++pub(crate) fn current() -> PathBuf {
++    let current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner);
++    current.clone().unwrap_or_else(|| PathBuf::from("/"))
++}
++
++/// `NotFound` when somebody removed it, as `getcwd` has it.
++pub fn getcwd() -> io::Result<PathBuf> {
++    let current = current();
++    metadata(&current)?;
++    Ok(current)
++}
++
++pub fn chdir(path: &Path) -> io::Result<()> {
++    let directory = canonicalize(path)?;
++    if !metadata(&directory)?.file_type().is_dir() {
++        return Err(io::Error::from_raw_os_error(ENOTDIR));
++    }
++    *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(directory);
++    Ok(())
++}
++
++fn is_separator(byte: &u8) -> bool {
++    *byte == PATH_SEPARATOR
++}
++
++fn as_path(part: &[u8]) -> &Path {
++    // SAFETY: `part` comes from an `OsStr`, cut at a colon. This target's `OsStr` is
++    // the plain byte string, where every sequence of bytes is a valid encoding.
++    Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(part) })
++}
++
++fn into_path_buf(part: &[u8]) -> PathBuf {
++    as_path(part).to_path_buf()
++}
++
++pub type SplitPaths<'a> =
++    iter::Map<slice::Split<'a, u8, fn(&u8) -> bool>, fn(&[u8]) -> PathBuf>;
++
++pub fn split_paths(unparsed: &OsStr) -> SplitPaths<'_> {
++    unparsed
++        .as_encoded_bytes()
++        .split(is_separator as fn(&u8) -> bool)
++        .map(into_path_buf as fn(&[u8]) -> PathBuf)
++}
++
++pub type SplitPathsRef<'a> =
++    iter::Map<slice::Split<'a, u8, fn(&u8) -> bool>, fn(&[u8]) -> &Path>;
++
++pub fn split_paths_ref(unparsed: &OsStr) -> Option<SplitPathsRef<'_>> {
++    let parts = unparsed.as_encoded_bytes().split(is_separator as fn(&u8) -> bool);
++    Some(parts.map(as_path as fn(&[u8]) -> &Path))
++}
++
++#[derive(Debug)]
++pub struct JoinPathsError;
++
++pub fn join_paths<I, T>(paths: I) -> Result<OsString, JoinPathsError>
++where
++    I: Iterator<Item = T>,
++    T: AsRef<OsStr>,
++{
++    let mut joined = OsString::new();
++    for (index, path) in paths.enumerate() {
++        let path = path.as_ref();
++        if index > 0 {
++            joined.push(":");
++        }
++        if path.as_encoded_bytes().contains(&PATH_SEPARATOR) {
++            return Err(JoinPathsError);
++        }
++        joined.push(path);
++    }
++    Ok(joined)
++}
++
++impl fmt::Display for JoinPathsError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "path segment contains separator `{}`", char::from(PATH_SEPARATOR))
++    }
++}
++
++impl crate::error::Error for JoinPathsError {}
++
++/// The kernel does not tell it.
++pub fn current_exe() -> io::Result<PathBuf> {
++    unsupported()
++}
++
++/// As on Unix, nobody promises that the directory exists.
++pub fn temp_dir() -> PathBuf {
++    crate::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
++}
++
++/// There is no list of users to ask when `HOME` has nothing.
++pub fn home_dir() -> Option<PathBuf> {
++    crate::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from)
++}

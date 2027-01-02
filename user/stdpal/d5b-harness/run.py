@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and prove the generated random, args, fs and errno backends.
+"""Compile and prove the generated random, args, fs, paths, env and errno backends.
 
 Run from user/stdpal/ with:
 
@@ -26,7 +26,7 @@ KERNEL_REPO = Path(
 OUT = STDPAL / "target" / "d5b-harness"
 SYS = STDPAL / "target/stdpal/rust-src/library/std/src/sys"
 TOOLCHAIN = "nightly-2026-11-20"
-EXPECTED_TESTS = "test result: ok. 23 passed;"
+EXPECTED_TESTS = "test result: ok. 34 passed;"
 
 
 def constant(source: str, name: str) -> int:
@@ -97,6 +97,30 @@ def pin_constants() -> None:
             raise RuntimeError(f"{name} differs from the kernel's")
 
 
+    spawn = (KERNEL_REPO / "kernel/src/userland/spawn.rs").read_text(encoding="utf-8")
+    paths = (SYS / "paths/reemplazo.rs").read_text(encoding="utf-8")
+    for live, mine, names in (
+        (syscall, backend, ("EINVAL", "EPERM", "ENOENT", "EEXIST", "ENOTDIR")),
+        (spawn, backend, ("EBUSY",)),
+        (syscall, paths, ("ENOTDIR",)),
+    ):
+        for name in names:
+            if constant(live, name) != constant(mine, name):
+                raise RuntimeError(f"{name} of the backend differs from the kernel's")
+
+
+def take_remove_dir_all() -> None:
+    """Upstream's `remove_dir_all`, for the harness: the rest of its file needs more
+    of `std` than there is here."""
+    common = (SYS / "fs/common.rs").read_text(encoding="utf-8")
+    start = common.index("pub fn remove_dir_all(")
+    end = common.index("pub fn exists(")
+    text = common[start:end]
+    if text.count("\nfn ") != 1 or "fn remove_dir_all_recursive(" not in text:
+        raise RuntimeError("sys/fs/common.rs has another remove_dir_all")
+    (OUT / "remove_dir_all.rs").write_text(text, encoding="utf-8")
+
+
 def run(command: list[str]) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         command, cwd=STDPAL, capture_output=True, text=True, timeout=600, check=False
@@ -111,6 +135,7 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     run(["./prepare-sysroot.sh"])
     pin_constants()
+    take_remove_dir_all()
     binary = OUT / "d5b-harness"
     run([
         "rustc", f"+{TOOLCHAIN}", "--edition=2024", "--test", "-D", "warnings",
@@ -121,8 +146,8 @@ def main() -> int:
     tests = run([str(binary)])
     print(tests.stdout, end="")
     if EXPECTED_TESTS not in tests.stdout:
-        raise RuntimeError("the harness did not run exactly 23 passing tests")
-    print("D5B_HARNESS_OK tests=23")
+        raise RuntimeError("the harness did not run exactly 34 passing tests")
+    print("D5B_HARNESS_OK tests=34")
     return 0
 
 

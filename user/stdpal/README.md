@@ -81,12 +81,12 @@ directory or in the kernel constants that the harnesses read.
 | `stdsrc` | the patched `rust-src` is reproducible | `STDSRC_REPRO_OK digest=…` |
 | `link` | the std examples link; the gate refuses the empty image; `std-rt` starts at `std`'s own entry; no instruction after x86-64-v1 | `LINK_HARNESS_OK … husk=reject runtime=ok isa=ok` |
 | `alloc` | the allocator | `ALLOC_HARNESS_OK tests=26 mutations=15 survivors=0` |
-| `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=15 mutations=9 survivors=0` |
+| `stdio` | stdin, stdout, stderr and the TLS destructor walk | `STDIO_HARNESS_OK tests=16 mutations=10 survivors=0` |
 | `clock` | `Instant`, `SystemTime` and `sleep` | `CLOCK_HARNESS_OK tests=9 mutations=5 survivors=0` |
-| `d5b` | entropy, arguments, files and error kinds | `D5B_HARNESS_OK tests=23` |
+| `d5b` | entropy, arguments, files, paths, the current directory, variables and error kinds | `D5B_HARNESS_OK tests=34` |
 | `thread` | threads, their stack guard, futex and per-thread TLS keys | `THREAD_HARNESS_OK tests=28 mutations=16 survivors=0` |
-| `process` | `Command`: arguments, exit status, `wait`, `kill`, piped and null streams, `output`, and what it refuses | `PROCESS_HARNESS_OK tests=25 mutations=14 survivors=0` |
-| `pipe` | `io::pipe`, and the standard streams over a pipe: order, waiting and its limit, two pipes read at once, the end and `BrokenPipe` | `PIPE_HARNESS_OK tests=18 mutations=12 survivors=0` |
+| `process` | `Command`: arguments, exit status, `wait`, `kill`, piped and null streams, `output`, and what it refuses | `PROCESS_HARNESS_OK tests=27 mutations=15 survivors=0` |
+| `pipe` | `io::pipe`, and the standard streams over a pipe: order, waiting and its limit, two pipes read at once, the end, clones and `BrokenPipe` | `PIPE_HARNESS_OK tests=18 mutations=13 survivors=0` |
 
 To run one alone, from this directory: `python3 <step>-harness/run.py`. It
 reads the kernel's constants from `../../../reemplazo`, or from
@@ -105,8 +105,9 @@ STD_STDIN_WAITING     STD_STDIN_OK          STD_ARGS_OK
 STD_SYNC_OK           STD_BARRIER_OK        STD_RT_OK
 STD_PROCESS_OK        STD_PIPE_OK           STD_PIPE_FULL_OK
 STD_OUTPUT_OK         STD_EXISTING_PIPE_OK  STD_FILE_STDIO_OK
-STD_FULL_FILE_OK      STD_FULL_OPEN_OK      STD_ARGS_MANY_OK
-STD_LINKED_EXIT_OK    USER_RETURN_OK
+STD_FULL_FILE_OK      STD_FULL_OPEN_OK      STD_PATHS_OK
+STD_ENV_OK            STD_CLONE_OK          STD_STDIN_LONG_OK
+STD_ARGS_MANY_OK      STD_LINKED_EXIT_OK    USER_RETURN_OK
 ```
 
 A failed check prints `STD_SMOKE_FAIL: <case>`, and the lane fails. The
@@ -136,8 +137,15 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
   larger one it gives no arguments (accepted by the operator, 2026-12-31);
 - `Barrier` in ring 3: `std-smoke` does it before `STD_BARRIER_OK`, but the lane
   has not run since that was added;
-- `remove_dir_all`, `canonicalize`, file times and `sync_all`, which are
-  `Unsupported`;
+- file times, `sync_all` and `env::current_exe`, which are `Unsupported`;
+- the current directory, relative paths, `canonicalize`, `remove_dir_all`, variables
+  and `try_clone` in ring 3 (`0032` to `0035`): `std-smoke` does them before
+  `STD_PATHS_OK`, `STD_ENV_OK`, `STD_CLONE_OK` and `STD_STDIN_LONG_OK`, but the lane
+  has not run since they were added. The kernel knows neither the current directory
+  nor the variables. They are of one process: it begins in `/` and without variables;
+- a clone of a `File` or of an end of a pipe is the same descriptor of the kernel,
+  which closes with the last clone (`0034`). One open file has one position, as after
+  `dup` on Unix;
 - a `File` as a child's stream in ring 3: `std-smoke` does it before
   `STD_FILE_STDIO_OK`, but the lane has not run since that was added. The same for
   a write and a `println!` into a file that can hold no more, which is
@@ -146,13 +154,14 @@ with all the markers above (reemplazo issue #78, S2). Not proven, or missing:
 - a `read_dir` of more entries than one call gives in ring 3 (`0031`): `std-smoke`
   lists a full volume before `STD_FULL_OPEN_OK`, but the lane has not run since that
   was added;
-- `Command` with an environment or a working directory, and this program's own
+- a child that would begin with a variable or outside `/`, also when it would only
+  inherit that from this program: `env_clear`, `env_remove` and `current_dir("/")`
+  make such a `Command` good (`0035`). The same for this program's own
   `Stdout` or `Stderr` in another place than its own (`Stdout` is place 1,
   `Stderr` place 2): these are `Unsupported`. `process::id` panics, because no system call gives it;
 - a read or a write that waits for a pipe for more than 60 s: it is `TimedOut`,
   also when the other end is only slow. So `output` of a child that
   prints nothing for that long is an error, and the child is killed (`0022`);
-- `try_clone` of an end of a pipe;
 - thread-local keys grow without a fixed cap (operator decision, 2026-12-31):
   the first 256 keep their values in each thread's TLS block, the rest in pages
   mapped on demand, linked from the block's last word. A thread frees its pages

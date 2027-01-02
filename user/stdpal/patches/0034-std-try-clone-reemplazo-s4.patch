@@ -1,0 +1,221 @@
+diff --git a/library/std/src/sys/fs/reemplazo.rs b/library/std/src/sys/fs/reemplazo.rs
+--- a/library/std/src/sys/fs/reemplazo.rs
++++ b/library/std/src/sys/fs/reemplazo.rs
+@@ -1,8 +1,9 @@
+ //! `std::fs` over the Reemplazo filesystem syscalls (10–15, 46–49, 91 and 92).
+ //!
+-//! Only what the kernel offers is offered here. There are no links, times,
+-//! locks or descriptor duplication, and no durable sync of an open file: those
+-//! return `Unsupported` instead of pretending.
++//! Only what the kernel offers is offered here. There are no links, times or
++//! locks, and no durable sync of an open file: those return `Unsupported` instead of
++//! pretending. Nor does the kernel duplicate a descriptor, so the clones of a `File`
++//! share one, which is what `dup` gives on Unix: one open file with one position.
+ //!
+ //! The kernel takes absolute paths without `.`, `..` or a slash too many. The
+ //! paths of Unix become those in [`resolve`], with the current directory of
+@@ -17,6 +18,7 @@ use crate::fs::TryLockError;
+ use crate::hash::Hash;
+ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
+ use crate::path::{Path, PathBuf};
++use crate::sync::Arc;
+ pub use crate::sys::fs::common::{
+     Dir, ExtraHomeDirs, ExtraMediaDirs, copy, exists, remove_dir_all,
+ };
+@@ -180,8 +182,13 @@ fn invalid_options<T>() -> io::Result<T> {
+     Err(io::const_error!(io::ErrorKind::InvalidInput, "invalid combination of open options"))
+ }
+ 
+-pub struct File {
++/// A descriptor of the kernel, closed with the last [`File`] that has it.
++struct Descriptor {
+     fd: u64,
++}
++
++pub struct File {
++    descriptor: Arc<Descriptor>,
+     /// It is `/`, which the kernel opens for `readdir` only.
+     is_root: bool,
+ }
+@@ -363,7 +370,7 @@ impl OpenOptions {
+ impl File {
+     /// The descriptor, for the map of `spawn_stdio`. It stays this value's.
+     pub(crate) fn fd(&self) -> u64 {
+-        self.fd
++        self.descriptor.fd
+     }
+ 
+     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
+@@ -389,7 +396,7 @@ impl File {
+         let fd = check(unsafe {
+             reemplazo_syscall3(NR_OPEN, path.as_ptr() as u64, path.len() as u64, flags)
+         })?;
+-        Ok(File { fd, is_root: path == b"/" })
++        Ok(File { descriptor: Arc::new(Descriptor { fd }), is_root: path == b"/" })
+     }
+ 
+     pub fn file_attr(&self) -> io::Result<FileAttr> {
+@@ -400,7 +407,7 @@ impl File {
+         // SAFETY: `record` is a live, exclusively borrowed buffer of exactly
+         // the length passed.
+         let length = check(unsafe {
+-            reemplazo_syscall3(NR_STAT, self.fd, record.as_mut_ptr() as u64, STAT_LEN as u64)
++            reemplazo_syscall3(NR_STAT, self.fd(), record.as_mut_ptr() as u64, STAT_LEN as u64)
+         })?;
+         if length != STAT_LEN as u64 {
+             return Err(io::const_error!(io::ErrorKind::InvalidData, "short stat record"));
+@@ -443,7 +450,7 @@ impl File {
+ 
+     pub fn truncate(&self, size: u64) -> io::Result<()> {
+         // SAFETY: no pointer arguments.
+-        check(unsafe { reemplazo_syscall(NR_TRUNCATE, self.fd, size) })?;
++        check(unsafe { reemplazo_syscall(NR_TRUNCATE, self.fd(), size) })?;
+         Ok(())
+     }
+ 
+@@ -454,7 +461,7 @@ impl File {
+         }
+         // SAFETY: `buf` is exclusively borrowed and at least `length` long.
+         let read = check(unsafe {
+-            reemplazo_syscall3(NR_READ, self.fd, buf.as_mut_ptr() as u64, length as u64)
++            reemplazo_syscall3(NR_READ, self.fd(), buf.as_mut_ptr() as u64, length as u64)
+         })?;
+         Ok((read as usize).min(length))
+     }
+@@ -485,7 +492,7 @@ impl File {
+         }
+         // SAFETY: `buf` is at least `length` long and only read.
+         let written = check(unsafe {
+-            reemplazo_syscall3(NR_WRITE, self.fd, buf.as_ptr() as u64, length as u64)
++            reemplazo_syscall3(NR_WRITE, self.fd(), buf.as_ptr() as u64, length as u64)
+         })?;
+         Ok((written as usize).min(length))
+     }
+@@ -518,7 +525,7 @@ impl File {
+             SeekFrom::End(offset) => (offset, 2),
+         };
+         // SAFETY: no pointer arguments.
+-        check(unsafe { reemplazo_syscall3(NR_SEEK, self.fd, offset as u64, whence) })
++        check(unsafe { reemplazo_syscall3(NR_SEEK, self.fd(), offset as u64, whence) })
+     }
+ 
+     pub fn size(&self) -> Option<io::Result<u64>> {
+@@ -530,7 +537,7 @@ impl File {
+     }
+ 
+     pub fn duplicate(&self) -> io::Result<File> {
+-        unsupported()
++        Ok(File { descriptor: self.descriptor.clone(), is_root: self.is_root })
+     }
+ 
+     /// Every file is writable; only that permission can be "set".
+@@ -543,7 +550,7 @@ impl File {
+     }
+ }
+ 
+-impl Drop for File {
++impl Drop for Descriptor {
+     fn drop(&mut self) {
+         // SAFETY: no pointer arguments; this value owns the descriptor. A
+         // failed close has nobody to report to, as on other platforms.
+@@ -553,7 +560,7 @@ impl Drop for File {
+ 
+ impl fmt::Debug for File {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        f.debug_struct("File").field("fd", &self.fd).finish()
++        f.debug_struct("File").field("fd", &self.fd()).finish()
+     }
+ }
+ 
+@@ -600,7 +607,7 @@ impl ReadDir {
+         let length = check(unsafe {
+             reemplazo_syscall4(
+                 NR_READDIR,
+-                dir.fd,
++                dir.fd(),
+                 self.records.as_mut_ptr() as u64,
+                 self.records.len() as u64,
+                 &raw mut self.cursor as u64,
+diff --git a/library/std/src/sys/pipe/reemplazo.rs b/library/std/src/sys/pipe/reemplazo.rs
+--- a/library/std/src/sys/pipe/reemplazo.rs
++++ b/library/std/src/sys/pipe/reemplazo.rs
+@@ -11,6 +11,7 @@
+ use super::super::reemplazo::{reemplazo_syscall, reemplazo_syscall3};
+ use super::reemplazo_wait::{EAGAIN, until_ready, write_error};
+ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
++use crate::sync::Arc;
+ 
+ const NR_CLOSE: u64 = 11;
+ const NR_READ: u64 = 12;
+@@ -20,12 +21,19 @@ const NR_PIPE_CREATE: u64 = 60;
+ /// The kernel refuses a longer buffer.
+ const MAX_IO_LEN: usize = 64 * 1024;
+ 
+-/// One end of a pipe, which only this value names.
++/// A descriptor of the kernel, closed with the last [`Pipe`] that has it.
+ #[derive(Debug)]
+-pub struct Pipe {
++struct Descriptor {
+     fd: u64,
+ }
+ 
++/// One end of a pipe. Its clones have the same one, so the pipe ends with the last of
++/// them, as with the descriptors that `dup` gives on Unix.
++#[derive(Debug)]
++pub struct Pipe {
++    descriptor: Arc<Descriptor>,
++}
++
+ /// The reading end and the writing end. The kernel has eight pipes for all
+ /// processes, and refuses the next one with `EPERM`.
+ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+@@ -38,7 +46,7 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+     if result != 0 {
+         return Err(io::Error::from_raw_os_error(result as i32));
+     }
+-    let [reader, writer] = ends.map(|fd| Pipe { fd });
++    let [reader, writer] = ends.map(|fd| Pipe { descriptor: Arc::new(Descriptor { fd }) });
+     Ok((reader, writer))
+ }
+ 
+@@ -86,19 +94,18 @@ pub fn read_both(
+ impl Pipe {
+     /// The descriptor, for the map of `spawn_stdio`. It stays this value's.
+     pub(crate) fn fd(&self) -> u64 {
+-        self.fd
++        self.descriptor.fd
+     }
+ 
+     /// Ask once: the kernel's answer, `EAGAIN` too.
+     fn try_read(&self, buf: &mut [u8]) -> i64 {
+         let length = buf.len().min(MAX_IO_LEN);
+         // SAFETY: `buf` is exclusively borrowed and at least `length` long.
+-        unsafe { reemplazo_syscall3(NR_READ, self.fd, buf.as_mut_ptr() as u64, length as u64) }
++        unsafe { reemplazo_syscall3(NR_READ, self.fd(), buf.as_mut_ptr() as u64, length as u64) }
+     }
+ 
+-    /// A descriptor cannot be duplicated.
+     pub fn try_clone(&self) -> io::Result<Self> {
+-        crate::sys::unsupported()
++        Ok(Pipe { descriptor: self.descriptor.clone() })
+     }
+ 
+     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+@@ -154,7 +161,7 @@ impl Pipe {
+         let at = buf.as_ptr() as u64;
+         // SAFETY: `buf` is at least `length` long and only read.
+         let written =
+-            until_ready(|| unsafe { reemplazo_syscall3(NR_WRITE, self.fd, at, length as u64) })?;
++            until_ready(|| unsafe { reemplazo_syscall3(NR_WRITE, self.fd(), at, length as u64) })?;
+         match usize::try_from(written) {
+             Ok(written) => Ok(written.min(length)),
+             Err(_) => Err(write_error(written)),
+@@ -173,7 +180,7 @@ impl Pipe {
+     }
+ }
+ 
+-impl Drop for Pipe {
++impl Drop for Descriptor {
+     fn drop(&mut self) {
+         // SAFETY: a descriptor, and no address. It is not used after this. An
+         // errno has nowhere to go, as upstream.

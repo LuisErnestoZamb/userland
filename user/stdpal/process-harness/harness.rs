@@ -21,7 +21,7 @@ use std::io::ErrorKind;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub use std::{ffi, fmt, num, path, slice};
+pub use std::{ffi, fmt, num, path, slice, sync};
 
 /// std's `io`, plus the crate-internal `const_error!` the backends use.
 pub mod io {
@@ -164,6 +164,10 @@ fn place(fd: u64) -> Option<(usize, usize)> {
 
 #[derive(Default)]
 struct Kernel {
+    /// The variables and the current directory of the parent, which the kernel does
+    /// not know; `None` is `/`.
+    variables: Vec<(&'static str, &'static str)>,
+    current: Option<std::path::PathBuf>,
     children: BTreeMap<u32, Child>,
     /// What the next spawn gives; `EINVAL` without one.
     next: Option<Result<Child, i64>>,
@@ -553,6 +557,46 @@ fn a_nul_in_an_argument_is_refused() {
 }
 
 #[test]
+fn a_child_that_begins_empty_and_in_the_root_is_started() {
+    let _guard = fresh();
+    let started = |change: fn(&mut Command)| {
+        prepare(0, 0, []);
+        let mut command = command(&[]);
+        change(&mut command);
+        command.spawn(Stdio::Inherit, true).unwrap();
+        kernel(|k| k.spawned.pop().unwrap().0)
+    };
+    started(|command| command.env_mut().clear());
+    started(|command| command.env_mut().remove(OsStr::new("KEY")));
+    started(|command| command.cwd(OsStr::new("/")));
+    kernel(|k| {
+        k.variables = vec![("KEY", "value")];
+        k.current = Some("/dir".into());
+    });
+    started(|command| {
+        command.env_mut().clear();
+        command.cwd(OsStr::new("/"));
+    });
+    started(|command| {
+        command.env_mut().remove(OsStr::new("KEY"));
+        command.cwd(OsStr::new("/dir/.."));
+    });
+}
+
+#[test]
+fn a_program_is_a_path_only_with_a_slash() {
+    let _guard = fresh();
+    for (program, expected) in [("hello", "hello"), ("dir/hello", "/dir/hello")] {
+        prepare(0, 0, []);
+        let mut command = Command::new(OsStr::new(program));
+        command.spawn(Stdio::Inherit, true).unwrap();
+        let (path, argv) = kernel(|k| k.spawned.pop().unwrap());
+        assert_eq!(path, expected.as_bytes());
+        assert_eq!(argv, format!("{program}\0").as_bytes());
+    }
+}
+
+#[test]
 fn environment_and_directory_are_unsupported() {
     let _guard = fresh();
     let mut with_variable = command(&[]);
@@ -563,12 +607,26 @@ fn environment_and_directory_are_unsupported() {
         refused(with_variable, Stdio::Inherit),
         ErrorKind::Unsupported
     );
-    let mut without_any = command(&[]);
-    without_any.env_mut().clear();
-    assert_eq!(refused(without_any, Stdio::Inherit), ErrorKind::Unsupported);
     let mut elsewhere = command(&[]);
-    elsewhere.cwd(OsStr::new("/"));
+    elsewhere.cwd(OsStr::new("/dir"));
     assert_eq!(refused(elsewhere, Stdio::Inherit), ErrorKind::Unsupported);
+    let mut nowhere = command(&[]);
+    nowhere.cwd(OsStr::new("/none"));
+    assert_eq!(refused(nowhere, Stdio::Inherit), ErrorKind::NotFound);
+    // What the child would inherit and cannot get.
+    kernel(|k| k.variables = vec![("KEY", "value")]);
+    assert_eq!(
+        refused(command(&[]), Stdio::Inherit),
+        ErrorKind::Unsupported
+    );
+    kernel(|k| {
+        k.variables.clear();
+        k.current = Some("/dir".into());
+    });
+    assert_eq!(
+        refused(command(&[]), Stdio::Inherit),
+        ErrorKind::Unsupported
+    );
 }
 
 #[test]
@@ -578,7 +636,10 @@ fn other_streams_are_unsupported() {
     for (place, last) in set.into_iter().enumerate() {
         for stream in [Stdio::ParentStdout, Stdio::ParentStderr] {
             // Its own output and error go to the same place of the child.
-            if matches!((place, &stream), (1, Stdio::ParentStdout) | (2, Stdio::ParentStderr)) {
+            if matches!(
+                (place, &stream),
+                (1, Stdio::ParentStdout) | (2, Stdio::ParentStderr)
+            ) {
                 continue;
             }
             let mut command = command(&[]);
@@ -819,7 +880,10 @@ fn a_slow_child_has_time_and_a_silent_one_is_an_error() {
     assert_eq!(error.kind(), ErrorKind::TimedOut);
     // The limit is 60 s; the kill then waits for the end in polls of a second or two.
     let spent = kernel(|k| k.clock) - start;
-    assert!((Duration::from_secs(60)..=Duration::from_secs(62)).contains(&spent), "{spent:?}");
+    assert!(
+        (Duration::from_secs(60)..=Duration::from_secs(62)).contains(&spent),
+        "{spent:?}"
+    );
     assert_eq!(kernel(|k| (k.open_ends(), k.kills)), (0, 1));
 }
 

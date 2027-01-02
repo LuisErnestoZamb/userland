@@ -9,7 +9,7 @@ The generated rust-src tree and all binaries/logs stay under target/. The
 tracked patches and this harness are never edited by the mutation sweep.
 
 Gates: the patch series prepares, the harness compiles with
-`-D warnings`, 15 tests pass, and each of the nine required mutations turns
+`-D warnings`, 16 tests pass, and each of the ten required mutations turns
 the suite red for its named witness. The console numbers, the kernel's write
 cap and std's buffer size are re-read from the live sources on every run and
 pinned against the backends' own constants, so a drift on either side fails
@@ -44,7 +44,7 @@ KEY_PAL = TREE / "std/src/sys/thread_local/key/reemplazo.rs"
 ALLOC_READ = TREE / "alloc/src/io/read.rs"
 HARNESS_SYS = STDPAL / "stdio-harness/sys.rs"
 
-EXPECTED_TESTS = "test result: ok. 15 passed;"
+EXPECTED_TESTS = "test result: ok. 16 passed;"
 
 
 def run(
@@ -270,7 +270,7 @@ def replace_once(source: str, old: str, new: str) -> str:
 def mutations(
     stdio_source: str, seam_source: str, key_source: str
 ) -> list[tuple[str, Path, str, str]]:
-    """The nine mutations, each with its named witness test."""
+    """The ten mutations, each with its named witness test."""
     fd_misroute = replace_once(
         stdio_source,
         "const STDOUT_FD: u64 = 1;",
@@ -285,6 +285,11 @@ def mutations(
         stdio_source,
         "const STDIN_FD: u64 = 0;",
         "const STDIN_FD: u64 = 1;",
+    )
+    read_not_cut = replace_once(
+        stdio_source,
+        "        let length = buf.len().min(MAX_IO_LEN);",
+        "        let length = buf.len();",
     )
     errno_swallowed = replace_once(
         stdio_source,
@@ -332,6 +337,8 @@ def mutations(
          "write_splits_at_the_kernel_cap"),
         ("stdio_read_fd_misroute", STDIO_PAL, read_fd,
          "read_uses_fd0_and_returns_queue_bytes"),
+        ("stdio_read_not_cut", STDIO_PAL, read_not_cut,
+         "read_into_a_buffer_over_the_kernel_cap"),
         ("stdio_errno_swallowed", STDIO_PAL, errno_swallowed,
          "write_maps_kernel_errno"),
         ("stdio_broken_pipe_is_an_errno", STDIO_PAL, broken_pipe_is_an_errno,
@@ -415,7 +422,7 @@ def main() -> int:
     if KEY_PAL.read_text(encoding="utf-8") != original_key:
         raise RuntimeError("key PAL was not restored after the mutation sweep")
     print(
-        f"STDIO_HARNESS_OK tests=15 mutations={len(mutation_cases)} survivors=0"
+        f"STDIO_HARNESS_OK tests=16 mutations={len(mutation_cases)} survivors=0"
     )
     return 0
 
